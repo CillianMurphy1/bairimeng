@@ -1,0 +1,577 @@
+package com.personal.xiaomiledger;
+
+import android.app.Activity;
+import android.app.AlertDialog;
+import android.graphics.Color;
+import android.graphics.Typeface;
+import android.os.Build;
+import android.os.Bundle;
+import android.text.InputType;
+import android.view.Gravity;
+import android.view.View;
+import android.view.ViewGroup;
+import android.widget.Button;
+import android.widget.CheckBox;
+import android.widget.EditText;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.Switch;
+import android.widget.TextView;
+import android.widget.Toast;
+import java.util.List;
+import java.util.Locale;
+
+/**
+ * 钱迹风「基金与黄金持仓」管理页：
+ * - 顶部总市值与盈亏概览 + 立即刷新行情
+ * - 黄金持仓（实时金价、克重、均价、0.4%赎回费净值、一键买入/卖出/编辑）
+ * - 基金持仓（4只基准基金 + 支持新增/编辑份额成本/删除）
+ * - 自定义基金/黄金行情接口 URL 模板配置 + 每晚 21:00 自动更新开关
+ */
+public class InvestmentActivity extends Activity {
+    private TransactionStore store;
+    private LinearLayout root;
+    private boolean syncing;
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        Ui.applyBackground(this);
+        store = new TransactionStore(this);
+        buildShell();
+        render();
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        render();
+    }
+
+    private void buildShell() {
+        LinearLayout page = new LinearLayout(this);
+        page.setOrientation(LinearLayout.VERTICAL);
+        page.setBackgroundColor(Ui.pageBgColor(this));
+
+        TextView syncBtn = Ui.text(this, "刷新行情", 13, Ui.ACCENT, Typeface.BOLD);
+        syncBtn.setBackground(Ui.bg(this, Ui.ACCENT_SOFT, 999));
+        syncBtn.setPadding(Ui.dp(this, 12), Ui.dp(this, 6), Ui.dp(this, 12), Ui.dp(this, 6));
+        syncBtn.setOnClickListener(v -> triggerManualSync());
+        page.addView(Ui.topBar(this, "基金与黄金", syncBtn));
+
+        ScrollView scroll = new ScrollView(this);
+        scroll.setOverScrollMode(View.OVER_SCROLL_NEVER);
+        root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setPadding(Ui.dp(this, 14), Ui.dp(this, 12), Ui.dp(this, 14), Ui.dp(this, 32));
+        Ui.applyBottomNavInset(root, 32);
+        scroll.addView(root);
+        page.addView(scroll, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
+        setContentView(page);
+    }
+
+    private void render() {
+        root.removeAllViews();
+
+        List<InvestmentHolding> golds = store.investmentsByType("gold");
+        List<InvestmentHolding> funds = store.investmentsByType("fund");
+        long totalVal = store.totalInvestmentValueCents(null);
+        long totalProfit = store.totalInvestmentProfitCents(null);
+        long fundVal = store.totalInvestmentValueCents("fund");
+        long goldVal = store.totalInvestmentValueCents("gold");
+
+        // 1. 顶部投资总览蓝卡
+        root.addView(buildHeroCard(totalVal, totalProfit, fundVal, goldVal));
+
+        // 2. 黄金持仓卡片（频繁买卖）
+        root.addView(buildGoldSection(golds));
+
+        // 3. 基金持仓卡片（短期不动）
+        root.addView(buildFundSection(funds));
+
+        // 4. 基金/黄金接口与每晚 21:00 自动更新配置卡
+        root.addView(buildApiConfigCard());
+    }
+
+    private LinearLayout buildHeroCard(long totalVal, long totalProfit, long fundVal, long goldVal) {
+        LinearLayout hero = new LinearLayout(this);
+        hero.setOrientation(LinearLayout.VERTICAL);
+        hero.setBackground(Ui.gradientBg(this, Color.rgb(37, 99, 235), Color.rgb(29, 78, 216), 20));
+        hero.setPadding(Ui.dp(this, 20), Ui.dp(this, 18), Ui.dp(this, 20), Ui.dp(this, 18));
+        if (Build.VERSION.SDK_INT >= 21) {
+            hero.setElevation(Ui.dp(this, 3));
+        }
+        LinearLayout.LayoutParams heroLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        heroLp.setMargins(0, 0, 0, Ui.dp(this, 12));
+        hero.setLayoutParams(heroLp);
+
+        LinearLayout topRow = Ui.row(this);
+        topRow.addView(Ui.text(this, "基金 + 黄金交易池总市值", 13, Color.argb(220, 255, 255, 255), Typeface.NORMAL),
+                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        String schedText = InvestmentQuoteClient.isAutoSyncEnabled(this) ? "每晚 21:00 自动更新" : "自动更新已关闭";
+        TextView pill = Ui.text(this, schedText, 11, Color.WHITE, Typeface.BOLD);
+        pill.setBackground(Ui.bg(this, Color.argb(46, 255, 255, 255), 999));
+        pill.setPadding(Ui.dp(this, 10), Ui.dp(this, 4), Ui.dp(this, 10), Ui.dp(this, 4));
+        topRow.addView(pill);
+        hero.addView(topRow);
+        hero.addView(Ui.spacer(this, 8));
+
+        hero.addView(Ui.text(this, "¥ " + PaymentParser.formatMoney(totalVal), 32, Color.WHITE, Typeface.BOLD));
+        hero.addView(Ui.spacer(this, 6));
+
+        String profitSign = totalProfit >= 0 ? "+" : "-";
+        TextView profitTv = Ui.text(this,
+                "持仓浮动盈亏 " + profitSign + "¥" + PaymentParser.formatMoney(Math.abs(totalProfit)),
+                13, Color.argb(235, 255, 255, 255), Typeface.BOLD);
+        hero.addView(profitTv);
+        hero.addView(Ui.spacer(this, 14));
+
+        LinearLayout split = Ui.row(this);
+        split.addView(heroMetric("京东基金", "¥ " + PaymentParser.formatMoney(fundVal)));
+        View div = new View(this);
+        div.setBackgroundColor(Color.argb(55, 255, 255, 255));
+        split.addView(div, new LinearLayout.LayoutParams(Ui.dp(this, 1), Ui.dp(this, 26)));
+        split.addView(heroMetric("黄金交易池", "¥ " + PaymentParser.formatMoney(goldVal)));
+        hero.addView(split);
+
+        long lastSync = InvestmentQuoteClient.getLastSyncTime(this);
+        String summary = InvestmentQuoteClient.getLastSyncSummary(this);
+        if (lastSync > 0) {
+            hero.addView(Ui.spacer(this, 10));
+            String syncLine = "上次同步：" + TransactionStore.formatDateTime(lastSync)
+                    + (summary == null || summary.isEmpty() ? "" : " · " + summary);
+            hero.addView(Ui.text(this, syncLine, 11, Color.argb(195, 255, 255, 255), Typeface.NORMAL));
+        }
+        return hero;
+    }
+
+    private LinearLayout heroMetric(String label, String value) {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(Ui.dp(this, 8), 0, Ui.dp(this, 8), 0);
+        box.addView(Ui.text(this, label, 11, Color.argb(190, 255, 255, 255), Typeface.NORMAL));
+        box.addView(Ui.spacer(this, 3));
+        box.addView(Ui.text(this, value, 16, Color.WHITE, Typeface.BOLD));
+        box.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        return box;
+    }
+
+    private LinearLayout buildGoldSection(List<InvestmentHolding> golds) {
+        LinearLayout card = Ui.card(this);
+        LinearLayout header = Ui.row(this);
+        header.addView(Ui.text(this, "🪙 黄金交易池（克重 × 实时金价）", 16, Ui.INK, Typeface.BOLD),
+                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        TextView addBtn = Ui.text(this, "+ 添加", 13, Ui.ACCENT, Typeface.BOLD);
+        addBtn.setPadding(Ui.dp(this, 8), Ui.dp(this, 4), Ui.dp(this, 4), Ui.dp(this, 4));
+        addBtn.setOnClickListener(v -> showEditHoldingDialog(null, "gold"));
+        header.addView(addBtn);
+        card.addView(header);
+
+        if (golds.isEmpty()) {
+            card.addView(Ui.spacer(this, 8));
+            card.addView(Ui.text(this, "暂无黄金持仓，点右上角添加", 13, Ui.MUTED, Typeface.NORMAL));
+            return card;
+        }
+
+        for (final InvestmentHolding g : golds) {
+            card.addView(Ui.spacer(this, 10));
+            card.addView(Ui.line(this));
+            card.addView(Ui.spacer(this, 10));
+
+            LinearLayout titleRow = Ui.row(this);
+            titleRow.addView(Ui.text(this, g.name, 15, Ui.INK, Typeface.BOLD),
+                    new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+            TextView priceTag = Ui.chip(this,
+                    String.format(Locale.CHINA, "金价 %.2f 元/克", g.lastPrice),
+                    Ui.PENDING_AMBER, Ui.PENDING_BG);
+            titleRow.addView(priceTag);
+            card.addView(titleRow);
+            card.addView(Ui.spacer(this, 8));
+
+            long poolVal = g.grossValueCents();
+            long profit = g.profitCents();
+            double pct = g.profitPct();
+            int profitColor = profit >= 0 ? Ui.WARNING : Ui.SUCCESS; // 中国金融习惯：红涨绿跌
+
+            LinearLayout metrics = Ui.row(this);
+            metrics.addView(miniStat("交易池克重", String.format(Locale.CHINA, "%.4fg", g.quantity), Ui.INK));
+            metrics.addView(miniStat("持仓均价", String.format(Locale.CHINA, "%.2f", g.avgCost), Ui.INK));
+            metrics.addView(miniStat("交易池市值", "¥" + PaymentParser.formatMoney(poolVal), Ui.INK));
+            metrics.addView(miniStat("浮动盈亏",
+                    String.format(Locale.CHINA, "%s%.2f\n(%s%.2f%%)",
+                            profit >= 0 ? "+" : "-", Math.abs(profit) / 100.0,
+                            pct >= 0 ? "+" : "", pct),
+                    profitColor));
+            card.addView(metrics);
+            card.addView(Ui.spacer(this, 6));
+
+            String feeInfo = String.format(Locale.CHINA,
+                    "买卖联动「浙商银行」· 交易池按克重 × 实时金价估值 · 日期 %s",
+                    g.priceDate == null ? "-" : g.priceDate);
+            card.addView(Ui.text(this, feeInfo, 11, Ui.MUTED, Typeface.NORMAL));
+            card.addView(Ui.spacer(this, 10));
+
+            // 黄金快捷操作行：买入 / 卖出 / 编辑参数
+            LinearLayout actions = Ui.row(this);
+            TextView buyBtn = pillButton("买入黄金", Ui.WARNING, Ui.EXPENSE_BG);
+            buyBtn.setOnClickListener(v -> showGoldTradeDialog(g, true));
+            TextView sellBtn = pillButton("卖出黄金", Ui.SUCCESS, Ui.INCOME_BG);
+            sellBtn.setOnClickListener(v -> showGoldTradeDialog(g, false));
+            TextView editBtn = pillButton("编辑持仓", Ui.ACCENT, Ui.ACCENT_SOFT);
+            editBtn.setOnClickListener(v -> showEditHoldingDialog(g, "gold"));
+
+            LinearLayout.LayoutParams lp1 = new LinearLayout.LayoutParams(0, Ui.dp(this, 36), 1);
+            lp1.setMargins(0, 0, Ui.dp(this, 6), 0);
+            LinearLayout.LayoutParams lp2 = new LinearLayout.LayoutParams(0, Ui.dp(this, 36), 1);
+            lp2.setMargins(0, 0, Ui.dp(this, 6), 0);
+            LinearLayout.LayoutParams lp3 = new LinearLayout.LayoutParams(0, Ui.dp(this, 36), 1);
+            actions.addView(buyBtn, lp1);
+            actions.addView(sellBtn, lp2);
+            actions.addView(editBtn, lp3);
+            card.addView(actions);
+        }
+        return card;
+    }
+
+    private LinearLayout buildFundSection(List<InvestmentHolding> funds) {
+        LinearLayout card = Ui.card(this);
+        LinearLayout header = Ui.row(this);
+        header.addView(Ui.text(this, "📈 基金持仓（按净值自动估值）", 16, Ui.INK, Typeface.BOLD),
+                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        TextView addBtn = Ui.text(this, "+ 添加基金", 13, Ui.ACCENT, Typeface.BOLD);
+        addBtn.setPadding(Ui.dp(this, 8), Ui.dp(this, 4), Ui.dp(this, 4), Ui.dp(this, 4));
+        addBtn.setOnClickListener(v -> showEditHoldingDialog(null, "fund"));
+        header.addView(addBtn);
+        card.addView(header);
+
+        if (funds.isEmpty()) {
+            card.addView(Ui.spacer(this, 8));
+            card.addView(Ui.text(this, "暂无基金持仓，点右上角添加基金代码与份额", 13, Ui.MUTED, Typeface.NORMAL));
+            return card;
+        }
+
+        for (final InvestmentHolding f : funds) {
+            card.addView(Ui.spacer(this, 8));
+            card.addView(Ui.line(this));
+
+            LinearLayout row = Ui.row(this);
+            row.setPadding(0, Ui.dp(this, 10), 0, Ui.dp(this, 4));
+            Ui.rippleMasked(row);
+            row.setOnClickListener(v -> showEditHoldingDialog(f, "fund"));
+
+            LinearLayout left = new LinearLayout(this);
+            left.setOrientation(LinearLayout.VERTICAL);
+            TextView nameTv = Ui.text(this, f.name, 14, Ui.INK, Typeface.BOLD);
+            nameTv.setSingleLine(true);
+            left.addView(nameTv);
+            left.addView(Ui.spacer(this, 4));
+
+            String dailyStr = String.format(Locale.CHINA, "%s%.2f%%",
+                    f.dailyChangePct >= 0 ? "+" : "", f.dailyChangePct);
+            String sub = String.format(Locale.CHINA, "%s · 净值 %.4f (%s) · %.2f份",
+                    f.code, f.lastPrice, dailyStr, f.quantity);
+            left.addView(Ui.text(this, sub, 11, Ui.MUTED, Typeface.NORMAL));
+            row.addView(left, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+
+            LinearLayout right = new LinearLayout(this);
+            right.setOrientation(LinearLayout.VERTICAL);
+            right.setGravity(Gravity.END);
+            right.addView(Ui.text(this, "¥ " + PaymentParser.formatMoney(f.netValueCents()), 15, Ui.INK, Typeface.BOLD));
+            right.addView(Ui.spacer(this, 3));
+            long profit = f.profitCents();
+            double pct = f.profitPct();
+            int pColor = profit >= 0 ? Ui.WARNING : Ui.SUCCESS;
+            String pText = String.format(Locale.CHINA, "%s%.2f (%s%.2f%%)",
+                    profit >= 0 ? "+" : "-", Math.abs(profit) / 100.0,
+                    pct >= 0 ? "+" : "", pct);
+            right.addView(Ui.text(this, pText, 11, pColor, Typeface.BOLD));
+            row.addView(right);
+
+            card.addView(row);
+        }
+        return card;
+    }
+
+    private LinearLayout buildApiConfigCard() {
+        LinearLayout card = Ui.card(this);
+        LinearLayout header = Ui.row(this);
+        header.addView(Ui.text(this, "🔌 行情接口与定时更新", 16, Ui.INK, Typeface.BOLD),
+                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        TextView resetBtn = Ui.text(this, "恢复默认", 12, Ui.MUTED, Typeface.BOLD);
+        resetBtn.setPadding(Ui.dp(this, 8), Ui.dp(this, 4), Ui.dp(this, 4), Ui.dp(this, 4));
+        resetBtn.setOnClickListener(v -> {
+            InvestmentQuoteClient.resetDefaultApis(this);
+            Toast.makeText(this, "已恢复默认基金与黄金接口", Toast.LENGTH_SHORT).show();
+            render();
+        });
+        header.addView(resetBtn);
+        card.addView(header);
+        card.addView(Ui.spacer(this, 8));
+
+        // 每晚 21:00 自动更新开关
+        LinearLayout switchRow = Ui.row(this);
+        LinearLayout swInfo = new LinearLayout(this);
+        swInfo.setOrientation(LinearLayout.VERTICAL);
+        swInfo.addView(Ui.text(this, "每晚 21:00 自动联网更新", 14, Ui.INK, Typeface.BOLD));
+        swInfo.addView(Ui.spacer(this, 2));
+        swInfo.addView(Ui.text(this, "自动拉取最新基金净值与浙商金价并同步资产余额", 11, Ui.MUTED, Typeface.NORMAL));
+        switchRow.addView(swInfo, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+
+        Switch autoSwitch = new Switch(this);
+        autoSwitch.setChecked(InvestmentQuoteClient.isAutoSyncEnabled(this));
+        autoSwitch.setOnCheckedChangeListener((buttonView, isChecked) -> {
+            InvestmentQuoteClient.setAutoSyncEnabled(this, isChecked);
+            if (isChecked) {
+                InvestmentSyncScheduler.scheduleNext21(this);
+                Toast.makeText(this, "已开启每晚 21:00 自动更新", Toast.LENGTH_SHORT).show();
+            } else {
+                InvestmentSyncScheduler.cancel(this);
+                Toast.makeText(this, "已关闭自动更新", Toast.LENGTH_SHORT).show();
+            }
+            render();
+        });
+        switchRow.addView(autoSwitch);
+        card.addView(switchRow);
+        card.addView(Ui.spacer(this, 10));
+        card.addView(Ui.line(this));
+        card.addView(Ui.spacer(this, 10));
+
+        // 基金接口模板
+        card.addView(Ui.text(this, "基金净值接口 URL 模板（{code} 会替换为基金代码）", 12, Ui.INK_SUB, Typeface.BOLD));
+        card.addView(Ui.spacer(this, 6));
+        final EditText fundApiInput = apiEditText(InvestmentQuoteClient.getFundApiTemplate(this));
+        card.addView(fundApiInput);
+        card.addView(Ui.spacer(this, 10));
+
+        // 黄金接口模板
+        card.addView(Ui.text(this, "黄金行情接口 URL 模板（{code} 会替换为产品SKU）", 12, Ui.INK_SUB, Typeface.BOLD));
+        card.addView(Ui.spacer(this, 6));
+        final EditText goldApiInput = apiEditText(InvestmentQuoteClient.getGoldApiTemplate(this));
+        card.addView(goldApiInput);
+        card.addView(Ui.spacer(this, 12));
+
+        Button saveApiBtn = new Button(this);
+        saveApiBtn.setText("保存接口配置并立即测试刷新");
+        saveApiBtn.setAllCaps(false);
+        saveApiBtn.setTextSize(14);
+        saveApiBtn.setTextColor(Color.WHITE);
+        saveApiBtn.setBackground(Ui.bg(this, Ui.ACCENT, 12));
+        saveApiBtn.setOnClickListener(v -> {
+            String fUrl = fundApiInput.getText().toString().trim();
+            String gUrl = goldApiInput.getText().toString().trim();
+            if (!fUrl.isEmpty()) InvestmentQuoteClient.setFundApiTemplate(this, fUrl);
+            if (!gUrl.isEmpty()) InvestmentQuoteClient.setGoldApiTemplate(this, gUrl);
+            Toast.makeText(this, "接口已保存，正在刷新行情…", Toast.LENGTH_SHORT).show();
+            triggerManualSync();
+        });
+        card.addView(saveApiBtn, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 44)));
+        return card;
+    }
+
+    private EditText apiEditText(String value) {
+        EditText et = new EditText(this);
+        et.setText(value);
+        et.setTextSize(12);
+        et.setTextColor(Ui.INK);
+        et.setBackground(Ui.strokeBg(this, Ui.PAPER_LIGHT, 10, Ui.BORDER));
+        et.setPadding(Ui.dp(this, 10), Ui.dp(this, 8), Ui.dp(this, 10), Ui.dp(this, 8));
+        et.setMaxLines(3);
+        return et;
+    }
+
+    private LinearLayout miniStat(String label, String value, int valueColor) {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.addView(Ui.text(this, label, 11, Ui.MUTED, Typeface.NORMAL));
+        box.addView(Ui.spacer(this, 3));
+        box.addView(Ui.text(this, value, 12, valueColor, Typeface.BOLD));
+        box.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        return box;
+    }
+
+    private TextView pillButton(String label, int textColor, int bgColor) {
+        TextView tv = Ui.text(this, label, 13, textColor, Typeface.BOLD);
+        tv.setGravity(Gravity.CENTER);
+        tv.setBackground(Ui.bg(this, bgColor, 10));
+        return tv;
+    }
+
+    private void triggerManualSync() {
+        if (syncing) return;
+        syncing = true;
+        Toast.makeText(this, "正在联网获取最新基金净值与金价…", Toast.LENGTH_SHORT).show();
+        new Thread(() -> {
+            final InvestmentQuoteClient.SyncResult result = InvestmentQuoteClient.syncAll(getApplicationContext());
+            runOnUiThread(() -> {
+                syncing = false;
+                render();
+                Toast.makeText(InvestmentActivity.this, result.message, Toast.LENGTH_LONG).show();
+            });
+        }).start();
+    }
+
+    private void showGoldTradeDialog(final InvestmentHolding gold, final boolean isBuy) {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(Ui.dp(this, 20), Ui.dp(this, 12), Ui.dp(this, 20), Ui.dp(this, 4));
+
+        final EditText gramsInput = dialogInput("克重（例如 1.0）", "", InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_DECIMAL);
+        final EditText priceInput = dialogInput("成交单价 元/克（默认当前金价）",
+                String.format(Locale.CHINA, "%.2f", gold.lastPrice > 0 ? gold.lastPrice : gold.avgCost),
+                InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_DECIMAL);
+
+        box.addView(Ui.text(this, isBuy ? "买入克重（克）" : "卖出/赎回克重（克）", 12, Ui.INK_SUB, Typeface.BOLD));
+        box.addView(gramsInput);
+        box.addView(Ui.spacer(this, 10));
+        box.addView(Ui.text(this, "成交价格（元/克）", 12, Ui.INK_SUB, Typeface.BOLD));
+        box.addView(priceInput);
+
+        final EditText actualBankInput;
+        if (!isBuy) {
+            box.addView(Ui.spacer(this, 10));
+            box.addView(Ui.text(this, "实际回款到「浙商银行」金额（元，可选）", 12, Ui.INK_SUB, Typeface.BOLD));
+            actualBankInput = dialogInput(
+                    "留空则直接按 克重 × 单价 统计（不重复扣手续费）",
+                    "", InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_DECIMAL);
+            box.addView(actualBankInput);
+        } else {
+            actualBankInput = null;
+        }
+
+        box.addView(Ui.spacer(this, 10));
+        final CheckBox syncBankCheck = new CheckBox(this);
+        syncBankCheck.setChecked(true);
+        syncBankCheck.setTextSize(13);
+        syncBankCheck.setTextColor(Ui.INK);
+        syncBankCheck.setText(isBuy
+                ? "同步从「浙商银行」扣除买入金额"
+                : "同步回款到「浙商银行」（直接统计，不扣手续费）");
+        box.addView(syncBankCheck);
+
+        new AlertDialog.Builder(this)
+                .setTitle((isBuy ? "买入 " : "卖出/赎回 ") + gold.name)
+                .setView(box)
+                .setPositiveButton("确定", (d, w) -> {
+                    double grams = parseDouble(gramsInput.getText().toString(), 0);
+                    double price = parseDouble(priceInput.getText().toString(), gold.lastPrice);
+                    double actualBank = actualBankInput == null ? -1.0
+                            : parseDouble(actualBankInput.getText().toString(), -1.0);
+                    if (grams <= 0 || price <= 0) {
+                        Toast.makeText(this, "请输入有效的克重和单价", Toast.LENGTH_SHORT).show();
+                        return;
+                    }
+                    boolean syncBank = syncBankCheck.isChecked();
+                    store.recordGoldTrade(gold.id, isBuy, grams, price, syncBank, actualBank);
+                    LedgerWidgetProvider.updateAllWidgets(this);
+                    String msg;
+                    if (isBuy) {
+                        msg = syncBank ? "已从浙商银行转入黄金交易池并重算均价" : "已记录买入并重算交易池均价";
+                    } else {
+                        msg = syncBank ? "已从交易池赎回并同步回款至浙商银行" : "已记录卖出并更新交易池克重";
+                    }
+                    Toast.makeText(this, msg, Toast.LENGTH_SHORT).show();
+                    render();
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    private void showEditHoldingDialog(final InvestmentHolding existing, final String defaultType) {
+        final boolean isEdit = existing != null;
+        final String assetType = isEdit ? existing.assetType : defaultType;
+        final boolean isGold = "gold".equals(assetType);
+
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(Ui.dp(this, 20), Ui.dp(this, 10), Ui.dp(this, 20), Ui.dp(this, 4));
+
+        final EditText codeInput = dialogInput(isGold ? "产品 SKU（如 1961543816）" : "基金代码（如 008702）",
+                isEdit ? existing.code : (isGold ? "1961543816" : ""), InputType.TYPE_CLASS_TEXT);
+        final EditText nameInput = dialogInput(isGold ? "名称（如 浙商黄金）" : "基金名称",
+                isEdit ? existing.name : "", InputType.TYPE_CLASS_TEXT);
+        final EditText qtyInput = dialogInput(isGold ? "持仓克重（克）" : "持有份额（份）",
+                isEdit ? String.format(Locale.CHINA, "%.4f", existing.quantity) : "",
+                InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_DECIMAL);
+        final EditText costInput = dialogInput(isGold ? "持仓均价（元/克）" : "持仓成本单价（元/份）",
+                isEdit ? String.format(Locale.CHINA, "%.4f", existing.avgCost) : "",
+                InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_DECIMAL);
+        final EditText feeInput = dialogInput("赎回手续费率 %（如 0.40）",
+                isEdit ? String.format(Locale.CHINA, "%.2f", existing.feeRate * 100.0) : (isGold ? "0.40" : "0.00"),
+                InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_DECIMAL);
+
+        box.addView(Ui.text(this, isGold ? "产品 SKU" : "基金代码", 12, Ui.INK_SUB, Typeface.BOLD));
+        box.addView(codeInput);
+        box.addView(Ui.spacer(this, 8));
+        box.addView(Ui.text(this, "名称", 12, Ui.INK_SUB, Typeface.BOLD));
+        box.addView(nameInput);
+        box.addView(Ui.spacer(this, 8));
+        box.addView(Ui.text(this, isGold ? "持仓克重（克）" : "持有份额（份）", 12, Ui.INK_SUB, Typeface.BOLD));
+        box.addView(qtyInput);
+        box.addView(Ui.spacer(this, 8));
+        box.addView(Ui.text(this, isGold ? "持仓均价（元/克）" : "单位成本（元/份）", 12, Ui.INK_SUB, Typeface.BOLD));
+        box.addView(costInput);
+        box.addView(Ui.spacer(this, 8));
+        box.addView(Ui.text(this, "赎回费率（%）", 12, Ui.INK_SUB, Typeface.BOLD));
+        box.addView(feeInput);
+
+        AlertDialog.Builder builder = new AlertDialog.Builder(this)
+                .setTitle(isEdit ? "编辑持仓" : (isGold ? "添加黄金持仓" : "添加基金持仓"))
+                .setView(box)
+                .setPositiveButton("保存", (d, w) -> {
+                    String code = codeInput.getText().toString().trim();
+                    String name = nameInput.getText().toString().trim();
+                    double qty = parseDouble(qtyInput.getText().toString(), -1);
+                    double cost = parseDouble(costInput.getText().toString(), -1);
+                    double feePct = parseDouble(feeInput.getText().toString(), 0);
+                    if (code.isEmpty() || name.isEmpty() || qty < 0 || cost < 0) {
+                        Toast.makeText(this, "请完整填写代码、名称、数量与成本", Toast.LENGTH_SHORT).show();
+                        return;
+                    }
+                    InvestmentHolding h = isEdit ? existing : new InvestmentHolding();
+                    h.assetType = assetType;
+                    h.code = code;
+                    h.name = name;
+                    h.quantity = qty;
+                    h.avgCost = cost;
+                    h.feeRate = Math.max(0.0, feePct / 100.0);
+                    if (!isEdit) {
+                        h.lastPrice = cost;
+                        h.priceDate = "";
+                    }
+                    store.upsertInvestment(h);
+                    LedgerWidgetProvider.updateAllWidgets(this);
+                    render();
+                })
+                .setNegativeButton("取消", null);
+
+        if (isEdit) {
+            builder.setNeutralButton("删除", (d, w) -> {
+                store.deleteInvestment(existing.id);
+                LedgerWidgetProvider.updateAllWidgets(this);
+                Toast.makeText(this, "已删除持仓", Toast.LENGTH_SHORT).show();
+                render();
+            });
+        }
+        builder.show();
+    }
+
+    private EditText dialogInput(String hint, String value, int inputType) {
+        EditText et = new EditText(this);
+        et.setHint(hint);
+        et.setText(value);
+        et.setSingleLine(true);
+        et.setInputType(inputType);
+        et.setTextSize(14);
+        return et;
+    }
+
+    private static double parseDouble(String raw, double fallback) {
+        if (raw == null) return fallback;
+        try {
+            return Double.parseDouble(raw.trim());
+        } catch (Exception e) {
+            return fallback;
+        }
+    }
+}

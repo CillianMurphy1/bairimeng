@@ -1,0 +1,298 @@
+package com.personal.xiaomiledger;
+
+import android.app.Activity;
+import android.app.NotificationManager;
+import android.content.Context;
+import android.content.Intent;
+import android.graphics.Color;
+import android.graphics.Typeface;
+import android.os.Build;
+import android.os.Bundle;
+import android.view.Gravity;
+import android.view.View;
+import android.view.ViewGroup;
+import android.widget.EditText;
+import android.widget.FrameLayout;
+import android.widget.GridLayout;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.TextView;
+import android.widget.Toast;
+import java.util.List;
+
+/**
+ * 钱迹风智能一键确认弹窗（半透明底部抽屉式 Activity）
+ * 后台已先将扣费/入账落库，用户一键点选消费用途即可完成分类、标签与习惯学习。
+ */
+public class QuickConfirmActivity extends Activity {
+    static final String EXTRA_TRANSACTION_ID = "transaction_id";
+
+    private TransactionStore store;
+    private Transaction tx;
+    private EditText noteInput;
+
+    static Intent intentForTransaction(Context context, long transactionId) {
+        Intent intent = new Intent(context, QuickConfirmActivity.class);
+        intent.putExtra(EXTRA_TRANSACTION_ID, transactionId);
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        return intent;
+    }
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        store = new TransactionStore(this);
+        loadAndRender(getIntent());
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        loadAndRender(intent);
+    }
+
+    private void loadAndRender(Intent intent) {
+        long txId = intent == null ? -1L : intent.getLongExtra(EXTRA_TRANSACTION_ID, -1L);
+        if (txId > 0) {
+            tx = store.transactionById(txId);
+            if (tx == null || tx.confirmStatus == Transaction.CONFIRM_IGNORED) {
+                NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+                if (nm != null) {
+                    nm.cancel((int) (txId & 0x7fffffff));
+                    nm.cancel(("smart:" + txId).hashCode());
+                }
+                Toast.makeText(this, "该笔账单已处理或已撤回", Toast.LENGTH_SHORT).show();
+                finish();
+                return;
+            }
+        } else {
+            List<Transaction> pending = store.pendingTransactions(1);
+            if (!pending.isEmpty()) {
+                tx = pending.get(0);
+            } else {
+                Toast.makeText(this, "当前没有待确认的账单", Toast.LENGTH_SHORT).show();
+                finish();
+                return;
+            }
+        }
+        buildUi();
+    }
+
+    private void buildUi() {
+        FrameLayout overlay = new FrameLayout(this);
+        overlay.setBackgroundColor(Color.TRANSPARENT);
+        overlay.setOnClickListener(v -> finish());
+
+        LinearLayout sheet = new LinearLayout(this);
+        sheet.setOrientation(LinearLayout.VERTICAL);
+        sheet.setBackground(Ui.topRoundedBg(this, Ui.PANEL, 24));
+        sheet.setPadding(Ui.dp(this, 20), Ui.dp(this, 10), Ui.dp(this, 20), Ui.dp(this, 22));
+        Ui.applyBottomNavInset(sheet, 22);
+        sheet.setClickable(true);
+        if (Build.VERSION.SDK_INT >= 21) {
+            sheet.setElevation(Ui.dp(this, 16));
+        }
+
+        // 顶部拖拽指示条
+        View handle = new View(this);
+        handle.setBackground(Ui.bg(this, Ui.BORDER, 999));
+        LinearLayout.LayoutParams handleLp = new LinearLayout.LayoutParams(Ui.dp(this, 38), Ui.dp(this, 4));
+        handleLp.gravity = Gravity.CENTER_HORIZONTAL;
+        handleLp.setMargins(0, 0, 0, Ui.dp(this, 14));
+        sheet.addView(handle, handleLp);
+
+        // 标题行：状态胶囊 + 账户 + 时间
+        LinearLayout header = Ui.row(this);
+        boolean isIncome = "income".equals(tx.type);
+        TextView badge = Ui.chip(this,
+                tx.confirmStatus == Transaction.CONFIRM_PENDING ? "已自动入账 · 待确认用途" : "修改消费用途",
+                Ui.PENDING_AMBER, Ui.PENDING_BG);
+        header.addView(badge);
+        header.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1));
+        TextView timeView = Ui.text(this, TransactionStore.formatDateTime(tx.occurredAt), 12, Ui.MUTED, Typeface.NORMAL);
+        header.addView(timeView);
+        sheet.addView(header);
+        sheet.addView(Ui.spacer(this, 14));
+
+        // 金额与账户卡片
+        LinearLayout hero = new LinearLayout(this);
+        hero.setOrientation(LinearLayout.VERTICAL);
+        hero.setBackground(Ui.strokeBg(this, Ui.PAPER_LIGHT, 16, Ui.LINE));
+        hero.setPadding(Ui.dp(this, 16), Ui.dp(this, 14), Ui.dp(this, 16), Ui.dp(this, 14));
+
+        LinearLayout amountRow = Ui.row(this);
+        String sign = isIncome ? "+" : "-";
+        int amountColor = isIncome ? Ui.SUCCESS : Ui.WARNING;
+        TextView amountTv = Ui.text(this, sign + " ¥" + PaymentParser.formatMoney(tx.amountCents), 30, amountColor, Typeface.BOLD);
+        amountRow.addView(amountTv, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+
+        TextView accountChip = Ui.chip(this, tx.accountName == null ? "账户" : tx.accountName, Ui.ACCENT, Ui.ACCENT_SOFT);
+        amountRow.addView(accountChip);
+        hero.addView(amountRow);
+
+        String snippet = buildSnippet(tx);
+        if (!snippet.isEmpty()) {
+            hero.addView(Ui.spacer(this, 8));
+            TextView rawTv = Ui.text(this, snippet, 12, Ui.INK_SUB, Typeface.NORMAL);
+            rawTv.setMaxLines(2);
+            hero.addView(rawTv);
+        }
+        sheet.addView(hero);
+        sheet.addView(Ui.spacer(this, 16));
+
+        // 智能推荐标题
+        LinearLayout suggestHeader = Ui.row(this);
+        suggestHeader.addView(Ui.text(this, "点选本次消费用途", 15, Ui.INK, Typeface.BOLD),
+                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        suggestHeader.addView(Ui.text(this, "按时段与习惯智能排序", 12, Ui.MUTED, Typeface.NORMAL));
+        sheet.addView(suggestHeader);
+        sheet.addView(Ui.spacer(this, 10));
+
+        // 智能推荐标签网格（3列，一键确认）
+        List<SmartPurposePredictor.PurposeSuggestion> suggestions = SmartPurposePredictor.predict(store, tx);
+        ScrollView gridScroll = new ScrollView(this);
+        GridLayout grid = new GridLayout(this);
+        grid.setColumnCount(3);
+        int count = Math.min(suggestions.size(), 12);
+        for (int i = 0; i < count; i++) {
+            final SmartPurposePredictor.PurposeSuggestion item = suggestions.get(i);
+            final boolean topPick = (i == 0);
+            LinearLayout chip = new LinearLayout(this);
+            chip.setOrientation(LinearLayout.VERTICAL);
+            chip.setGravity(Gravity.CENTER);
+            chip.setPadding(Ui.dp(this, 8), Ui.dp(this, 11), Ui.dp(this, 8), Ui.dp(this, 11));
+            chip.setBackground(topPick
+                    ? Ui.strokeBg(this, Ui.ACCENT_SOFT, 14, Ui.ACCENT)
+                    : Ui.strokeBg(this, Ui.PANEL, 14, Ui.BORDER));
+            Ui.ripple(chip);
+
+            LinearLayout labelRow = Ui.row(this);
+            labelRow.setGravity(Gravity.CENTER);
+            labelRow.addView(Ui.text(this, item.emoji + " " + item.tag, 14,
+                    topPick ? Ui.ACCENT_DARK : Ui.INK, Typeface.BOLD));
+            chip.addView(labelRow);
+
+            if (item.reason != null && !item.reason.isEmpty()) {
+                chip.addView(Ui.spacer(this, 3));
+                TextView reasonTv = Ui.text(this, item.reason, 10,
+                        topPick ? Ui.ACCENT : Ui.MUTED, Typeface.NORMAL);
+                reasonTv.setSingleLine(true);
+                chip.addView(reasonTv);
+            }
+
+            chip.setOnClickListener(v -> confirmWith(item.category, item.tag));
+
+            GridLayout.LayoutParams lp = new GridLayout.LayoutParams();
+            lp.width = 0;
+            lp.height = ViewGroup.LayoutParams.WRAP_CONTENT;
+            lp.columnSpec = GridLayout.spec(GridLayout.UNDEFINED, 1f);
+            lp.setMargins(Ui.dp(this, 4), Ui.dp(this, 4), Ui.dp(this, 4), Ui.dp(this, 4));
+            grid.addView(chip, lp);
+        }
+        gridScroll.addView(grid);
+        LinearLayout.LayoutParams scrollLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        sheet.addView(gridScroll, scrollLp);
+        sheet.addView(Ui.spacer(this, 12));
+
+        // 备注输入行
+        noteInput = new EditText(this);
+        noteInput.setHint("添加备注或自定义用途（可选，点上方标签立即生效）");
+        noteInput.setTextSize(13);
+        noteInput.setTextColor(Ui.INK);
+        noteInput.setHintTextColor(Ui.MUTED);
+        noteInput.setSingleLine(true);
+        noteInput.setBackground(Ui.strokeBg(this, Ui.PAPER_LIGHT, 12, Ui.LINE));
+        noteInput.setPadding(Ui.dp(this, 12), Ui.dp(this, 10), Ui.dp(this, 12), Ui.dp(this, 10));
+        sheet.addView(noteInput);
+        sheet.addView(Ui.spacer(this, 14));
+
+        // 底部操作栏：忽略(冲回余额) / 修改详情 / 稍后
+        LinearLayout actions = Ui.row(this);
+        if (tx.confirmStatus == Transaction.CONFIRM_PENDING) {
+            TextView ignoreBtn = Ui.text(this, "非消费·撤回", 13, Ui.WARNING, Typeface.BOLD);
+            ignoreBtn.setGravity(Gravity.CENTER);
+            ignoreBtn.setBackground(Ui.bg(this, Ui.EXPENSE_BG, 12));
+            ignoreBtn.setPadding(Ui.dp(this, 12), Ui.dp(this, 10), Ui.dp(this, 12), Ui.dp(this, 10));
+            ignoreBtn.setOnClickListener(v -> {
+                if (store.ignorePendingTransaction(tx.id)) {
+                    cancelNotifications();
+                    LedgerWidgetProvider.updateAllWidgets(this);
+                    Toast.makeText(this, "已撤回该笔记录并恢复账户余额", Toast.LENGTH_SHORT).show();
+                }
+                finish();
+            });
+            actions.addView(ignoreBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+            actions.addView(new View(this), new LinearLayout.LayoutParams(Ui.dp(this, 8), 1));
+        }
+
+        TextView editBtn = Ui.text(this, "修改详情", 13, Ui.INK_SUB, Typeface.BOLD);
+        editBtn.setGravity(Gravity.CENTER);
+        editBtn.setBackground(Ui.bg(this, Ui.CHIP_BG, 12));
+        editBtn.setPadding(Ui.dp(this, 12), Ui.dp(this, 10), Ui.dp(this, 12), Ui.dp(this, 10));
+        editBtn.setOnClickListener(v -> {
+            startActivity(EditTransactionActivity.intentForTransaction(this, tx.id));
+            finish();
+        });
+        actions.addView(editBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        actions.addView(new View(this), new LinearLayout.LayoutParams(Ui.dp(this, 8), 1));
+
+        TextView laterBtn = Ui.text(this, "稍后处理", 13, Ui.ACCENT, Typeface.BOLD);
+        laterBtn.setGravity(Gravity.CENTER);
+        laterBtn.setBackground(Ui.bg(this, Ui.ACCENT_SOFT, 12));
+        laterBtn.setPadding(Ui.dp(this, 12), Ui.dp(this, 10), Ui.dp(this, 12), Ui.dp(this, 10));
+        laterBtn.setOnClickListener(v -> finish());
+        actions.addView(laterBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+
+        sheet.addView(actions);
+
+        FrameLayout.LayoutParams sheetLp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM);
+        overlay.addView(sheet, sheetLp);
+        setContentView(overlay);
+    }
+
+    private void confirmWith(String category, String tag) {
+        String customNote = noteInput == null ? "" : noteInput.getText().toString().trim();
+        String finalNote = customNote.isEmpty() ? null : customNote;
+        boolean ok = store.confirmTransaction(tx.id, category, tag, finalNote, true);
+        if (ok) {
+            cancelNotifications();
+            LedgerWidgetProvider.updateAllWidgets(this);
+            Toast.makeText(this, "已确认 · " + tag, Toast.LENGTH_SHORT).show();
+        }
+        finish();
+    }
+
+    private void cancelNotifications() {
+        NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+        if (nm != null && tx != null) {
+            nm.cancel((int) (tx.id & 0x7fffffff));
+            if (tx.notificationKey != null) {
+                nm.cancel(("saved:" + tx.notificationKey).hashCode());
+                nm.cancel(("smart:" + tx.id).hashCode());
+            }
+        }
+    }
+
+    private String buildSnippet(Transaction item) {
+        StringBuilder sb = new StringBuilder();
+        if (item.sourceApp != null && !item.sourceApp.isEmpty()) {
+            sb.append(item.sourceApp);
+        }
+        if (item.merchant != null && !item.merchant.isEmpty() && !item.merchant.equals(item.category)) {
+            if (sb.length() > 0) sb.append(" · ");
+            sb.append(item.merchant);
+        }
+        if (item.rawText != null && !item.rawText.isEmpty()) {
+            String compact = item.rawText.replace('\n', ' ').trim();
+            if (compact.length() > 64) compact = compact.substring(0, 64) + "…";
+            if (sb.length() > 0) sb.append(" | ");
+            sb.append(compact);
+        }
+        return sb.toString();
+    }
+}

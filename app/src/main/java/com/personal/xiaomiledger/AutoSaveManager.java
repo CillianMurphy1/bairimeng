@@ -2,13 +2,17 @@ package com.personal.xiaomiledger;
 
 import android.content.Context;
 import android.content.SharedPreferences;
+import java.util.List;
+import java.util.Locale;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 final class AutoSaveManager {
     private static final String PREFS = "automation_settings";
     private static final String AUTO_SAVE = "auto_save_high_confidence";
+    private static final Pattern GOLD_GRAMS_PATTERN = Pattern.compile("([0-9]+(?:\\.[0-9]+)?)\\s*(?:克|g|G)");
 
-    private AutoSaveManager() {
-    }
+    private AutoSaveManager() {}
 
     static boolean isAutoSaveEnabled(Context context) {
         return context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(AUTO_SAVE, false);
@@ -19,134 +23,229 @@ final class AutoSaveManager {
         prefs.edit().putBoolean(AUTO_SAVE, enabled).apply();
     }
 
-    static boolean tryAutoSave(Context context, TransactionStore store, ParsedPayment payment) {
-        boolean trustedAutoSource = isBankPayment(payment)
-                || isBankMovement(payment)
-                || isTransitCard(payment)
-                || isExplicitWalletPayment(payment)
-                || isWechatIncomeReceipt(payment);
-        if (!isAutoSaveEnabled(context) && !trustedAutoSource) {
-            return false;
+    /** Serialize both capture sources through insertion and fusion, before any presentation. */
+    static synchronized boolean tryAutoSave(Context context, TransactionStore store, ParsedPayment payment) {
+        if (payment == null) return false;
+        if (store.hasNotificationKey(payment.notificationKey) || RecentPaymentGate.wasHandled(context, payment)) {
+            enrichExistingDelivery(context, store, payment);
+            return true;
         }
-        if (payment.amountCents <= 0) {
-            return false;
-        }
+        payment = PaymentContextStore.enrichBankPayment(context, payment);
+        if (payment.amountCents <= 0) return false;
         String category = ClassificationRules.inferCategory(payment.rawText, payment.sourceApp, payment.merchant, payment.type);
         String account = store.inferAccount(payment.rawText, payment.sourceApp);
-        if ("未确认账户".equals(account)) {
-            return false;
+        if (account == null || account.isEmpty() || "未确认账户".equals(account)) return false;
+
+        if (tryHandleGoldTradeNotification(context, store, payment, account)) {
+            return true;
         }
-        if (isTransitCard(payment)) {
-            category = "income".equals(payment.type) ? "其它" : "交通";
-        } else if (isBankPayment(payment) || isBankMovement(payment)) {
-            category = bankCategory(payment.rawText, payment.type);
-            if (isBankTransferIncome(payment)) {
-                Transaction transfer = store.completeRecentBankTransferTo(account, payment);
-                if (transfer != null) {
-                    store.logAutoRecord("saved", payment.sourceApp, payment.rawText,
-                            "自动合并转账：" + transfer.accountName + " -> " + account, payment.amountCents);
-                    NotificationHelper.showAutoSaved(context, transfer);
-                    return true;
+
+        if (PaymentContextStore.isBankSource(payment) && "income".equals(payment.type)
+                && containsAny(payment.rawText, "转账", "跨行", "增加")) {
+            Transaction transfer = store.completeRecentBankTransferTo(account, payment);
+            if (transfer != null) {
+                if (transfer.confirmStatus == Transaction.CONFIRM_PENDING) {
+                    store.confirmTransaction(transfer.id, "转账", "转账", null, false);
+                    transfer.confirmStatus = Transaction.CONFIRM_CONFIRMED;
                 }
+                RecentPaymentGate.shouldSkipAndRemember(context, payment);
+                refreshWidgets(context);
+                NotificationHelper.showAutoSaved(context, transfer);
+                return true;
             }
-        } else if (!isExplicitWalletPayment(payment) && !isWechatIncomeReceipt(payment) && "其它".equals(category)) {
-            return false;
         }
 
-        Transaction transaction = new Transaction();
-        transaction.type = payment.type;
-        transaction.amountCents = payment.amountCents;
-        transaction.sourceApp = payment.sourceApp;
-        transaction.accountName = account;
-        transaction.category = category;
-        transaction.merchant = payment.merchant == null || payment.merchant.length() == 0 ? category : payment.merchant;
-        transaction.note = payment.rawText;
-        transaction.rawText = payment.rawText;
-        transaction.notificationKey = payment.notificationKey;
-        transaction.occurredAt = payment.occurredAt;
-        transaction.createdAt = System.currentTimeMillis();
+        Transaction tx = new Transaction();
+        tx.type = payment.type;
+        tx.amountCents = payment.amountCents;
+        tx.sourceApp = payment.sourceApp;
+        tx.accountName = account;
+        tx.category = category;
+        tx.merchant = payment.merchant == null ? "" : payment.merchant;
+        tx.note = payment.rawText;
+        tx.rawText = payment.rawText;
+        tx.notificationKey = payment.notificationKey;
+        tx.occurredAt = payment.occurredAt > 0 ? payment.occurredAt : System.currentTimeMillis();
+        tx.createdAt = System.currentTimeMillis();
 
-        long result = store.insert(transaction);
-        if (result != -1) {
-            store.logAutoRecord("saved", payment.sourceApp, payment.rawText,
-                    "自动保存：" + category + " / " + account, payment.amountCents);
-            NotificationHelper.showAutoSaved(context, transaction);
+        Transaction prior = RecentPaymentGate.findFusionCandidate(context, store, tx, payment);
+        if (prior != null) {
+            long observedAt = tx.occurredAt;
+            // Pin the store's amount/account search to the row already checked against source evidence.
+            tx.occurredAt = prior.occurredAt;
+            long enrichedId = store.enrichRecentTransaction(tx, 1L);
+            tx.occurredAt = observedAt;
+            if (enrichedId > 0) {
+                RecentPaymentGate.rememberTransactionSource(context, enrichedId, payment);
+                RecentPaymentGate.shouldSkipAndRemember(context, payment);
+                Transaction enriched = store.transactionById(enrichedId);
+                refreshWidgets(context);
+                if (enriched != null && enriched.confirmStatus == Transaction.CONFIRM_PENDING) presentPending(context, store, enriched);
+                store.logAutoRecord("saved", payment.sourceApp, payment.rawText, "跨来源补全已有账单", payment.amountCents);
+                return true;
+            }
+        } else {
+            // Short ±8s idempotency fallback for same account/type/amount notification updates.
+            long quickMergedId = store.enrichRecentTransaction(tx, 8_000L);
+            if (quickMergedId > 0) {
+                RecentPaymentGate.rememberTransactionSource(context, quickMergedId, payment);
+                RecentPaymentGate.shouldSkipAndRemember(context, payment);
+                refreshWidgets(context);
+                store.logAutoRecord("saved", payment.sourceApp, payment.rawText, "短时同额通知合并防重", payment.amountCents);
+                return true;
+            }
         }
-        return result != -1;
+
+        boolean pending = SmartPurposePredictor.needsUserConfirmation(store, payment, category);
+        if (!pending) {
+            SmartPurposePredictor.PurposeSuggestion learned = SmartPurposePredictor.learnedSuggestion(store, payment);
+            if (learned != null) {
+                tx.category = learned.category;
+                tx.confirmTag = learned.tag;
+                tx.tags = learned.tag;
+            } else if ("交通".equals(category)) {
+                tx.confirmTag = "交通";
+                tx.tags = "交通";
+            }
+            tx.confirmStatus = Transaction.CONFIRM_CONFIRMED;
+        }
+        long id = pending ? store.insertPending(tx) : store.insert(tx);
+        if (id <= 0) return store.hasNotificationKey(payment.notificationKey);
+        tx.id = id;
+        RecentPaymentGate.shouldSkipAndRemember(context, payment);
+        RecentPaymentGate.rememberTransactionSource(context, id, payment);
+        refreshWidgets(context);
+        store.logAutoRecord("saved", payment.sourceApp, payment.rawText,
+                (pending ? "后台入账，待确认用途：" : "高置信自动入账：") + tx.category + " / " + account, payment.amountCents);
+        if (pending) presentPending(context, store, tx);
+        else NotificationHelper.showAutoSaved(context, tx);
+        return true;
     }
 
-    private static boolean isBankPayment(ParsedPayment payment) {
-        String source = payment.sourceApp == null ? "" : payment.sourceApp;
-        return "中国银行".equals(source) || "交通银行".equals(source) || "招商银行".equals(source) || "浙商银行".equals(source);
+    private static void enrichExistingDelivery(Context context, TransactionStore store, ParsedPayment payment) {
+        if (!SmartPurposePredictor.hasExplicitMerchant(payment.merchant, payment.sourceApp)) return;
+        long knownId = RecentPaymentGate.handledTransactionId(context, payment);
+        Transaction existing = knownId > 0 ? store.transactionById(knownId) : null;
+        if (existing == null) for (Transaction recent : store.recent(120)) {
+            if (payment.notificationKey != null && payment.notificationKey.equals(recent.notificationKey)) {
+                existing = recent;
+                break;
+            }
+        }
+        if (existing == null || existing.confirmStatus == Transaction.CONFIRM_IGNORED
+                || existing.amountCents != payment.amountCents
+                || SmartPurposePredictor.hasExplicitMerchant(existing.merchant, existing.sourceApp)) return;
+        for (Transaction other : store.recent(120)) {
+            if (other.id != existing.id && other.amountCents == existing.amountCents
+                    && existing.type.equals(other.type) && existing.accountName.equals(other.accountName)
+                    && Math.abs(other.occurredAt - existing.occurredAt) <= 1L) return;
+        }
+        Transaction detail = new Transaction();
+        detail.type = existing.type;
+        detail.accountName = existing.accountName;
+        detail.amountCents = existing.amountCents;
+        detail.occurredAt = existing.occurredAt;
+        detail.merchant = payment.merchant;
+        detail.rawText = payment.rawText;
+        detail.note = payment.rawText;
+        long id = store.enrichRecentTransaction(detail, 1L);
+        if (id != existing.id) return;
+        refreshWidgets(context);
+        Transaction enriched = store.transactionById(id);
+        if (enriched != null && enriched.confirmStatus == Transaction.CONFIRM_PENDING) presentPending(context, store, enriched);
     }
 
-    private static boolean isBankMovement(ParsedPayment payment) {
-        String pkg = payment.sourcePackage == null ? "" : payment.sourcePackage;
+    private static void presentPending(Context context, TransactionStore store, Transaction tx) {
+        NotificationHelper.showSmartConfirm(context, store, tx);
+        PaymentAccessibilityService.tryShowSmartConfirm(tx.id);
+    }
+
+    static void refreshWidgets(Context context) {
+        try {
+            LedgerWidgetProvider.updateAllWidgets(context);
+        } catch (RuntimeException ignored) {
+            // Widget host failure must never undo a committed bill.
+        }
+    }
+
+    private static boolean tryHandleGoldTradeNotification(Context context, TransactionStore store,
+                                                          ParsedPayment payment, String account) {
         String raw = payment.rawText == null ? "" : payment.rawText;
-        if ("com.tencent.mm".equals(pkg) || "com.eg.android.AlipayGphone".equals(pkg) || "com.taobao.taobao".equals(pkg)) {
-            return false;
-        }
-        return raw.contains("动账") || raw.contains("账户") || raw.contains("入账")
-                || raw.contains("到账") || raw.contains("支出") || raw.contains("扣款")
-                || raw.contains("收入") || raw.contains("交易") || raw.contains("买金")
-                || raw.contains("卖金") || raw.contains("黄金");
+        if (containsAny(raw, "测试提醒", "雷达", "Webhook")) return false;
+        boolean mentionsGold = containsAny(raw, "积存金", "卖金", "买金", "购金", "浙商黄金")
+                || (containsAny(raw, "黄金") && containsAny(payment.sourceApp, "京东", "浙商"));
+        if (!mentionsGold) return false;
+
+        boolean isSell = containsAny(raw, "卖金", "赎回", "卖出")
+                || ("income".equals(payment.type) && containsAny(raw, "积存金", "黄金"));
+        boolean isBuy = !isSell && (containsAny(raw, "买金", "购金", "买入", "申购")
+                || ("expense".equals(payment.type) && containsAny(raw, "积存金", "黄金")));
+        if (!isSell && !isBuy) return false;
+
+        List<InvestmentHolding> golds = store.investmentsByType("gold");
+        if (golds.isEmpty()) return false;
+        InvestmentHolding gold = golds.get(0);
+
+        double amountYuan = payment.amountCents / 100.0;
+        double refPrice = gold.lastPrice > 0 ? gold.lastPrice : (gold.avgCost > 0 ? gold.avgCost : 780.0);
+        double grams = extractGoldGrams(raw, amountYuan, refPrice);
+        if (grams <= 0) return false;
+
+        String bankAccount = containsAny(raw, "浙商") ? "浙商银行" : account;
+        Transaction tx = new Transaction();
+        tx.type = "transfer";
+        tx.amountCents = payment.amountCents;
+        tx.sourceApp = payment.sourceApp;
+        tx.accountName = isSell ? "黄金交易池" : bankAccount;
+        tx.targetAccountName = isSell ? bankAccount : "黄金交易池";
+        tx.category = isSell ? "卖金" : "买金";
+        String gramLabel = (grams == Math.rint(grams))
+                ? String.format(Locale.CHINA, "%.0fg", grams)
+                : String.format(Locale.CHINA, "%.2fg", grams);
+        tx.confirmTag = (isSell ? "卖金 " : "买金 ") + gramLabel;
+        tx.tags = tx.confirmTag;
+        tx.merchant = gold.name;
+        tx.note = raw;
+        tx.rawText = raw;
+        tx.notificationKey = payment.notificationKey;
+        tx.occurredAt = payment.occurredAt > 0 ? payment.occurredAt : System.currentTimeMillis();
+        tx.createdAt = System.currentTimeMillis();
+        tx.confirmStatus = Transaction.CONFIRM_CONFIRMED;
+
+        long id = store.insert(tx);
+        if (id <= 0) return store.hasNotificationKey(payment.notificationKey);
+        tx.id = id;
+
+        // 银行余额已由 transfer 事务更新，此处仅同步扣减/增加交易池克重并按「克重 × 当前单价」重算交易池市值
+        store.recordGoldTrade(gold.id, isBuy, grams, amountYuan / grams, false, -1.0);
+        RecentPaymentGate.shouldSkipAndRemember(context, payment);
+        RecentPaymentGate.rememberTransactionSource(context, id, payment);
+        refreshWidgets(context);
+        store.logAutoRecord("saved", payment.sourceApp, raw,
+                (isSell ? "自动卖金 " : "自动买金 ") + gramLabel + "：" + tx.accountName + " → " + tx.targetAccountName,
+                payment.amountCents);
+        NotificationHelper.showAutoSaved(context, tx);
+        return true;
     }
 
-    private static boolean isTransitCard(ParsedPayment payment) {
-        String source = payment.sourceApp == null ? "" : payment.sourceApp;
-        String raw = payment.rawText == null ? "" : payment.rawText;
-        return "长安通互联互通卡".equals(source)
-                || (raw.contains("长安通") || raw.contains("互联互通卡"))
-                && (raw.contains("地铁") || raw.contains("公交") || raw.contains("充值"));
+    private static double extractGoldGrams(String raw, double amountYuan, double refPrice) {
+        if (raw != null) {
+            Matcher m = GOLD_GRAMS_PATTERN.matcher(raw);
+            if (m.find()) {
+                try {
+                    double parsed = Double.parseDouble(m.group(1));
+                    if (parsed > 0 && parsed <= 1000) return parsed;
+                } catch (NumberFormatException ignored) {}
+            }
+        }
+        if (refPrice <= 0) return 0;
+        // 用户按整克买卖：例如 786.63 / 779.18 ≈ 1.01 -> 1g
+        return Math.max(1, Math.round(amountYuan / refPrice));
     }
 
-    private static boolean isExplicitWalletPayment(ParsedPayment payment) {
-        String source = payment.sourceApp == null ? "" : payment.sourceApp;
-        String raw = payment.rawText == null ? "" : payment.rawText;
-        if ("微信".equals(source)) {
-            return raw.contains("退回零钱") || raw.contains("退款方式 退回零钱")
-                    || raw.contains("零钱") || raw.contains("零钱通") || raw.contains("微信零钱");
-        }
-        if ("支付宝".equals(source)) {
-            return raw.contains("支付宝余额") || raw.contains("余额宝") || raw.contains("余额支付");
-        }
+    private static boolean containsAny(String raw, String... words) {
+        if (raw == null) return false;
+        for (String word : words) if (raw.contains(word)) return true;
         return false;
-    }
-
-    private static boolean isWechatIncomeReceipt(ParsedPayment payment) {
-        String source = payment.sourceApp == null ? "" : payment.sourceApp;
-        String raw = payment.rawText == null ? "" : payment.rawText;
-        return "income".equals(payment.type)
-                && "微信".equals(source)
-                && (raw.contains("红包已到账")
-                || raw.contains("微信红包已到账")
-                || raw.contains("收到红包")
-                || raw.contains("转账已收款")
-                || raw.contains("收到转账")
-                || raw.contains("收款到账")
-                || raw.contains("已收款")
-                || raw.contains("退款到账")
-                || raw.contains("退回零钱"));
-    }
-
-    private static String bankCategory(String rawText, String type) {
-        if ("income".equals(type)) {
-            return ClassificationRules.inferCategory(rawText, "", "", type);
-        }
-        String text = rawText == null ? "" : rawText;
-        if (text.contains("红包") || text.contains("塞钱进红包") || text.contains("发红包")) return "发红包";
-        if (text.contains("微信") || text.contains("财付通")) return "其它";
-        if (text.contains("支付宝") || text.contains("淘宝") || text.contains("天猫")) return "日用品";
-        if (text.contains("美团") || text.contains("饿了么") || text.contains("外卖")) return "三餐";
-        if (text.contains("买金") || text.contains("黄金")) return "其它";
-        return ClassificationRules.inferCategory(rawText, "", "", type);
-    }
-
-    private static boolean isBankTransferIncome(ParsedPayment payment) {
-        if (payment == null || !"income".equals(payment.type)) {
-            return false;
-        }
-        String raw = payment.rawText == null ? "" : payment.rawText;
-        return raw.contains("转账") || raw.contains("跨行") || raw.contains("增加");
     }
 }

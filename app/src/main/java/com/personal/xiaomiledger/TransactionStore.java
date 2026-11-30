@@ -5,6 +5,11 @@ import android.content.Context;
 import android.database.Cursor;
 import android.database.sqlite.SQLiteDatabase;
 import android.database.sqlite.SQLiteOpenHelper;
+import java.io.IOException;
+import java.io.OutputStream;
+import java.io.OutputStreamWriter;
+import java.io.Writer;
+import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Calendar;
@@ -14,7 +19,12 @@ import java.util.Locale;
 
 final class TransactionStore extends SQLiteOpenHelper {
     private static final String DB_NAME = "personal_ledger.db";
-    private static final int DB_VERSION = 6;
+    private static final int DB_VERSION = 8;
+    private static final String TOTAL_BUDGET_CATEGORY = "\u603b\u9884\u7b97";
+    private static final String INVESTMENT_FUND_ACCOUNT = "京东基金";
+    private static final String INVESTMENT_GOLD_ACCOUNT = "黄金交易池";
+    private static final String LEGACY_GOLD_ACCOUNT = "京东黄金";
+    private static final String ZHESHANG_BANK_ACCOUNT = "浙商银行";
 
     TransactionStore(Context context) {
         super(context.getApplicationContext(), DB_NAME, null, DB_VERSION);
@@ -22,10 +32,17 @@ final class TransactionStore extends SQLiteOpenHelper {
 
     @Override
     public void onCreate(SQLiteDatabase db) {
-        createAll(db);
-        seedDefaultBook(db);
-        seedDefaultAccounts(db);
-        seedDefaultCategories(db);
+        db.beginTransaction();
+        try {
+            createAll(db);
+            seedDefaultBook(db);
+            seedDefaultAccounts(db);
+            seedDefaultCategories(db);
+            seedDefaultInvestments(db);
+            db.setTransactionSuccessful();
+        } finally {
+            db.endTransaction();
+        }
     }
 
     @Override
@@ -63,6 +80,31 @@ final class TransactionStore extends SQLiteOpenHelper {
         if (oldVersion < 6) {
             seedDefaultAccounts(db);
         }
+        if (oldVersion < 7) {
+            db.beginTransaction();
+            try {
+                createAll(db);
+                safeAddColumn(db, "transactions", "confirm_status INTEGER NOT NULL DEFAULT 1");
+                safeAddColumn(db, "transactions", "confirm_tag TEXT NOT NULL DEFAULT ''");
+                safeAddColumn(db, "transactions", "confirmed_at INTEGER NOT NULL DEFAULT 0");
+                db.execSQL("CREATE INDEX IF NOT EXISTS idx_tx_confirm ON transactions(confirm_status, occurred_at DESC)");
+                createSmartHabits(db);
+                db.setTransactionSuccessful();
+            } finally {
+                db.endTransaction();
+            }
+        }
+        if (oldVersion < 8) {
+            db.beginTransaction();
+            try {
+                createAll(db);
+                createInvestmentHoldings(db);
+                seedDefaultInvestments(db);
+                db.setTransactionSuccessful();
+            } finally {
+                db.endTransaction();
+            }
+        }
     }
 
     private void createAll(SQLiteDatabase db) {
@@ -72,6 +114,8 @@ final class TransactionStore extends SQLiteOpenHelper {
         createCategories(db);
         createBudgets(db);
         createAutoLogs(db);
+        createSmartHabits(db);
+        createInvestmentHoldings(db);
     }
 
     private void createTransactions(SQLiteDatabase db) {
@@ -93,10 +137,17 @@ final class TransactionStore extends SQLiteOpenHelper {
                 "refund_original_id INTEGER NOT NULL DEFAULT 0," +
                 "occurred_at INTEGER NOT NULL," +
                 "created_at INTEGER NOT NULL," +
-                "updated_at INTEGER NOT NULL DEFAULT 0" +
+                "updated_at INTEGER NOT NULL DEFAULT 0," +
+                "confirm_status INTEGER NOT NULL DEFAULT 1," +
+                "confirm_tag TEXT NOT NULL DEFAULT ''," +
+                "confirmed_at INTEGER NOT NULL DEFAULT 0" +
                 ")");
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_transactions_occurred_at ON transactions(occurred_at DESC)");
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_transactions_category ON transactions(category)");
+        try {
+            db.execSQL("CREATE INDEX IF NOT EXISTS idx_tx_confirm ON transactions(confirm_status, occurred_at DESC)");
+        } catch (RuntimeException ignored) {
+        }
     }
 
     private void createAccounts(SQLiteDatabase db) {
@@ -166,6 +217,36 @@ final class TransactionStore extends SQLiteOpenHelper {
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_auto_logs_created ON auto_record_logs(created_at DESC)");
     }
 
+    private void createSmartHabits(SQLiteDatabase db) {
+        db.execSQL("CREATE TABLE IF NOT EXISTS smart_habits (" +
+                "id INTEGER PRIMARY KEY AUTOINCREMENT," +
+                "merchant_key TEXT NOT NULL DEFAULT ''," +
+                "time_slot INTEGER NOT NULL DEFAULT -1," +
+                "amount_bucket INTEGER NOT NULL DEFAULT -1," +
+                "category TEXT NOT NULL," +
+                "purpose_tag TEXT NOT NULL," +
+                "hit_count INTEGER NOT NULL DEFAULT 1," +
+                "last_used_at INTEGER NOT NULL DEFAULT 0," +
+                "UNIQUE(merchant_key, time_slot, amount_bucket, purpose_tag)" +
+                ")");
+    }
+
+    private void createInvestmentHoldings(SQLiteDatabase db) {
+        db.execSQL("CREATE TABLE IF NOT EXISTS investment_holdings (" +
+                "id INTEGER PRIMARY KEY AUTOINCREMENT," +
+                "asset_type TEXT NOT NULL," +
+                "code TEXT NOT NULL," +
+                "name TEXT NOT NULL," +
+                "quantity REAL NOT NULL," +
+                "avg_cost REAL NOT NULL," +
+                "fee_rate REAL NOT NULL DEFAULT 0," +
+                "last_price REAL NOT NULL DEFAULT 0," +
+                "daily_change_pct REAL NOT NULL DEFAULT 0," +
+                "price_date TEXT NOT NULL DEFAULT ''," +
+                "updated_at INTEGER NOT NULL DEFAULT 0" +
+                ")");
+    }
+
     private void safeAddColumn(SQLiteDatabase db, String table, String columnSql) {
         try {
             db.execSQL("ALTER TABLE " + table + " ADD COLUMN " + columnSql);
@@ -229,14 +310,64 @@ final class TransactionStore extends SQLiteOpenHelper {
         db.insertWithOnConflict("categories", null, values, SQLiteDatabase.CONFLICT_IGNORE);
     }
 
+    private void seedDefaultInvestments(SQLiteDatabase db) {
+        long count = 0;
+        try (Cursor cursor = db.rawQuery("SELECT COUNT(*) FROM investment_holdings", null)) {
+            if (cursor.moveToFirst()) {
+                count = cursor.getLong(0);
+            }
+        }
+        if (count == 0) {
+            insertInvestmentSeed(db, "fund", "008702", "华夏黄金ETF联接C",
+                    566.0286, 2.443127, 0.0, 1.6873, 2.31, "2026-11-27");
+            insertInvestmentSeed(db, "fund", "002207", "前海开源金银珠宝混合C",
+                    522.9782, 3.614873, 0.0, 2.1590, 5.83, "2026-11-27");
+            insertInvestmentSeed(db, "fund", "017141", "华宝中证有色金属ETF发起式联接C",
+                    3183.3097, 2.014919, 0.0, 1.1995, 5.67, "2026-11-27");
+            insertInvestmentSeed(db, "fund", "021528", "财通成长优选混合C",
+                    25.0894, 5.922023, 0.0, 2.5170, 12.82, "2026-11-27");
+            insertInvestmentSeed(db, "gold", "1961543816", "浙商黄金",
+                    18.0, 942.76, 0.004, 779.18, 0.0, "2026-11-27");
+        }
+        syncInvestmentAccountBalances(db);
+    }
+
+    private void insertInvestmentSeed(SQLiteDatabase db, String assetType, String code, String name,
+            double quantity, double avgCost, double feeRate, double lastPrice,
+            double dailyChangePct, String priceDate) {
+        ContentValues values = new ContentValues();
+        values.put("asset_type", assetType);
+        values.put("code", code);
+        values.put("name", name);
+        values.put("quantity", quantity);
+        values.put("avg_cost", avgCost);
+        values.put("fee_rate", feeRate);
+        values.put("last_price", lastPrice);
+        values.put("daily_change_pct", dailyChangePct);
+        values.put("price_date", priceDate);
+        values.put("updated_at", System.currentTimeMillis());
+        db.insert("investment_holdings", null, values);
+    }
+
     long insert(Transaction transaction) {
+        if (transaction == null) {
+            return -1;
+        }
         SQLiteDatabase db = getWritableDatabase();
         normalizeTransaction(transaction);
-        long result = db.insertWithOnConflict("transactions", null, transactionValues(transaction), SQLiteDatabase.CONFLICT_IGNORE);
-        if (result != -1) {
+        db.beginTransaction();
+        try {
+            long result = db.insertWithOnConflict("transactions", null, transactionValues(transaction), SQLiteDatabase.CONFLICT_IGNORE);
+            if (result == -1) {
+                return -1;
+            }
+            transaction.id = result;
             applyTransactionToAccount(db, transaction);
+            db.setTransactionSuccessful();
+            return result;
+        } finally {
+            db.endTransaction();
         }
-        return result;
     }
 
     boolean update(Transaction transaction) {
@@ -248,9 +379,16 @@ final class TransactionStore extends SQLiteOpenHelper {
         if (old == null) {
             return false;
         }
+        if (old.confirmStatus == Transaction.CONFIRM_IGNORED
+                || transaction.confirmStatus == Transaction.CONFIRM_IGNORED) {
+            return false;
+        }
         normalizeTransaction(transaction);
         transaction.createdAt = old.createdAt;
         transaction.notificationKey = old.notificationKey;
+        transaction.confirmStatus = old.confirmStatus;
+        transaction.confirmTag = old.confirmTag;
+        transaction.confirmedAt = old.confirmedAt;
         db.beginTransaction();
         try {
             applyTransactionToAccount(db, old, -1);
@@ -283,7 +421,9 @@ final class TransactionStore extends SQLiteOpenHelper {
         SQLiteDatabase db = getWritableDatabase();
         db.beginTransaction();
         try {
-            applyTransactionToAccount(db, tx, -1);
+            if (tx.confirmStatus != Transaction.CONFIRM_IGNORED) {
+                applyTransactionToAccount(db, tx, -1);
+            }
             db.delete("transactions", "id=?", new String[]{String.valueOf(id)});
             db.setTransactionSuccessful();
             return tx;
@@ -293,12 +433,16 @@ final class TransactionStore extends SQLiteOpenHelper {
     }
 
     long reInsert(Transaction tx) {
+        if (tx == null || tx.confirmStatus == Transaction.CONFIRM_IGNORED) {
+            return -1;
+        }
         normalizeTransaction(tx);
         SQLiteDatabase db = getWritableDatabase();
         db.beginTransaction();
         try {
             long newId = db.insertWithOnConflict("transactions", null, transactionValues(tx), SQLiteDatabase.CONFLICT_IGNORE);
             if (newId != -1) {
+                tx.id = newId;
                 applyTransactionToAccount(db, tx, 1);
                 db.setTransactionSuccessful();
             }
@@ -414,7 +558,7 @@ final class TransactionStore extends SQLiteOpenHelper {
         Transaction candidate = null;
         try (Cursor cursor = getReadableDatabase().query(
                 "transactions", null,
-                "type='expense' AND amount_cents=? AND account_name<>? AND occurred_at>=? AND occurred_at<=?",
+                "type='expense' AND amount_cents=? AND account_name<>? AND occurred_at>=? AND occurred_at<=? AND confirm_status<>2",
                 new String[]{
                         String.valueOf(incomingPayment.amountCents),
                         toAccount,
@@ -461,7 +605,7 @@ final class TransactionStore extends SQLiteOpenHelper {
     List<Transaction> recent(int limit) {
         ArrayList<Transaction> results = new ArrayList<>();
         try (Cursor cursor = getReadableDatabase().query(
-                "transactions", null, null, null, null, null,
+                "transactions", null, "confirm_status<>2", null, null, null,
                 "occurred_at DESC", String.valueOf(limit))) {
             while (cursor.moveToNext()) {
                 results.add(fromCursor(cursor));
@@ -474,7 +618,7 @@ final class TransactionStore extends SQLiteOpenHelper {
         ArrayList<Transaction> results = new ArrayList<>();
         try (Cursor cursor = getReadableDatabase().query(
                 "transactions", null,
-                "occurred_at >= ? AND occurred_at < ?",
+                "occurred_at >= ? AND occurred_at < ? AND confirm_status<>2",
                 new String[]{String.valueOf(startMillis), String.valueOf(endMillis)},
                 null, null, "occurred_at DESC")) {
             while (cursor.moveToNext()) {
@@ -493,7 +637,7 @@ final class TransactionStore extends SQLiteOpenHelper {
         ArrayList<Transaction> results = new ArrayList<>();
         try (Cursor cursor = getReadableDatabase().query(
                 "transactions", null,
-                "category LIKE ? OR merchant LIKE ? OR note LIKE ? OR account_name LIKE ? OR target_account LIKE ? OR tags LIKE ? OR source_app LIKE ? OR CAST(amount_cents AS TEXT) LIKE ?",
+                "(category LIKE ? OR merchant LIKE ? OR note LIKE ? OR account_name LIKE ? OR target_account LIKE ? OR tags LIKE ? OR source_app LIKE ? OR CAST(amount_cents AS TEXT) LIKE ?) AND confirm_status<>2",
                 new String[]{like, like, like, like, like, like, like, like},
                 null, null, "occurred_at DESC", String.valueOf(limit))) {
             while (cursor.moveToNext()) {
@@ -588,7 +732,7 @@ final class TransactionStore extends SQLiteOpenHelper {
 
     long sumBetween(String type, long startMillis, long endMillis) {
         try (Cursor cursor = getReadableDatabase().rawQuery(
-                "SELECT COALESCE(SUM(amount_cents), 0) FROM transactions WHERE type=? AND occurred_at>=? AND occurred_at<?",
+                "SELECT COALESCE(SUM(amount_cents), 0) FROM transactions WHERE type=? AND occurred_at>=? AND occurred_at<? AND confirm_status<>2",
                 new String[]{type, String.valueOf(startMillis), String.valueOf(endMillis)})) {
             if (cursor.moveToFirst()) {
                 return cursor.getLong(0);
@@ -599,7 +743,7 @@ final class TransactionStore extends SQLiteOpenHelper {
 
     long categoryExpenseBetween(String category, long startMillis, long endMillis) {
         try (Cursor cursor = getReadableDatabase().rawQuery(
-                "SELECT COALESCE(SUM(amount_cents), 0) FROM transactions WHERE type='expense' AND category=? AND occurred_at>=? AND occurred_at<?",
+                "SELECT COALESCE(SUM(amount_cents), 0) FROM transactions WHERE type='expense' AND category=? AND occurred_at>=? AND occurred_at<? AND confirm_status<>2",
                 new String[]{category, String.valueOf(startMillis), String.valueOf(endMillis)})) {
             if (cursor.moveToFirst()) {
                 return cursor.getLong(0);
@@ -637,6 +781,760 @@ final class TransactionStore extends SQLiteOpenHelper {
         values.put("end_at", range[1]);
         values.put("alert_threshold", 80);
         getWritableDatabase().insertWithOnConflict("budgets", null, values, SQLiteDatabase.CONFLICT_REPLACE);
+    }
+
+    List<InvestmentHolding> allInvestments() {
+        return queryInvestments(getReadableDatabase(), null);
+    }
+
+    List<InvestmentHolding> investmentsByType(String assetType) {
+        return queryInvestments(getReadableDatabase(), normalizeInvestmentType(assetType));
+    }
+
+    InvestmentHolding investmentById(long id) {
+        return investmentById(getReadableDatabase(), id);
+    }
+
+    long upsertInvestment(InvestmentHolding holding) {
+        if (holding == null) {
+            return -1;
+        }
+        SQLiteDatabase db = getWritableDatabase();
+        ContentValues values = investmentValues(holding);
+        db.beginTransaction();
+        try {
+            long id = holding.id;
+            if (id <= 0) {
+                id = db.insert("investment_holdings", null, values);
+                if (id == -1) {
+                    return -1;
+                }
+                holding.id = id;
+            } else {
+                int rows = db.update("investment_holdings", values, "id=?",
+                        new String[]{String.valueOf(id)});
+                if (rows <= 0) {
+                    return -1;
+                }
+            }
+            syncInvestmentAccountBalances(db);
+            db.setTransactionSuccessful();
+            return id;
+        } finally {
+            db.endTransaction();
+        }
+    }
+
+    void deleteInvestment(long id) {
+        if (id <= 0) {
+            return;
+        }
+        SQLiteDatabase db = getWritableDatabase();
+        db.beginTransaction();
+        try {
+            db.delete("investment_holdings", "id=?", new String[]{String.valueOf(id)});
+            syncInvestmentAccountBalances(db);
+            db.setTransactionSuccessful();
+        } finally {
+            db.endTransaction();
+        }
+    }
+
+    void updateInvestmentQuote(long id, double lastPrice, double dailyChangePct, String priceDate, long updatedAt) {
+        if (id <= 0) {
+            return;
+        }
+        SQLiteDatabase db = getWritableDatabase();
+        ContentValues values = new ContentValues();
+        values.put("last_price", lastPrice);
+        values.put("daily_change_pct", dailyChangePct);
+        values.put("price_date", priceDate == null ? "" : priceDate);
+        values.put("updated_at", updatedAt);
+        db.beginTransaction();
+        try {
+            db.update("investment_holdings", values, "id=?", new String[]{String.valueOf(id)});
+            syncInvestmentAccountBalances(db);
+            db.setTransactionSuccessful();
+        } finally {
+            db.endTransaction();
+        }
+    }
+
+    void recordGoldTrade(long id, boolean isBuy, double grams, double unitPrice) {
+        recordGoldTrade(id, isBuy, grams, unitPrice, true, -1.0);
+    }
+
+    /**
+     * 记录黄金买卖：
+     * - 买入：从「浙商银行」扣款，流入「黄金交易池」并按加权法重算均价。
+     * - 卖出/赎回：从「黄金交易池」扣减克重，实际到账金额（已扣赎回手续费）回款至「浙商银行」。
+     */
+    void recordGoldTrade(long id, boolean isBuy, double grams, double unitPrice,
+                         boolean syncZheshangBank, double actualBankAmountYuan) {
+        if (id <= 0 || grams <= 0) {
+            return;
+        }
+        SQLiteDatabase db = getWritableDatabase();
+        db.beginTransaction();
+        try {
+            InvestmentHolding holding = investmentById(db, id);
+            if (holding == null) {
+                return;
+            }
+            double newQuantity;
+            double newAvgCost;
+            long zheshangDeltaCents = 0L;
+            if (isBuy) {
+                newQuantity = holding.quantity + grams;
+                newAvgCost = newQuantity > 0
+                        ? (holding.quantity * holding.avgCost + grams * unitPrice) / newQuantity
+                        : 0;
+                zheshangDeltaCents = -Math.round(grams * unitPrice * 100.0);
+            } else {
+                double soldGrams = Math.min(holding.quantity, grams);
+                newQuantity = Math.max(0, holding.quantity - soldGrams);
+                newAvgCost = newQuantity > 0 ? holding.avgCost : 0;
+                if (actualBankAmountYuan > 0) {
+                    zheshangDeltaCents = Math.round(actualBankAmountYuan * 100.0);
+                } else {
+                    zheshangDeltaCents = Math.round(soldGrams * unitPrice * 100.0);
+                }
+            }
+            ContentValues values = new ContentValues();
+            values.put("quantity", newQuantity);
+            values.put("avg_cost", newAvgCost);
+            values.put("updated_at", System.currentTimeMillis());
+            db.update("investment_holdings", values, "id=?", new String[]{String.valueOf(id)});
+
+            if (syncZheshangBank && zheshangDeltaCents != 0L) {
+                ensureAssetAccountExists(db, ZHESHANG_BANK_ACCOUNT, 18);
+                db.execSQL("UPDATE accounts SET balance_cents = balance_cents + ? WHERE name = ?",
+                        new Object[]{zheshangDeltaCents, ZHESHANG_BANK_ACCOUNT});
+            }
+            syncInvestmentAccountBalances(db);
+            db.setTransactionSuccessful();
+        } finally {
+            db.endTransaction();
+        }
+    }
+
+    void syncInvestmentAccountBalances() {
+        SQLiteDatabase db = getWritableDatabase();
+        db.beginTransaction();
+        try {
+            syncInvestmentAccountBalances(db);
+            db.setTransactionSuccessful();
+        } finally {
+            db.endTransaction();
+        }
+    }
+
+    long totalInvestmentValueCents(String assetType) {
+        long total = 0;
+        for (InvestmentHolding holding : queryInvestments(getReadableDatabase(), normalizeInvestmentType(assetType))) {
+            total += holding.grossValueCents();
+        }
+        return total;
+    }
+
+    long totalInvestmentProfitCents(String assetType) {
+        long total = 0;
+        for (InvestmentHolding holding : queryInvestments(getReadableDatabase(), normalizeInvestmentType(assetType))) {
+            total += holding.profitCents();
+        }
+        return total;
+    }
+
+    private List<InvestmentHolding> queryInvestments(SQLiteDatabase db, String assetType) {
+        ArrayList<InvestmentHolding> results = new ArrayList<>();
+        String selection = assetType == null ? null : "asset_type=?";
+        String[] args = assetType == null ? null : new String[]{assetType};
+        try (Cursor cursor = db.query("investment_holdings", null, selection, args,
+                null, null, "asset_type ASC, id ASC")) {
+            while (cursor.moveToNext()) {
+                results.add(investmentFromCursor(cursor));
+            }
+        }
+        return results;
+    }
+
+    private InvestmentHolding investmentById(SQLiteDatabase db, long id) {
+        if (id <= 0) {
+            return null;
+        }
+        try (Cursor cursor = db.query("investment_holdings", null, "id=?",
+                new String[]{String.valueOf(id)}, null, null, null, "1")) {
+            if (cursor.moveToFirst()) {
+                return investmentFromCursor(cursor);
+            }
+        }
+        return null;
+    }
+
+    private ContentValues investmentValues(InvestmentHolding holding) {
+        if (holding.updatedAt <= 0) {
+            holding.updatedAt = System.currentTimeMillis();
+        }
+        ContentValues values = new ContentValues();
+        values.put("asset_type", holding.assetType == null ? "" : holding.assetType.trim());
+        values.put("code", holding.code == null ? "" : holding.code.trim());
+        values.put("name", holding.name == null ? "" : holding.name.trim());
+        values.put("quantity", holding.quantity);
+        values.put("avg_cost", holding.avgCost);
+        values.put("fee_rate", holding.feeRate);
+        values.put("last_price", holding.lastPrice);
+        values.put("daily_change_pct", holding.dailyChangePct);
+        values.put("price_date", holding.priceDate == null ? "" : holding.priceDate);
+        values.put("updated_at", holding.updatedAt);
+        return values;
+    }
+
+    private InvestmentHolding investmentFromCursor(Cursor cursor) {
+        InvestmentHolding holding = new InvestmentHolding();
+        holding.id = cursor.getLong(cursor.getColumnIndexOrThrow("id"));
+        holding.assetType = cursor.getString(cursor.getColumnIndexOrThrow("asset_type"));
+        holding.code = cursor.getString(cursor.getColumnIndexOrThrow("code"));
+        holding.name = cursor.getString(cursor.getColumnIndexOrThrow("name"));
+        holding.quantity = cursor.getDouble(cursor.getColumnIndexOrThrow("quantity"));
+        holding.avgCost = cursor.getDouble(cursor.getColumnIndexOrThrow("avg_cost"));
+        holding.feeRate = cursor.getDouble(cursor.getColumnIndexOrThrow("fee_rate"));
+        holding.lastPrice = cursor.getDouble(cursor.getColumnIndexOrThrow("last_price"));
+        holding.dailyChangePct = cursor.getDouble(cursor.getColumnIndexOrThrow("daily_change_pct"));
+        holding.priceDate = cursor.getString(cursor.getColumnIndexOrThrow("price_date"));
+        holding.updatedAt = cursor.getLong(cursor.getColumnIndexOrThrow("updated_at"));
+        return holding;
+    }
+
+    private void syncInvestmentAccountBalances(SQLiteDatabase db) {
+        // 清理旧版「京东黄金」账户名，统一改为「黄金交易池」，避免总资产重复计算
+        db.delete("accounts", "name=?", new String[]{LEGACY_GOLD_ACCOUNT});
+        ensureAssetAccountExists(db, ZHESHANG_BANK_ACCOUNT, 18);
+        syncInvestmentAccount(db, INVESTMENT_FUND_ACCOUNT, sumPoolValueCents(db, "fund"), 90);
+        syncInvestmentAccount(db, INVESTMENT_GOLD_ACCOUNT, sumPoolValueCents(db, "gold"), 91);
+    }
+
+    private long sumPoolValueCents(SQLiteDatabase db, String assetType) {
+        long total = 0;
+        try (Cursor cursor = db.rawQuery(
+                "SELECT quantity, last_price FROM investment_holdings WHERE asset_type=?",
+                new String[]{assetType})) {
+            while (cursor.moveToNext()) {
+                total += Math.round(cursor.getDouble(0) * cursor.getDouble(1) * 100.0);
+            }
+        }
+        return total;
+    }
+
+    private void ensureAssetAccountExists(SQLiteDatabase db, String accountName, int sortOrder) {
+        ContentValues insert = new ContentValues();
+        insert.put("name", accountName);
+        insert.put("kind", "asset");
+        insert.put("account_type", "asset");
+        insert.put("currency", "CNY");
+        insert.put("include_in_total", 1);
+        insert.put("is_active", 1);
+        insert.put("balance_cents", 0L);
+        insert.put("sort_order", sortOrder);
+        insert.put("created_at", System.currentTimeMillis());
+        db.insertWithOnConflict("accounts", null, insert, SQLiteDatabase.CONFLICT_IGNORE);
+    }
+
+    private void syncInvestmentAccount(SQLiteDatabase db, String accountName, long balanceCents, int sortOrder) {
+        ContentValues insert = new ContentValues();
+        insert.put("name", accountName);
+        insert.put("kind", "asset");
+        insert.put("account_type", "investment");
+        insert.put("currency", "CNY");
+        insert.put("include_in_total", 1);
+        insert.put("is_active", 1);
+        insert.put("balance_cents", balanceCents);
+        insert.put("sort_order", sortOrder);
+        insert.put("created_at", System.currentTimeMillis());
+        db.insertWithOnConflict("accounts", null, insert, SQLiteDatabase.CONFLICT_IGNORE);
+
+        ContentValues update = new ContentValues();
+        update.put("account_type", "investment");
+        update.put("include_in_total", 1);
+        update.put("is_active", 1);
+        update.put("balance_cents", balanceCents);
+        db.update("accounts", update, "name=?", new String[]{accountName});
+    }
+
+    private static String normalizeInvestmentType(String assetType) {
+        if (assetType == null) {
+            return null;
+        }
+        String value = assetType.trim();
+        return value.length() == 0 ? null : value;
+    }
+
+    long insertPending(Transaction tx) {
+        if (tx == null) {
+            return -1;
+        }
+        tx.confirmStatus = Transaction.CONFIRM_PENDING;
+        tx.confirmTag = "";
+        tx.confirmedAt = 0L;
+        return insert(tx);
+    }
+
+    List<Transaction> pendingTransactions(int limit) {
+        ArrayList<Transaction> results = new ArrayList<>();
+        int safeLimit = limit <= 0 ? 50 : limit;
+        try (Cursor cursor = getReadableDatabase().query(
+                "transactions", null, "confirm_status=0", null, null, null,
+                "occurred_at DESC", String.valueOf(safeLimit))) {
+            while (cursor.moveToNext()) {
+                results.add(fromCursor(cursor));
+            }
+        }
+        return results;
+    }
+
+    int pendingCount() {
+        try (Cursor cursor = getReadableDatabase().rawQuery(
+                "SELECT COUNT(*) FROM transactions WHERE confirm_status=0", null)) {
+            if (cursor.moveToFirst()) {
+                return cursor.getInt(0);
+            }
+        }
+        return 0;
+    }
+
+    boolean confirmTransaction(long id, String category, String purposeTag, String note, boolean learnHabit) {
+        if (id <= 0) {
+            return false;
+        }
+        SQLiteDatabase db = getWritableDatabase();
+        db.beginTransaction();
+        try {
+            Transaction old = transactionById(db, id);
+            if (old == null || old.confirmStatus == Transaction.CONFIRM_IGNORED) {
+                return false;
+            }
+            long now = System.currentTimeMillis();
+            String cleanCategory = category == null || category.trim().length() == 0
+                    ? (old.category == null ? "" : old.category)
+                    : category.trim();
+            String cleanTag = purposeTag == null ? "" : purposeTag.trim();
+            ContentValues values = new ContentValues();
+            values.put("category", cleanCategory);
+            values.put("confirm_tag", cleanTag);
+            if (cleanTag.length() > 0) {
+                values.put("tags", cleanTag);
+            }
+            if (note != null) {
+                values.put("note", note);
+            }
+            values.put("confirm_status", Transaction.CONFIRM_CONFIRMED);
+            values.put("confirmed_at", now);
+            values.put("updated_at", now);
+            int rows = db.update("transactions", values, "id=? AND confirm_status<>2",
+                    new String[]{String.valueOf(id)});
+            if (rows <= 0) {
+                return false;
+            }
+            if (learnHabit && old.confirmStatus == Transaction.CONFIRM_PENDING) {
+                String merchantKey = normalizeMerchantKey(old.merchant, old.sourceApp);
+                int timeSlot = computeTimeSlot(old.occurredAt > 0 ? old.occurredAt : now);
+                int amountBucket = computeAmountBucket(old.amountCents);
+                recordHabitOn(db, merchantKey, timeSlot, amountBucket, cleanCategory, cleanTag, now);
+                if (merchantKey.length() > 0) {
+                    recordHabitOn(db, "", timeSlot, amountBucket, cleanCategory, cleanTag, now);
+                }
+            }
+            db.setTransactionSuccessful();
+            return true;
+        } finally {
+            db.endTransaction();
+        }
+    }
+
+    boolean ignorePendingTransaction(long id) {
+        if (id <= 0) {
+            return false;
+        }
+        SQLiteDatabase db = getWritableDatabase();
+        db.beginTransaction();
+        try {
+            Transaction old = transactionById(db, id);
+            if (old == null) {
+                return false;
+            }
+            if (old.confirmStatus == Transaction.CONFIRM_IGNORED) {
+                db.setTransactionSuccessful();
+                return true;
+            }
+            if (old.confirmStatus != Transaction.CONFIRM_PENDING) {
+                return false;
+            }
+            long now = System.currentTimeMillis();
+            ContentValues values = new ContentValues();
+            values.put("confirm_status", Transaction.CONFIRM_IGNORED);
+            values.put("confirmed_at", now);
+            values.put("updated_at", now);
+            int rows = db.update("transactions", values, "id=? AND confirm_status=0",
+                    new String[]{String.valueOf(id)});
+            if (rows != 1) {
+                return false;
+            }
+            applyTransactionToAccount(db, old, -1);
+            db.setTransactionSuccessful();
+            return true;
+        } finally {
+            db.endTransaction();
+        }
+    }
+
+    long enrichRecentTransaction(Transaction incoming, long windowMs) {
+        if (incoming == null
+                || incoming.accountName == null
+                || incoming.accountName.length() == 0
+                || incoming.amountCents <= 0) {
+            return -1L;
+        }
+        long center = incoming.occurredAt > 0 ? incoming.occurredAt : System.currentTimeMillis();
+        long window = windowMs > 0 ? windowMs : 300000L;
+        SQLiteDatabase db = getWritableDatabase();
+        Transaction match = null;
+        try (Cursor cursor = db.query(
+                "transactions", null,
+                "account_name=? AND type=? AND amount_cents=? AND occurred_at>=? AND occurred_at<=? AND confirm_status<>2",
+                new String[]{
+                        incoming.accountName,
+                        incoming.type == null ? "" : incoming.type,
+                        String.valueOf(incoming.amountCents),
+                        String.valueOf(center - window),
+                        String.valueOf(center + window)
+                },
+                null, null, "occurred_at DESC", "1")) {
+            if (cursor.moveToFirst()) {
+                match = fromCursor(cursor);
+            }
+        }
+        if (match == null) {
+            return -1L;
+        }
+        ContentValues values = new ContentValues();
+        boolean changed = false;
+        String incomingMerchant = incoming.merchant == null ? "" : incoming.merchant.trim();
+        String matchMerchant = match.merchant == null ? "" : match.merchant.trim();
+        if (incomingMerchant.length() > matchMerchant.length()) {
+            values.put("merchant", incomingMerchant);
+            changed = true;
+        }
+        String matchNote = match.note == null ? "" : match.note.trim();
+        String mergedNote = appendText(match.note, incoming.note);
+        if (!mergedNote.equals(matchNote)) {
+            values.put("note", mergedNote);
+            changed = true;
+        }
+        String matchRawText = match.rawText == null ? "" : match.rawText.trim();
+        String mergedRawText = appendText(match.rawText, incoming.rawText);
+        if (!mergedRawText.equals(matchRawText)) {
+            values.put("raw_text", mergedRawText);
+            changed = true;
+        }
+        if (changed) {
+            values.put("updated_at", System.currentTimeMillis());
+            db.update("transactions", values, "id=? AND confirm_status<>2",
+                    new String[]{String.valueOf(match.id)});
+        }
+        return match.id;
+    }
+
+    List<SmartHabit> querySmartHabits(String merchantKey, int timeSlot, int amountBucket) {
+        ArrayList<SmartHabit> results = new ArrayList<>();
+        String key = merchantKey == null ? "" : merchantKey.trim();
+        String sql = "SELECT id, merchant_key, time_slot, amount_bucket, category, purpose_tag, hit_count, last_used_at, "
+                + "((CASE WHEN merchant_key=? THEN 4 ELSE 0 END)"
+                + " + (CASE WHEN time_slot=? THEN 2 ELSE 0 END)"
+                + " + (CASE WHEN amount_bucket=? THEN 2 ELSE 0 END)) AS score "
+                + "FROM smart_habits "
+                + "WHERE merchant_key=? OR merchant_key='' OR time_slot=? OR amount_bucket=? "
+                + "ORDER BY score DESC, hit_count DESC, last_used_at DESC, id DESC";
+        try (Cursor cursor = getReadableDatabase().rawQuery(sql, new String[]{
+                key, String.valueOf(timeSlot), String.valueOf(amountBucket),
+                key, String.valueOf(timeSlot), String.valueOf(amountBucket)
+        })) {
+            while (cursor.moveToNext()) {
+                SmartHabit habit = new SmartHabit();
+                habit.id = cursor.getLong(cursor.getColumnIndexOrThrow("id"));
+                habit.merchantKey = cursor.getString(cursor.getColumnIndexOrThrow("merchant_key"));
+                habit.timeSlot = cursor.getInt(cursor.getColumnIndexOrThrow("time_slot"));
+                habit.amountBucket = cursor.getInt(cursor.getColumnIndexOrThrow("amount_bucket"));
+                habit.category = cursor.getString(cursor.getColumnIndexOrThrow("category"));
+                habit.purposeTag = cursor.getString(cursor.getColumnIndexOrThrow("purpose_tag"));
+                habit.hitCount = cursor.getInt(cursor.getColumnIndexOrThrow("hit_count"));
+                habit.lastUsedAt = cursor.getLong(cursor.getColumnIndexOrThrow("last_used_at"));
+                results.add(habit);
+            }
+        }
+        return results;
+    }
+
+    void recordSmartHabit(String merchantKey, int timeSlot, int amountBucket, String category, String purposeTag) {
+        SQLiteDatabase db = getWritableDatabase();
+        db.beginTransaction();
+        try {
+            recordHabitOn(db, merchantKey == null ? "" : merchantKey.trim(), timeSlot, amountBucket,
+                    category, purposeTag, System.currentTimeMillis());
+            db.setTransactionSuccessful();
+        } finally {
+            db.endTransaction();
+        }
+    }
+
+    BudgetProgress currentMonthBudgetProgress(String category, long nowMs) {
+        long now = nowMs > 0 ? nowMs : System.currentTimeMillis();
+        long[] range = monthRange(now);
+        String cleanCategory = category == null ? "" : category.trim();
+        boolean total = cleanCategory.length() == 0 || TOTAL_BUDGET_CATEGORY.equals(cleanCategory);
+        SQLiteDatabase db = getReadableDatabase();
+        Budget budget = findCurrentBudget(db, total ? TOTAL_BUDGET_CATEGORY : cleanCategory,
+                range[0], range[1], total);
+        long spent = total
+                ? sumBetween("expense", range[0], range[1])
+                : categoryExpenseBetween(cleanCategory, range[0], range[1]);
+        BudgetProgress progress = new BudgetProgress();
+        progress.budgetCents = budget == null ? 0 : budget.amountCents;
+        progress.spentCents = spent;
+        progress.remainingCents = progress.budgetCents - spent;
+        if (progress.budgetCents <= 0) {
+            progress.percent = 0;
+        } else {
+            long percent = Math.round(spent * 100.0 / progress.budgetCents);
+            progress.percent = percent > Integer.MAX_VALUE ? Integer.MAX_VALUE : (int) percent;
+        }
+        progress.overBudget = progress.budgetCents > 0 && spent > progress.budgetCents;
+        Calendar calendar = Calendar.getInstance();
+        calendar.setTimeInMillis(now);
+        int dayOfMonth = calendar.get(Calendar.DAY_OF_MONTH);
+        int lastDay = calendar.getActualMaximum(Calendar.DAY_OF_MONTH);
+        progress.daysLeft = Math.max(1, lastDay - dayOfMonth + 1);
+        progress.dailyAllowanceCents = progress.remainingCents > 0
+                ? progress.remainingCents / progress.daysLeft
+                : 0;
+        return progress;
+    }
+
+    int exportCsv(OutputStream out, long fromMs, long toMs) throws IOException {
+        if (out == null) {
+            throw new IOException("output stream is null");
+        }
+        SimpleDateFormat format = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.CHINA);
+        Writer writer = new OutputStreamWriter(out, StandardCharsets.UTF_8);
+        writer.write('\uFEFF');
+        writer.write("时间,类型,金额,分类,商户,备注,账户,目标账户,来源,标签,确认标签,确认状态\r\n");
+        int count = 0;
+        String sql = "SELECT occurred_at, type, amount_cents, category, merchant, note, account_name, "
+                + "target_account, source_app, tags, confirm_tag, confirm_status FROM transactions "
+                + "WHERE occurred_at>=? AND occurred_at<? AND confirm_status<>2 ORDER BY occurred_at ASC, id ASC";
+        try (Cursor cursor = getReadableDatabase().rawQuery(sql,
+                new String[]{String.valueOf(fromMs), String.valueOf(toMs)})) {
+            while (cursor.moveToNext()) {
+                StringBuilder row = new StringBuilder();
+                row.append(csvField(format.format(new Date(cursor.getLong(0))))).append(',');
+                row.append(csvField(typeLabel(cursor.getString(1)))).append(',');
+                row.append(csvField(PaymentParser.formatMoney(cursor.getLong(2)))).append(',');
+                row.append(csvField(cursor.getString(3))).append(',');
+                row.append(csvField(cursor.getString(4))).append(',');
+                row.append(csvField(cursor.getString(5))).append(',');
+                row.append(csvField(cursor.getString(6))).append(',');
+                row.append(csvField(cursor.getString(7))).append(',');
+                row.append(csvField(cursor.getString(8))).append(',');
+                row.append(csvField(cursor.getString(9))).append(',');
+                row.append(csvField(cursor.getString(10))).append(',');
+                row.append(csvField(confirmStatusLabel(cursor.getInt(11))));
+                row.append("\r\n");
+                writer.write(row.toString());
+                count++;
+            }
+        }
+        writer.flush();
+        return count;
+    }
+
+    static int computeTimeSlot(long millis) {
+        Calendar calendar = Calendar.getInstance();
+        calendar.setTimeInMillis(millis);
+        int hour = calendar.get(Calendar.HOUR_OF_DAY);
+        if (hour >= 5 && hour < 10) {
+            return 0;
+        }
+        if (hour >= 10 && hour < 14) {
+            return 1;
+        }
+        if (hour >= 14 && hour < 17) {
+            return 2;
+        }
+        if (hour >= 17 && hour < 21) {
+            return 3;
+        }
+        return 4;
+    }
+
+    static int computeAmountBucket(long amountCents) {
+        long amount = Math.abs(amountCents);
+        if (amount <= 500) {
+            return 0;
+        }
+        if (amount <= 1500) {
+            return 1;
+        }
+        if (amount <= 3500) {
+            return 2;
+        }
+        if (amount <= 10000) {
+            return 3;
+        }
+        return 4;
+    }
+
+    static String normalizeMerchantKey(String merchant, String sourceApp) {
+        String key = normalizeMerchantText(merchant);
+        if (key.length() == 0) {
+            key = normalizeMerchantText(sourceApp);
+        }
+        return key.length() > 48 ? key.substring(0, 48) : key;
+    }
+
+    private static String normalizeMerchantText(String value) {
+        String text = value == null ? "" : value.trim().toLowerCase(Locale.CHINA);
+        if (text.length() == 0) {
+            return "";
+        }
+        StringBuilder builder = new StringBuilder(text.length());
+        for (int i = 0; i < text.length(); i++) {
+            char c = text.charAt(i);
+            if (Character.isLetterOrDigit(c)) {
+                builder.append(c);
+            }
+        }
+        String cleaned = builder.toString();
+        String[] suffixes = new String[]{"有限责任公司", "股份有限公司", "有限公司", "公司", "旗舰店", "专营店", "官方店"};
+        for (String suffix : suffixes) {
+            if (cleaned.endsWith(suffix) && cleaned.length() > suffix.length()) {
+                cleaned = cleaned.substring(0, cleaned.length() - suffix.length());
+                break;
+            }
+        }
+        return cleaned;
+    }
+
+    private void recordHabitOn(SQLiteDatabase db, String merchantKey, int timeSlot, int amountBucket,
+            String category, String purposeTag, long now) {
+        String key = merchantKey == null ? "" : merchantKey.trim();
+        String cat = category == null ? "" : category;
+        String tag = purposeTag == null ? "" : purposeTag;
+        ContentValues values = new ContentValues();
+        values.put("merchant_key", key);
+        values.put("time_slot", timeSlot);
+        values.put("amount_bucket", amountBucket);
+        values.put("category", cat);
+        values.put("purpose_tag", tag);
+        values.put("hit_count", 1);
+        values.put("last_used_at", now);
+        long id = db.insertWithOnConflict("smart_habits", null, values, SQLiteDatabase.CONFLICT_IGNORE);
+        if (id == -1L) {
+            db.execSQL("UPDATE smart_habits SET hit_count=hit_count+1, last_used_at=?, category=?, purpose_tag=? "
+                            + "WHERE merchant_key=? AND time_slot=? AND amount_bucket=? AND purpose_tag=?",
+                    new Object[]{now, cat, tag, key, timeSlot, amountBucket, tag});
+        }
+    }
+
+    private Budget findCurrentBudget(SQLiteDatabase db, String category, long startMillis, long endMillis, boolean total) {
+        String where = "period='month' AND start_at<=? AND end_at>? AND "
+                + (total ? "(category IS NULL OR category='' OR category=?)" : "category=?");
+        String[] args = total
+                ? new String[]{String.valueOf(startMillis), String.valueOf(endMillis), category}
+                : new String[]{String.valueOf(startMillis), String.valueOf(endMillis), category};
+        try (Cursor cursor = db.query("budgets", null, where, args, null, null, "start_at DESC", "1")) {
+            if (cursor.moveToFirst()) {
+                Budget budget = new Budget();
+                budget.id = cursor.getLong(cursor.getColumnIndexOrThrow("id"));
+                budget.period = cursor.getString(cursor.getColumnIndexOrThrow("period"));
+                budget.category = cursor.getString(cursor.getColumnIndexOrThrow("category"));
+                budget.amountCents = cursor.getLong(cursor.getColumnIndexOrThrow("amount_cents"));
+                budget.startAt = cursor.getLong(cursor.getColumnIndexOrThrow("start_at"));
+                budget.endAt = cursor.getLong(cursor.getColumnIndexOrThrow("end_at"));
+                budget.alertThreshold = cursor.getInt(cursor.getColumnIndexOrThrow("alert_threshold"));
+                return budget;
+            }
+        }
+        return null;
+    }
+
+    private Transaction transactionById(SQLiteDatabase db, long id) {
+        try (Cursor cursor = db.query("transactions", null, "id=?",
+                new String[]{String.valueOf(id)}, null, null, null, "1")) {
+            if (cursor.moveToFirst()) {
+                return fromCursor(cursor);
+            }
+        }
+        return null;
+    }
+
+    private static String csvField(String value) {
+        String text = value == null ? "" : value;
+        if (text.indexOf(',') >= 0 || text.indexOf('"') >= 0
+                || text.indexOf('\n') >= 0 || text.indexOf('\r') >= 0) {
+            return "\"" + text.replace("\"", "\"\"") + "\"";
+        }
+        return text;
+    }
+
+    private static String typeLabel(String type) {
+        if ("expense".equals(type)) return "支出";
+        if ("income".equals(type)) return "收入";
+        if ("transfer".equals(type)) return "转账";
+        if ("refund".equals(type)) return "退款";
+        if ("adjustment".equals(type)) return "平账";
+        return type == null ? "" : type;
+    }
+
+    private static String confirmStatusLabel(int status) {
+        if (status == Transaction.CONFIRM_PENDING) return "待确认";
+        if (status == Transaction.CONFIRM_IGNORED) return "已忽略";
+        return "已确认";
+    }
+
+    private static long[] monthRange(long millis) {
+        Calendar start = Calendar.getInstance();
+        start.setTimeInMillis(millis);
+        start.set(Calendar.DAY_OF_MONTH, 1);
+        start.set(Calendar.HOUR_OF_DAY, 0);
+        start.set(Calendar.MINUTE, 0);
+        start.set(Calendar.SECOND, 0);
+        start.set(Calendar.MILLISECOND, 0);
+        Calendar end = (Calendar) start.clone();
+        end.add(Calendar.MONTH, 1);
+        return new long[]{start.getTimeInMillis(), end.getTimeInMillis()};
+    }
+
+    List<Transaction> transactionsBetween(long startMillis, long endMillis) {
+        return between(startMillis, endMillis);
+    }
+
+    static final class SmartHabit {
+        long id;
+        String merchantKey;
+        int timeSlot;
+        int amountBucket;
+        String category;
+        String purposeTag;
+        int hitCount;
+        long lastUsedAt;
+    }
+
+    static final class BudgetProgress {
+        long budgetCents;
+        long spentCents;
+        long remainingCents;
+        long dailyAllowanceCents;
+        int daysLeft;
+        int percent;
+        boolean overBudget;
     }
 
     List<AutoRecordLog> autoLogs(int limit) {
@@ -686,6 +1584,17 @@ final class TransactionStore extends SQLiteOpenHelper {
         if (transaction.occurredAt <= 0) transaction.occurredAt = now;
         if (transaction.createdAt <= 0) transaction.createdAt = now;
         if (transaction.updatedAt <= 0) transaction.updatedAt = now;
+        if (transaction.confirmTag == null) transaction.confirmTag = "";
+        if (transaction.confirmStatus != Transaction.CONFIRM_PENDING
+                && transaction.confirmStatus != Transaction.CONFIRM_CONFIRMED
+                && transaction.confirmStatus != Transaction.CONFIRM_IGNORED) {
+            transaction.confirmStatus = Transaction.CONFIRM_CONFIRMED;
+        }
+        if (transaction.confirmStatus == Transaction.CONFIRM_CONFIRMED && transaction.confirmedAt <= 0) {
+            transaction.confirmedAt = now;
+        } else if (transaction.confirmStatus == Transaction.CONFIRM_PENDING) {
+            transaction.confirmedAt = 0L;
+        }
     }
 
     private ContentValues transactionValues(Transaction transaction) {
@@ -707,6 +1616,9 @@ final class TransactionStore extends SQLiteOpenHelper {
         values.put("occurred_at", transaction.occurredAt);
         values.put("created_at", transaction.createdAt);
         values.put("updated_at", transaction.updatedAt);
+        values.put("confirm_status", transaction.confirmStatus);
+        values.put("confirm_tag", transaction.confirmTag);
+        values.put("confirmed_at", transaction.confirmedAt);
         return values;
     }
 
@@ -837,6 +1749,19 @@ final class TransactionStore extends SQLiteOpenHelper {
         transaction.occurredAt = cursor.getLong(cursor.getColumnIndexOrThrow("occurred_at"));
         transaction.createdAt = cursor.getLong(cursor.getColumnIndexOrThrow("created_at"));
         transaction.updatedAt = cursor.getLong(cursor.getColumnIndexOrThrow("updated_at"));
+        int confirmStatusIndex = cursor.getColumnIndex("confirm_status");
+        if (confirmStatusIndex >= 0) {
+            transaction.confirmStatus = cursor.getInt(confirmStatusIndex);
+        }
+        int confirmTagIndex = cursor.getColumnIndex("confirm_tag");
+        if (confirmTagIndex >= 0) {
+            String tag = cursor.getString(confirmTagIndex);
+            transaction.confirmTag = tag == null ? "" : tag;
+        }
+        int confirmedAtIndex = cursor.getColumnIndex("confirmed_at");
+        if (confirmedAtIndex >= 0) {
+            transaction.confirmedAt = cursor.getLong(confirmedAtIndex);
+        }
         return transaction;
     }
 

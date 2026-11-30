@@ -8,11 +8,9 @@ import android.graphics.drawable.Drawable;
 import android.net.Uri;
 import android.os.Bundle;
 import android.provider.Settings;
-import android.view.View;
-import android.text.Editable;
 import android.text.InputType;
-import android.text.TextWatcher;
 import android.view.Gravity;
+import android.view.View;
 import android.view.ViewGroup;
 import android.widget.Button;
 import android.widget.EditText;
@@ -21,16 +19,22 @@ import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.Switch;
 import android.widget.TextView;
-import java.io.File;
+import android.widget.Toast;
+import java.io.OutputStream;
+import java.text.SimpleDateFormat;
+import java.util.Date;
+import java.util.Locale;
 
+/**
+ * 钱迹风设置与数据导出页
+ */
 public class SettingsActivity extends Activity {
     private static final int REQ_BG = 1;
     private static final int REQ_AVATAR = 2;
+    private static final int REQ_EXPORT_CSV = 3;
 
     private ImageView bgPreview;
-    private TextView bgLabel;
     private ImageView avatarPreview;
-    private TextView avatarLabel;
     private EditText displayNameInput;
     private EditText signatureInput;
     private EditText notifyNameInput;
@@ -43,97 +47,112 @@ public class SettingsActivity extends Activity {
     }
 
     private void buildUi() {
+        LinearLayout page = new LinearLayout(this);
+        page.setOrientation(LinearLayout.VERTICAL);
+        page.setBackgroundColor(Ui.pageBgColor(this));
+        page.addView(Ui.topBar(this, "设置与数据", null));
+
         ScrollView scroll = new ScrollView(this);
-        scroll.setBackgroundColor(Ui.PAPER);
+        scroll.setOverScrollMode(View.OVER_SCROLL_NEVER);
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setPadding(Ui.dp(this, 18), Ui.dp(this, 16), Ui.dp(this, 18), Ui.dp(this, 30));
+        root.setPadding(Ui.dp(this, 14), Ui.dp(this, 8), Ui.dp(this, 14), Ui.dp(this, 30));
+        Ui.applyBottomNavInset(root, 30);
         scroll.addView(root);
+        page.addView(scroll, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
 
-        LinearLayout top = Ui.row(this);
-        TextView back = Ui.text(this, "‹", 38, Ui.INK, Typeface.NORMAL);
-        back.setGravity(Gravity.CENTER);
-        back.setOnClickListener(v -> finish());
-        top.addView(back, new LinearLayout.LayoutParams(Ui.dp(this, 42), Ui.dp(this, 42)));
-        top.addView(Ui.text(this, "设置·关于", 25, Ui.INK, Typeface.BOLD),
-                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
-        root.addView(top);
-
-        // ── 外观卡片 ──
-        root.addView(sectionTitle("外观"));
-
-        LinearLayout lookCard = Ui.card(this);
-        lookCard.addView(bgRow());
-        lookCard.addView(Ui.spacer(this, 16));
-        lookCard.addView(avatarRow());
-        root.addView(lookCard);
-
-        // ── 个人化卡片 ──
-        root.addView(sectionTitle("个人化"));
-
-        LinearLayout profileCard = Ui.card(this);
-        profileCard.addView(editRow("昵称", displayNameInput = editField(PrefsManager.getDisplayName(this))));
-        profileCard.addView(Ui.spacer(this, 10));
-        profileCard.addView(editRow("签名", signatureInput = editField(PrefsManager.getSignature(this))));
-        profileCard.addView(Ui.spacer(this, 10));
-        profileCard.addView(editRow("提醒名称", notifyNameInput = editField(PrefsManager.getNotifyName(this))));
-        root.addView(profileCard);
-
-        // ── 权限卡片 ──
-        root.addView(sectionTitle("权限"));
-
+        // ── 自动记账权限 ──
+        root.addView(sectionTitle("自动记账与智能确认"));
         LinearLayout permCard = Ui.card(this);
-        Button notification = new Button(this);
-        notification.setText("打开通知读取权限");
-        notification.setAllCaps(false);
-        notification.setTextColor(Color.WHITE);
-        notification.setBackground(Ui.bg(this, Ui.ACCENT, 14));
-        notification.setOnClickListener(v -> startActivity(new Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)));
-        permCard.addView(notification, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 50)));
-        permCard.addView(Ui.spacer(this, 12));
 
-        Button accessibility = new Button(this);
-        accessibility.setText("打开支付页面识别权限");
-        accessibility.setAllCaps(false);
-        accessibility.setTextColor(Color.WHITE);
-        accessibility.setBackground(Ui.bg(this, Ui.ACCENT_DARK, 14));
+        Button notification = actionButton("打开通知读取权限（银行 / 微信 / 支付宝）", Ui.ACCENT, Color.WHITE);
+        notification.setOnClickListener(v -> startActivity(new Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)));
+        permCard.addView(notification, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 46)));
+        permCard.addView(Ui.spacer(this, 10));
+
+        Button accessibility = actionButton("打开无障碍识别权限（支付页商户融合 + 轻浮层）", Ui.ACCENT_DARK, Color.WHITE);
         accessibility.setOnClickListener(v -> startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)));
-        permCard.addView(accessibility, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 50)));
-        permCard.addView(Ui.spacer(this, 12));
+        permCard.addView(accessibility, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 46)));
+        permCard.addView(Ui.spacer(this, 10));
 
         Switch autoSave = new Switch(this);
-        autoSave.setText("高置信度自动保存");
-        autoSave.setTextSize(17);
+        autoSave.setText("高置信度免确认直接入账");
+        autoSave.setTextSize(15);
         autoSave.setTextColor(Ui.INK);
         autoSave.setChecked(AutoSaveManager.isAutoSaveEnabled(this));
         autoSave.setOnCheckedChangeListener((buttonView, isChecked) -> AutoSaveManager.setAutoSaveEnabled(this, isChecked));
-        permCard.addView(autoSave, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 52)));
-        permCard.addView(Ui.text(this, "开启后，仅在账户和分类都能识别时直接入账；不确定的账单仍会弹出确认页。", 14, Ui.MUTED, Typeface.NORMAL));
+        permCard.addView(autoSave, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 46)));
+        permCard.addView(Ui.text(this, "银行卡/模糊扣款会先后台入账并弹出智能确认（早餐/午餐/晚餐/零食/洗衣/洗澡等），一键点选即学习习惯。", 12, Ui.MUTED, Typeface.NORMAL));
         permCard.addView(Ui.spacer(this, 12));
 
         Button logs = new Button(this);
         logs.setText("查看自动记账日志");
         logs.setAllCaps(false);
         logs.setTextColor(Ui.INK);
-        logs.setBackground(Ui.strokeBg(this, Color.WHITE, 14, Ui.LINE));
+        logs.setBackground(Ui.strokeBg(this, Ui.PAPER_LIGHT, 12, Ui.BORDER));
         logs.setOnClickListener(v -> startActivity(new Intent(this, AutoLogActivity.class)));
-        permCard.addView(logs, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 50)));
+        permCard.addView(logs, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 44)));
         root.addView(permCard);
 
-        setContentView(scroll);
+        // ── 数据导出与备份 ──
+        root.addView(sectionTitle("数据导出"));
+        LinearLayout dataCard = Ui.card(this);
+        Button exportBtn = actionButton("导出全部账单为 CSV 表格（Excel 可直接打开）", Ui.SUCCESS, Color.WHITE);
+        exportBtn.setOnClickListener(v -> startCsvExport());
+        dataCard.addView(exportBtn, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 46)));
+        dataCard.addView(Ui.spacer(this, 6));
+        dataCard.addView(Ui.text(this, "UTF-8 带 BOM 格式，本地导出不上传云端，已忽略账单自动过滤。", 12, Ui.MUTED, Typeface.NORMAL));
+        root.addView(dataCard);
+
+        // ── 外观卡片 ──
+        root.addView(sectionTitle("外观与个性化"));
+        LinearLayout lookCard = Ui.card(this);
+        lookCard.addView(bgRow());
+        lookCard.addView(Ui.spacer(this, 12));
+        lookCard.addView(Ui.line(this));
+        lookCard.addView(Ui.spacer(this, 12));
+        lookCard.addView(avatarRow());
+        lookCard.addView(Ui.spacer(this, 12));
+        lookCard.addView(Ui.line(this));
+        lookCard.addView(Ui.spacer(this, 8));
+        lookCard.addView(editRow("昵称", displayNameInput = editField(PrefsManager.getDisplayName(this))));
+        lookCard.addView(Ui.line(this));
+        lookCard.addView(editRow("签名", signatureInput = editField(PrefsManager.getSignature(this))));
+        lookCard.addView(Ui.line(this));
+        lookCard.addView(editRow("提醒名称", notifyNameInput = editField(PrefsManager.getNotifyName(this))));
+        root.addView(lookCard);
+
+        setContentView(page);
     }
 
-    // ── section title ──
+    private Button actionButton(String text, int bgColor, int textColor) {
+        Button btn = new Button(this);
+        btn.setText(text);
+        btn.setAllCaps(false);
+        btn.setTextSize(14);
+        btn.setTextColor(textColor);
+        btn.setBackground(Ui.bg(this, bgColor, 12));
+        return btn;
+    }
+
+    private void startCsvExport() {
+        String date = new SimpleDateFormat("yyyyMMdd_HHmm", Locale.CHINA).format(new Date());
+        Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.setType("text/csv");
+        intent.putExtra(Intent.EXTRA_TITLE, "白日夢账单_" + date + ".csv");
+        startActivityForResult(intent, REQ_EXPORT_CSV);
+    }
+
     private TextView sectionTitle(String title) {
-        TextView tv = Ui.text(this, title, 14, Ui.MUTED, Typeface.BOLD);
-        tv.setPadding(Ui.dp(this, 6), Ui.dp(this, 20), 0, Ui.dp(this, 10));
+        TextView tv = Ui.text(this, title, 12, Ui.MUTED, Typeface.BOLD);
+        tv.setPadding(Ui.dp(this, 6), Ui.dp(this, 12), 0, Ui.dp(this, 8));
         return tv;
     }
 
-    // ── background row ──
     private LinearLayout bgRow() {
         LinearLayout row = Ui.row(this);
-        row.addView(Ui.text(this, "背景图", 16, Ui.INK, Typeface.BOLD),
+        row.addView(Ui.text(this, "自定义背景", 15, Ui.INK, Typeface.BOLD),
                 new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
 
         bgPreview = new ImageView(this);
@@ -142,16 +161,15 @@ public class SettingsActivity extends Activity {
         bgPreview.setClipToOutline(true);
         bgPreview.setOutlineProvider(new android.view.ViewOutlineProvider() {
             @Override
-            public void getOutline(android.view.View v, android.graphics.Outline outline) {
+            public void getOutline(View v, android.graphics.Outline outline) {
                 outline.setRoundRect(0, 0, v.getWidth(), v.getHeight(), Ui.dp(SettingsActivity.this, 8));
             }
         });
-        int ps = Ui.dp(this, 44);
+        int ps = Ui.dp(this, 38);
         row.addView(bgPreview, new LinearLayout.LayoutParams(ps, ps));
 
-        TextView sel = Ui.text(this, "选择", 14, Ui.ACCENT, Typeface.BOLD);
-        sel.setGravity(Gravity.CENTER);
-        sel.setPadding(Ui.dp(this, 10), 0, Ui.dp(this, 4), 0);
+        TextView sel = Ui.text(this, "选择", 13, Ui.ACCENT, Typeface.BOLD);
+        sel.setPadding(Ui.dp(this, 10), Ui.dp(this, 4), Ui.dp(this, 6), Ui.dp(this, 4));
         sel.setOnClickListener(v -> {
             Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
             intent.addCategory(Intent.CATEGORY_OPENABLE);
@@ -160,21 +178,21 @@ public class SettingsActivity extends Activity {
         });
         row.addView(sel);
 
-        TextView resetBg = Ui.text(this, "默认", 14, Ui.MUTED, Typeface.NORMAL);
-        resetBg.setGravity(Gravity.CENTER);
-        resetBg.setPadding(Ui.dp(this, 4), 0, 0, 0);
+        TextView resetBg = Ui.text(this, "纯色", 13, Ui.MUTED, Typeface.NORMAL);
+        resetBg.setPadding(Ui.dp(this, 6), Ui.dp(this, 4), 0, Ui.dp(this, 4));
         resetBg.setOnClickListener(v -> {
             PrefsManager.clearBackground(this);
             updateBgPreview();
+            Ui.applyBackground(this);
+            Toast.makeText(this, "已恢复清新浅灰画布", Toast.LENGTH_SHORT).show();
         });
         row.addView(resetBg);
         return row;
     }
 
-    // ── avatar row ──
     private LinearLayout avatarRow() {
         LinearLayout row = Ui.row(this);
-        row.addView(Ui.text(this, "头像", 16, Ui.INK, Typeface.BOLD),
+        row.addView(Ui.text(this, "个人头像", 15, Ui.INK, Typeface.BOLD),
                 new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
 
         avatarPreview = new ImageView(this);
@@ -183,16 +201,15 @@ public class SettingsActivity extends Activity {
         avatarPreview.setClipToOutline(true);
         avatarPreview.setOutlineProvider(new android.view.ViewOutlineProvider() {
             @Override
-            public void getOutline(android.view.View v, android.graphics.Outline outline) {
+            public void getOutline(View v, android.graphics.Outline outline) {
                 outline.setOval(0, 0, v.getWidth(), v.getHeight());
             }
         });
-        int as = Ui.dp(this, 44);
+        int as = Ui.dp(this, 38);
         row.addView(avatarPreview, new LinearLayout.LayoutParams(as, as));
 
-        TextView sel = Ui.text(this, "选择", 14, Ui.ACCENT, Typeface.BOLD);
-        sel.setGravity(Gravity.CENTER);
-        sel.setPadding(Ui.dp(this, 10), 0, Ui.dp(this, 4), 0);
+        TextView sel = Ui.text(this, "选择", 13, Ui.ACCENT, Typeface.BOLD);
+        sel.setPadding(Ui.dp(this, 10), Ui.dp(this, 4), Ui.dp(this, 6), Ui.dp(this, 4));
         sel.setOnClickListener(v -> {
             Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
             intent.addCategory(Intent.CATEGORY_OPENABLE);
@@ -201,9 +218,8 @@ public class SettingsActivity extends Activity {
         });
         row.addView(sel);
 
-        TextView resetAv = Ui.text(this, "默认", 14, Ui.MUTED, Typeface.NORMAL);
-        resetAv.setGravity(Gravity.CENTER);
-        resetAv.setPadding(Ui.dp(this, 4), 0, 0, 0);
+        TextView resetAv = Ui.text(this, "默认", 13, Ui.MUTED, Typeface.NORMAL);
+        resetAv.setPadding(Ui.dp(this, 6), Ui.dp(this, 4), 0, Ui.dp(this, 4));
         resetAv.setOnClickListener(v -> {
             PrefsManager.clearAvatar(this);
             updateAvatarPreview();
@@ -215,27 +231,32 @@ public class SettingsActivity extends Activity {
     private void updateBgPreview() {
         Drawable d = PrefsManager.hasCustomBackground(this)
                 ? PrefsManager.loadBackgroundDrawable(this)
-                : getDrawable(android.R.drawable.ic_menu_gallery);
-        bgPreview.setImageDrawable(d);
+                : null;
+        if (d != null) {
+            bgPreview.setImageDrawable(d);
+            bgPreview.setBackground(null);
+        } else {
+            bgPreview.setImageDrawable(null);
+            bgPreview.setBackground(Ui.strokeBg(this, Ui.PAPER, 8, Ui.BORDER));
+        }
     }
 
     private void updateAvatarPreview() {
-        Drawable d = PrefsManager.loadAvatarDrawable(this, 44);
+        Drawable d = PrefsManager.loadAvatarDrawable(this, 38);
         if (d != null) {
             avatarPreview.setImageDrawable(d);
             avatarPreview.setBackground(null);
         } else {
             avatarPreview.setImageDrawable(null);
-            avatarPreview.setBackground(Ui.bg(this, Ui.ACCENT_GOLD, 999));
+            avatarPreview.setBackground(Ui.gradientBg(this, Ui.ACCENT_LIGHT, Ui.ACCENT, 999));
         }
     }
 
-    // ── edit row ──
     private LinearLayout editRow(String label, EditText input) {
         LinearLayout row = Ui.row(this);
-        TextView lbl = Ui.text(this, label, 16, Ui.INK, Typeface.BOLD);
-        lbl.setMinWidth(Ui.dp(this, 80));
-        lbl.setPadding(0, 0, Ui.dp(this, 10), 0);
+        row.setPadding(0, Ui.dp(this, 4), 0, Ui.dp(this, 4));
+        TextView lbl = Ui.text(this, label, 14, Ui.INK, Typeface.BOLD);
+        lbl.setMinWidth(Ui.dp(this, 76));
         row.addView(lbl);
         row.addView(input, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
         return row;
@@ -244,7 +265,7 @@ public class SettingsActivity extends Activity {
     private EditText editField(String initial) {
         EditText et = new EditText(this);
         et.setText(initial);
-        et.setTextSize(15);
+        et.setTextSize(14);
         et.setTextColor(Ui.INK);
         et.setHintTextColor(Ui.MUTED);
         et.setSingleLine(true);
@@ -270,6 +291,15 @@ public class SettingsActivity extends Activity {
             if (path != null) {
                 PrefsManager.setAvatarPath(this, path);
                 updateAvatarPreview();
+            }
+        } else if (requestCode == REQ_EXPORT_CSV) {
+            try (OutputStream out = getContentResolver().openOutputStream(uri)) {
+                if (out != null) {
+                    int rows = new TransactionStore(this).exportCsv(out, 0L, Long.MAX_VALUE);
+                    Toast.makeText(this, "导出成功，共 " + rows + " 条账单", Toast.LENGTH_LONG).show();
+                }
+            } catch (Exception e) {
+                Toast.makeText(this, "导出失败：" + e.getMessage(), Toast.LENGTH_LONG).show();
             }
         }
     }

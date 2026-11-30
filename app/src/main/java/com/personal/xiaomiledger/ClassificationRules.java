@@ -9,6 +9,7 @@ final class ClassificationRules {
     static String inferCategory(String rawText, String sourceApp, String merchant, String type) {
         String text = normalize(rawText + " " + sourceApp + " " + merchant);
         if ("income".equals(type)) {
+            if (containsAny(text, "退款", "退回")) return "其它";
             if (containsAny(text, "工资", "薪资", "薪水", "工资卡")) return "工资";
             if (containsAny(text, "红包")) return "收红包";
             if (containsAny(text, "收到转账", "转账已收款", "转账收款")) return "生活费";
@@ -17,7 +18,9 @@ final class ClassificationRules {
             return "其它";
         }
 
-        if (containsAny(text, "美团", "外卖", "饿了么", "麦当劳", "肯德基", "瑞幸", "星巴克", "饭", "餐", "小吃", "面", "粉")) {
+        if (containsAny(text, "洗衣", "丰巢", "洗澡", "澡堂", "水控", "淋浴")) return "日用品";
+        if (containsAny(text, "瑞幸", "星巴克", "蜜雪", "奶茶", "咖啡", "饮品", "零食", "饼干")) return "零食";
+        if (containsAny(text, "美团", "外卖", "饿了么", "麦当劳", "肯德基", "食堂", "饭", "餐", "小吃", "面", "粉")) {
             return "三餐";
         }
         if (containsAny(text, "滴滴", "打车", "出租", "地铁", "公交", "高德", "停车", "加油", "高速")) {
@@ -60,8 +63,11 @@ final class ClassificationRules {
         if (containsAny(text, "交通银行", "交行")) return "交通银行";
         if (containsAny(text, "浙商银行", "浙商", "czbank")) return "浙商银行";
         if (containsAny(text, "长安通互联互通卡", "长安通", "互联互通卡")) return "长安通互联互通卡";
-        if (containsAny(text, "微信零钱", "微信支付", "微信")) return "微信零钱";
-        if (containsAny(text, "支付宝余额", "余额宝", "支付宝")) return "支付宝余额";
+        if (containsAny(text, "银行", "银行卡", "储蓄卡", "信用卡", "借记卡")) return "未确认账户";
+        if (containsAny(text, "微信零钱", "零钱通", "零钱支付", "退回零钱", "存入零钱")
+                || text.matches(".*(?:支付方式|付款方式)[:：\\s]*零钱.*")) return "微信零钱";
+        if (containsAny(text, "支付宝余额", "余额宝", "余额支付")
+                || (containsAny(text, "支付宝") && text.matches(".*(?:支付方式|付款方式)[:：\\s]*余额.*"))) return "支付宝余额";
         if (containsAny(text, "京东金融", "京东")) return "京东金融";
         return "未确认账户";
     }

@@ -92,7 +92,7 @@ public class EditTransactionActivity extends Activity {
         scrollView.setBackgroundColor(Ui.PAPER);
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setPadding(Ui.dp(this, 20), Ui.dp(this, 22), Ui.dp(this, 20), Ui.dp(this, 24));
+        root.setPadding(Ui.dp(this, 20), Ui.statusBarHeight(this) + Ui.dp(this, 16), Ui.dp(this, 20), Ui.dp(this, 24));
         scrollView.addView(root);
 
         String title = getIntent().getStringExtra(EXTRA_TITLE);

@@ -9,7 +9,6 @@ import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.Drawable;
-import android.graphics.drawable.GradientDrawable;
 import android.os.Build;
 import android.os.Bundle;
 import android.view.Gravity;
@@ -25,26 +24,35 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 import java.text.SimpleDateFormat;
+import java.util.ArrayList;
 import java.util.Calendar;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 
+/**
+ * 钱迹清新现代风首页：
+ * - Tab 0「明细」：本月收支蓝卡 + 预算日均条 + 智能待确认横幅 + 按日期分组流水
+ * - Tab 1「资产」：净资产蓝卡 + 资金账户明细 + 自动记账入口
+ */
 public class MainActivity extends Activity {
-    private LinearLayout content1, content2;
+    private static final int TAB_BILLS = 0;
+    private static final int TAB_ASSETS = 1;
+
     private TransactionStore store;
     private Calendar selectedMonth = Calendar.getInstance();
+    private int currentTab = TAB_BILLS;
+
     private TextView monthText;
-    private LinearLayout pageIndicator;
-    private int currentPage = 0;
-    private View page1View, page2View;
+    private LinearLayout contentContainer;
+    private ScrollView mainScroll;
+    private LinearLayout bottomNavBar;
+
     private float drawerSwipeStartX;
     private float drawerSwipeStartY;
     private boolean drawerSwipeWatching;
     private boolean drawerSwipeOpened;
-    private float pageSwipeStartX;
-    private float pageSwipeStartRawY;
-    private boolean pageSwipeWatching;
-    private android.animation.ValueAnimator pageAnimator;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -55,13 +63,16 @@ public class MainActivity extends Activity {
                     android.view.WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_DEFAULT;
         }
         store = new TransactionStore(this);
+        store.syncInvestmentAccountBalances();
         buildUi();
         requestPostNotifications();
+        InvestmentSyncScheduler.scheduleNext21(this);
     }
 
     @Override
     protected void onResume() {
         super.onResume();
+        Ui.applyBackground(this);
         refresh();
         LedgerWidgetProvider.updateAllWidgets(this);
     }
@@ -69,7 +80,6 @@ public class MainActivity extends Activity {
     @Override
     public boolean dispatchTouchEvent(MotionEvent event) {
         handleDrawerSwipe(event);
-        handlePageSwipe(event);
         return super.dispatchTouchEvent(event);
     }
 
@@ -78,14 +88,14 @@ public class MainActivity extends Activity {
             case MotionEvent.ACTION_DOWN:
                 drawerSwipeStartX = event.getX();
                 drawerSwipeStartY = event.getY();
-                drawerSwipeWatching = drawerSwipeStartX <= Ui.dp(this, 34);
+                drawerSwipeWatching = drawerSwipeStartX <= Ui.dp(this, 28);
                 drawerSwipeOpened = false;
                 break;
             case MotionEvent.ACTION_MOVE:
                 if (!drawerSwipeWatching || drawerSwipeOpened) return;
                 float dx = event.getX() - drawerSwipeStartX;
                 float dy = Math.abs(event.getY() - drawerSwipeStartY);
-                if (dx > Ui.dp(this, 72) && dx > dy * 1.4f) {
+                if (dx > Ui.dp(this, 68) && dx > dy * 1.4f) {
                     drawerSwipeOpened = true;
                     drawerSwipeWatching = false;
                     showDrawer();
@@ -99,446 +109,466 @@ public class MainActivity extends Activity {
         }
     }
 
-    private void handlePageSwipe(MotionEvent event) {
-        switch (event.getActionMasked()) {
-            case MotionEvent.ACTION_DOWN: {
-                float x = event.getX();
-                if (x > Ui.dp(this, 34)) {
-                    pageSwipeStartX = x;
-                    pageSwipeStartRawY = event.getRawY();
-                    pageSwipeWatching = true;
-                } else {
-                    pageSwipeWatching = false;
-                }
-                break;
-            }
-            case MotionEvent.ACTION_MOVE: {
-                if (!pageSwipeWatching || pageAnimator != null) break;
-                float dx = event.getX() - pageSwipeStartX;
-                float dy = Math.abs(event.getRawY() - pageSwipeStartRawY);
-                if (Math.abs(dx) > Ui.dp(this, 56) && Math.abs(dx) > dy * 0.6f) {
-                    pageSwipeWatching = false;
-                    if (dx < 0 && currentPage == 0) {
-                        goToPage(1);
-                    } else if (dx > 0 && currentPage == 1) {
-                        goToPage(0);
-                    }
-                }
-                break;
-            }
-            case MotionEvent.ACTION_UP:
-            case MotionEvent.ACTION_CANCEL:
-                pageSwipeWatching = false;
-                break;
-        }
-    }
-
-    private void goToPage(int target) {
-        if (pageAnimator != null || target == currentPage) return;
-        final int screenWidth = getResources().getDisplayMetrics().widthPixels;
-        final View v1 = page1View;
-        final View v2 = page2View;
-        if (v1 == null || v2 == null) return;
-
-        float from1 = v1.getTranslationX();
-        float from2 = v2.getTranslationX();
-        float to1 = target == 1 ? -screenWidth : 0;
-        float to2 = target == 1 ? 0 : screenWidth;
-
-        pageAnimator = android.animation.ValueAnimator.ofFloat(0f, 1f);
-        pageAnimator.setDuration(280);
-        pageAnimator.setInterpolator(new android.view.animation.DecelerateInterpolator());
-        pageAnimator.addUpdateListener(anim -> {
-            float frac = (float) anim.getAnimatedValue();
-            v1.setTranslationX(from1 + (to1 - from1) * frac);
-            v2.setTranslationX(from2 + (to2 - from2) * frac);
-        });
-        pageAnimator.addListener(new android.animation.AnimatorListenerAdapter() {
-            @Override
-            public void onAnimationEnd(android.animation.Animator animation) {
-                pageAnimator = null;
-                currentPage = target;
-                updatePageIndicator();
-            }
-        });
-        pageAnimator.start();
-    }
-
-    private void updatePageIndicator() {
-        if (pageIndicator == null) return;
-        pageIndicator.removeAllViews();
-        for (int i = 0; i < 2; i++) {
-            View dot = new View(this);
-            int size = Ui.dp(this, 8);
-            int color = i == currentPage ? Ui.ACCENT : Ui.LINE;
-            dot.setBackground(Ui.bg(this, color, 999));
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(size, size);
-            lp.setMargins(Ui.dp(this, 5), 0, Ui.dp(this, 5), 0);
-            dot.setLayoutParams(lp);
-            pageIndicator.addView(dot);
-        }
-    }
-
     private void buildUi() {
         FrameLayout screen = new FrameLayout(this);
-        screen.setBackgroundColor(Ui.PAPER);
-        screen.setClipToPadding(false);
+        screen.setBackgroundColor(Ui.pageBgColor(this));
 
         LinearLayout page = new LinearLayout(this);
         page.setOrientation(LinearLayout.VERTICAL);
 
         page.addView(topBar());
 
-        // ── two-page container ──
-        final int screenWidth = getResources().getDisplayMetrics().widthPixels;
-        FrameLayout pageContainer = new FrameLayout(this);
-        pageContainer.setClipChildren(true);
+        mainScroll = new ScrollView(this);
+        mainScroll.setClipToPadding(false);
+        mainScroll.setOverScrollMode(View.OVER_SCROLL_NEVER);
+        contentContainer = new LinearLayout(this);
+        contentContainer.setOrientation(LinearLayout.VERTICAL);
+        contentContainer.setPadding(Ui.dp(this, 14), Ui.dp(this, 12), Ui.dp(this, 14), Ui.dp(this, 96));
+        mainScroll.addView(contentContainer);
+        page.addView(mainScroll, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
 
-        ScrollView scroll1 = new ScrollView(this);
-        scroll1.setClipToPadding(false);
-        scroll1.setPadding(0, 0, 0, Ui.dp(this, 12));
-        content1 = new LinearLayout(this);
-        content1.setOrientation(LinearLayout.VERTICAL);
-        content1.setPadding(Ui.dp(this, 14), Ui.dp(this, 8), Ui.dp(this, 14), Ui.dp(this, 96));
-        scroll1.addView(content1);
-        page1View = scroll1;
-        pageContainer.addView(scroll1, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        page.addView(Ui.line(this));
+        bottomNavBar = Ui.row(this);
+        bottomNavBar.setBackgroundColor(Ui.PANEL);
+        bottomNavBar.setPadding(0, Ui.dp(this, 6), 0, Ui.dp(this, 8));
+        bottomNavBar.setMinimumHeight(Ui.dp(this, 56));
+        Ui.applyBottomNavInset(bottomNavBar, 8);
+        page.addView(bottomNavBar);
 
-        ScrollView scroll2 = new ScrollView(this);
-        scroll2.setClipToPadding(false);
-        scroll2.setPadding(0, 0, 0, Ui.dp(this, 12));
-        scroll2.setTranslationX(screenWidth);
-        content2 = new LinearLayout(this);
-        content2.setOrientation(LinearLayout.VERTICAL);
-        content2.setPadding(Ui.dp(this, 14), Ui.dp(this, 8), Ui.dp(this, 14), Ui.dp(this, 96));
-        scroll2.addView(content2);
-        page2View = scroll2;
-        pageContainer.addView(scroll2, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        screen.addView(page, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
-        page.addView(pageContainer, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
-
-        // ── page indicator ──
-        pageIndicator = new LinearLayout(this);
-        pageIndicator.setOrientation(LinearLayout.HORIZONTAL);
-        pageIndicator.setGravity(Gravity.CENTER);
-        pageIndicator.setPadding(0, Ui.dp(this, 4), 0, Ui.dp(this, 2));
-        updatePageIndicator();
-        page.addView(pageIndicator);
-
-        page.addView(bottomNav());
-
-        screen.addView(page, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-
-        TextView fab = Ui.text(this, "+", 36, Color.WHITE, Typeface.NORMAL);
+        // 居中悬浮记一笔按钮（钱迹清新蓝）
+        TextView fab = Ui.text(this, "+", 30, Color.WHITE, Typeface.NORMAL);
         fab.setGravity(Gravity.CENTER);
-        fab.setBackground(Ui.bg(this, Ui.ACCENT_GOLD, 999));
+        fab.setBackground(Ui.gradientBg(this, Ui.ACCENT_LIGHT, Ui.ACCENT, 999));
         if (Build.VERSION.SDK_INT >= 21) {
             fab.setElevation(Ui.dp(this, Ui.ELEVATION_FAB));
         }
         fab.setOnClickListener(v -> startActivity(new Intent(this, AddBillActivity.class)));
-        FrameLayout.LayoutParams fabLp = new FrameLayout.LayoutParams(Ui.dp(this, 64), Ui.dp(this, 64), Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
-        fabLp.setMargins(0, 0, 0, Ui.dp(this, 30));
+        FrameLayout.LayoutParams fabLp = new FrameLayout.LayoutParams(
+                Ui.dp(this, 56), Ui.dp(this, 56), Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+        fabLp.setMargins(0, 0, 0, Ui.dp(this, 18));
         screen.addView(fab, fabLp);
+        Ui.applyBottomMarginInset(fab, 18);
 
         setContentView(screen);
     }
 
-    // ── top bar ──
-
-    private int statusBarHeight() {
-        int id = getResources().getIdentifier("status_bar_height", "dimen", "android");
-        return id > 0 ? getResources().getDimensionPixelSize(id) : 0;
-    }
+    // ── 顶部栏 ──
 
     private LinearLayout topBar() {
         LinearLayout bar = Ui.row(this);
-        bar.setBackgroundColor(Color.WHITE);
-        int top = statusBarHeight();
-        bar.setPadding(Ui.dp(this, 18), top, Ui.dp(this, 18), Ui.dp(this, 10));
-        bar.setMinimumHeight(Ui.dp(this, 48) + statusBarHeight());
+        bar.setBackgroundColor(Ui.PANEL);
+        int top = Ui.statusBarHeight(this);
+        bar.setPadding(Ui.dp(this, 10), top + Ui.dp(this, 6), Ui.dp(this, 12), Ui.dp(this, 8));
         if (Build.VERSION.SDK_INT >= 21) {
             bar.setElevation(Ui.dp(this, 1));
         }
 
-        TextView menu = Ui.text(this, "☰", 30, Ui.INK, Typeface.NORMAL);
+        TextView menu = Ui.text(this, "☰", 22, Ui.INK, Typeface.NORMAL);
         menu.setGravity(Gravity.CENTER);
         menu.setOnClickListener(v -> showDrawer());
-        bar.addView(menu, new LinearLayout.LayoutParams(Ui.dp(this, 48), Ui.dp(this, 48)));
+        bar.addView(menu, new LinearLayout.LayoutParams(Ui.dp(this, 44), Ui.dp(this, 40)));
 
-        monthText = Ui.text(this, monthTitle(), 20, Ui.INK, Typeface.BOLD);
-        monthText.setGravity(Gravity.CENTER);
-        monthText.setOnClickListener(v -> showMonthPicker());
-        bar.addView(monthText, new LinearLayout.LayoutParams(0, Ui.dp(this, 48), 1));
+        LinearLayout monthWrap = Ui.row(this);
+        monthWrap.setGravity(Gravity.CENTER);
+        monthWrap.setBackground(Ui.bg(this, Ui.CHIP_BG, 999));
+        monthWrap.setPadding(Ui.dp(this, 14), Ui.dp(this, 6), Ui.dp(this, 12), Ui.dp(this, 6));
+        monthText = Ui.text(this, monthTitle() + " ▾", 15, Ui.INK, Typeface.BOLD);
+        monthWrap.addView(monthText);
+        monthWrap.setOnClickListener(v -> showMonthPicker());
 
-        TextView statsBtn = Ui.text(this, "统计", 15, Ui.MUTED, Typeface.NORMAL);
-        statsBtn.setGravity(Gravity.CENTER);
-        statsBtn.setClickable(true);
-        statsBtn.setOnClickListener(v -> startActivity(new Intent(this, StatsActivity.class)));
-        bar.addView(statsBtn, new LinearLayout.LayoutParams(Ui.dp(this, 48), Ui.dp(this, 48)));
+        LinearLayout centerBox = new LinearLayout(this);
+        centerBox.setGravity(Gravity.CENTER);
+        centerBox.addView(monthWrap);
+        bar.addView(centerBox, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
 
-        TextView calBtn = Ui.text(this, "日历", 15, Ui.MUTED, Typeface.NORMAL);
+        TextView calBtn = Ui.text(this, "日历", 13, Ui.INK_SUB, Typeface.BOLD);
         calBtn.setGravity(Gravity.CENTER);
-        calBtn.setClickable(true);
+        calBtn.setPadding(Ui.dp(this, 8), Ui.dp(this, 6), Ui.dp(this, 8), Ui.dp(this, 6));
         calBtn.setOnClickListener(v -> startActivity(new Intent(this, CalendarActivity.class)));
-        bar.addView(calBtn, new LinearLayout.LayoutParams(Ui.dp(this, 48), Ui.dp(this, 48)));
+        bar.addView(calBtn);
 
-        TextView searchBtn = Ui.text(this, "搜索", 15, Ui.MUTED, Typeface.NORMAL);
+        TextView searchBtn = Ui.text(this, "搜索", 13, Ui.INK_SUB, Typeface.BOLD);
         searchBtn.setGravity(Gravity.CENTER);
-        searchBtn.setClickable(true);
+        searchBtn.setPadding(Ui.dp(this, 8), Ui.dp(this, 6), Ui.dp(this, 6), Ui.dp(this, 6));
         searchBtn.setOnClickListener(v -> startActivity(new Intent(this, SearchActivity.class)));
-        bar.addView(searchBtn, new LinearLayout.LayoutParams(Ui.dp(this, 48), Ui.dp(this, 48)));
+        bar.addView(searchBtn);
 
         return bar;
     }
 
-    // ── bottom nav ──
+    private void renderBottomNav() {
+        bottomNavBar.removeAllViews();
+        bottomNavBar.addView(navItem("明细", currentTab == TAB_BILLS, v -> switchTab(TAB_BILLS)));
+        bottomNavBar.addView(navItem("资产", currentTab == TAB_ASSETS, v -> switchTab(TAB_ASSETS)));
 
-    private LinearLayout bottomNav() {
-        LinearLayout nav = Ui.row(this);
-        nav.setBackgroundColor(Color.WHITE);
-        nav.setPadding(0, Ui.dp(this, 6), 0, Ui.dp(this, 6));
-        nav.setMinimumHeight(Ui.dp(this, 56));
-        if (Build.VERSION.SDK_INT >= 21) {
-            nav.setElevation(Ui.dp(this, 4));
-        }
-
-        nav.addView(navItem("首页", true, v -> {}));
-        nav.addView(navItem("统计", false, v -> startActivity(new Intent(this, StatsActivity.class))));
-        nav.addView(navSpacer());
-        nav.addView(navItem("预算", false, v -> startActivity(new Intent(this, BudgetActivity.class))));
-        nav.addView(navItem("分类", false, v -> startActivity(new Intent(this, CategoryManageActivity.class))));
-        return nav;
-    }
-
-    private View navSpacer() {
         View spacer = new View(this);
         spacer.setLayoutParams(new LinearLayout.LayoutParams(0, 1, 1));
-        return spacer;
+        bottomNavBar.addView(spacer);
+
+        bottomNavBar.addView(navItem("统计", false, v -> startActivity(new Intent(this, StatsActivity.class))));
+        bottomNavBar.addView(navItem("预算", false, v -> startActivity(new Intent(this, BudgetActivity.class))));
     }
 
-    private TextView navItem(String label, boolean active, View.OnClickListener listener) {
-        TextView item = Ui.text(this, label, 12, active ? Ui.ACCENT : Ui.MUTED, active ? Typeface.BOLD : Typeface.NORMAL);
+    private LinearLayout navItem(String label, boolean active, View.OnClickListener listener) {
+        LinearLayout item = new LinearLayout(this);
+        item.setOrientation(LinearLayout.VERTICAL);
         item.setGravity(Gravity.CENTER);
+        item.setPadding(0, Ui.dp(this, 4), 0, Ui.dp(this, 2));
         item.setOnClickListener(listener);
-        item.setPadding(0, Ui.dp(this, 6), 0, Ui.dp(this, 4));
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1);
-        lp.gravity = Gravity.CENTER;
-        item.setLayoutParams(lp);
+
+        View dot = new View(this);
+        dot.setBackground(Ui.bg(this, active ? Ui.ACCENT : Color.TRANSPARENT, 999));
+        LinearLayout.LayoutParams dotLp = new LinearLayout.LayoutParams(Ui.dp(this, 16), Ui.dp(this, 3));
+        dotLp.setMargins(0, 0, 0, Ui.dp(this, 4));
+        item.addView(dot, dotLp);
+
+        TextView tv = Ui.text(this, label, 13, active ? Ui.ACCENT : Ui.MUTED,
+                active ? Typeface.BOLD : Typeface.NORMAL);
+        item.addView(tv);
+
+        item.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
         return item;
     }
 
-    // ── refresh ──
-
-    private long[] selectedMonthRange() {
-        Calendar cal = (Calendar) selectedMonth.clone();
-        cal.set(Calendar.DAY_OF_MONTH, 1);
-        cal.set(Calendar.HOUR_OF_DAY, 0);
-        cal.set(Calendar.MINUTE, 0);
-        cal.set(Calendar.SECOND, 0);
-        cal.set(Calendar.MILLISECOND, 0);
-        long start = cal.getTimeInMillis();
-        cal.add(Calendar.MONTH, 1);
-        long end = cal.getTimeInMillis();
-        return new long[]{start, end};
+    private void switchTab(int tab) {
+        if (currentTab == tab) return;
+        currentTab = tab;
+        refresh();
+        if (mainScroll != null) {
+            mainScroll.scrollTo(0, 0);
+        }
     }
+
+    // ── 刷新内容 ──
 
     private void refresh() {
-        // ── page 1: assets, overview, quick actions, accounts ──
-        content1.removeAllViews();
-        addAssetCard();
-        addMonthOverviewCard();
-        addQuickActionsCard();
-        addAccountsCard();
-        // ── page 2: bills, auto record ──
-        content2.removeAllViews();
-        addBillsCard();
-        addAutoRecordCard();
+        if (monthText != null) {
+            monthText.setText(monthTitle() + " ▾");
+        }
+        renderBottomNav();
+        contentContainer.removeAllViews();
+        if (currentTab == TAB_BILLS) {
+            addMonthlyHeroCard();
+            addPendingConfirmBanner();
+            addQuickActionStrip();
+            addDailyGroupedBills();
+        } else {
+            addAssetHeroCard();
+            addAccountsCard();
+            addAutoBookkeepingCard();
+        }
     }
 
-    // ── asset card ──
+    // ── Tab 0: 明细（钱迹风） ──
 
-    private void addAssetCard() {
+    private void addMonthlyHeroCard() {
+        long[] range = selectedMonthRange();
+        long income = store.sumBetween("income", range[0], range[1]);
+        long expense = store.sumBetween("expense", range[0], range[1]);
+        long balance = income - expense;
+
+        LinearLayout hero = new LinearLayout(this);
+        hero.setOrientation(LinearLayout.VERTICAL);
+        hero.setBackground(Ui.gradientBg(this, Ui.ACCENT, Ui.ACCENT_DARK, 20));
+        hero.setPadding(Ui.dp(this, 20), Ui.dp(this, 18), Ui.dp(this, 20), Ui.dp(this, 18));
+        if (Build.VERSION.SDK_INT >= 21) {
+            hero.setElevation(Ui.dp(this, 3));
+        }
+        LinearLayout.LayoutParams heroLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        heroLp.setMargins(0, 0, 0, Ui.dp(this, 12));
+        hero.setLayoutParams(heroLp);
+
+        LinearLayout topRow = Ui.row(this);
+        topRow.addView(Ui.text(this, monthTitle() + " · 支出", 13, Color.argb(215, 255, 255, 255), Typeface.NORMAL),
+                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        TextView statsPill = Ui.text(this, "图表统计 ›", 12, Color.WHITE, Typeface.BOLD);
+        statsPill.setBackground(Ui.bg(this, Color.argb(46, 255, 255, 255), 999));
+        statsPill.setPadding(Ui.dp(this, 10), Ui.dp(this, 4), Ui.dp(this, 10), Ui.dp(this, 4));
+        statsPill.setOnClickListener(v -> startActivity(new Intent(this, StatsActivity.class)));
+        topRow.addView(statsPill);
+        hero.addView(topRow);
+        hero.addView(Ui.spacer(this, 8));
+
+        hero.addView(Ui.text(this, "¥ " + PaymentParser.formatMoney(expense), 34, Color.WHITE, Typeface.BOLD));
+        hero.addView(Ui.spacer(this, 14));
+
+        LinearLayout subRow = Ui.row(this);
+        subRow.addView(heroMetric("本月收入", "¥ " + PaymentParser.formatMoney(income)));
+        View divider = new View(this);
+        divider.setBackgroundColor(Color.argb(55, 255, 255, 255));
+        subRow.addView(divider, new LinearLayout.LayoutParams(Ui.dp(this, 1), Ui.dp(this, 26)));
+        subRow.addView(heroMetric("本月结余", TransactionStore.formatMoneySigned(balance)));
+        hero.addView(subRow);
+
+        // 本月预算进度条（若设置了总预算）
+        TransactionStore.BudgetProgress bp = store.currentMonthBudgetProgress("总预算", System.currentTimeMillis());
+        if (bp != null && bp.budgetCents > 0 && isCurrentMonth()) {
+            hero.addView(Ui.spacer(this, 14));
+            LinearLayout budgetRow = Ui.row(this);
+            String leftText = bp.overBudget
+                    ? "本月预算已超支 " + PaymentParser.formatMoney(bp.spentCents - bp.budgetCents)
+                    : "预算剩余 " + PaymentParser.formatMoney(bp.remainingCents)
+                    + " · 日均可花 " + PaymentParser.formatMoney(bp.dailyAllowanceCents);
+            budgetRow.addView(Ui.text(this, leftText, 12, Color.argb(235, 255, 255, 255), Typeface.NORMAL),
+                    new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+            budgetRow.addView(Ui.text(this, bp.percent + "%", 12, Color.WHITE, Typeface.BOLD));
+            hero.addView(budgetRow);
+            hero.addView(Ui.spacer(this, 6));
+
+            LinearLayout track = new LinearLayout(this);
+            track.setOrientation(LinearLayout.HORIZONTAL);
+            track.setBackground(Ui.bg(this, Color.argb(60, 255, 255, 255), 999));
+            int pct = Math.max(2, Math.min(100, bp.percent));
+            View fill = new View(this);
+            fill.setBackground(Ui.bg(this, bp.overBudget ? Color.rgb(254, 202, 202) : Color.WHITE, 999));
+            track.addView(fill, new LinearLayout.LayoutParams(0, Ui.dp(this, 5), pct));
+            track.addView(new View(this), new LinearLayout.LayoutParams(0, Ui.dp(this, 5), 100 - pct));
+            hero.addView(track);
+        }
+
+        contentContainer.addView(hero);
+    }
+
+    private LinearLayout heroMetric(String label, String value) {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(Ui.dp(this, 4), 0, Ui.dp(this, 12), 0);
+        box.addView(Ui.text(this, label, 11, Color.argb(195, 255, 255, 255), Typeface.NORMAL));
+        box.addView(Ui.spacer(this, 3));
+        box.addView(Ui.text(this, value, 16, Color.WHITE, Typeface.BOLD));
+        box.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        return box;
+    }
+
+    private void addPendingConfirmBanner() {
+        int pendingCount = store.pendingCount();
+        if (pendingCount <= 0) return;
+        List<Transaction> pendingList = store.pendingTransactions(1);
+        if (pendingList.isEmpty()) return;
+        final Transaction latest = pendingList.get(0);
+
+        LinearLayout banner = Ui.row(this);
+        banner.setBackground(Ui.strokeBg(this, Ui.PENDING_BG, 16, Ui.PENDING_BORDER));
+        banner.setPadding(Ui.dp(this, 14), Ui.dp(this, 12), Ui.dp(this, 14), Ui.dp(this, 12));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.setMargins(0, 0, 0, Ui.dp(this, 10));
+        banner.setLayoutParams(lp);
+        banner.setOnClickListener(v -> startActivity(QuickConfirmActivity.intentForTransaction(this, latest.id)));
+
+        TextView icon = Ui.text(this, "✨", 18, Ui.PENDING_AMBER, Typeface.NORMAL);
+        icon.setGravity(Gravity.CENTER);
+        icon.setBackground(Ui.bg(this, Color.rgb(254, 243, 199), 999));
+        banner.addView(icon, new LinearLayout.LayoutParams(Ui.dp(this, 36), Ui.dp(this, 36)));
+
+        LinearLayout info = new LinearLayout(this);
+        info.setOrientation(LinearLayout.VERTICAL);
+        info.addView(Ui.text(this, pendingCount + " 笔自动记账待确认用途", 14, Ui.PENDING_AMBER, Typeface.BOLD));
+        info.addView(Ui.spacer(this, 3));
+        String sign = "income".equals(latest.type) ? "+" : "-";
+        String preview = (latest.accountName == null ? "" : latest.accountName) + " "
+                + sign + "¥" + PaymentParser.formatMoney(latest.amountCents) + " · 点击一键标记";
+        info.addView(Ui.text(this, preview, 12, Ui.INK_SUB, Typeface.NORMAL));
+        LinearLayout.LayoutParams infoLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1);
+        infoLp.setMargins(Ui.dp(this, 10), 0, Ui.dp(this, 8), 0);
+        banner.addView(info, infoLp);
+
+        TextView go = Ui.chip(this, "去确认", Color.WHITE, Ui.PENDING_AMBER);
+        banner.addView(go);
+
+        contentContainer.addView(banner);
+    }
+
+    private void addQuickActionStrip() {
+        LinearLayout row = Ui.row(this);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.setMargins(0, 0, 0, Ui.dp(this, 12));
+        row.setLayoutParams(lp);
+
+        row.addView(quickPill("支出", Ui.WARNING, Ui.EXPENSE_BG, v -> startActivity(addBillIntent("expense"))));
+        row.addView(quickPill("收入", Ui.SUCCESS, Ui.INCOME_BG, v -> startActivity(addBillIntent("income"))));
+        row.addView(quickPill("转账", Ui.TRANSFER, Ui.TRANSFER_BG, v -> startActivity(addBillIntent("transfer"))));
+        row.addView(quickPill("日志", Ui.ACCENT, Ui.ACCENT_SOFT, v -> startActivity(new Intent(this, AutoLogActivity.class))));
+        contentContainer.addView(row);
+    }
+
+    private TextView quickPill(String label, int textColor, int bgColor, View.OnClickListener listener) {
+        TextView btn = Ui.text(this, label, 13, textColor, Typeface.BOLD);
+        btn.setGravity(Gravity.CENTER);
+        btn.setBackground(Ui.bg(this, bgColor, 12));
+        btn.setOnClickListener(listener);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, Ui.dp(this, 40), 1);
+        lp.setMargins(Ui.dp(this, 4), 0, Ui.dp(this, 4), 0);
+        btn.setLayoutParams(lp);
+        return btn;
+    }
+
+    private void addDailyGroupedBills() {
+        long[] range = selectedMonthRange();
+        List<Transaction> monthTxs = store.between(range[0], range[1]);
+
+        if (monthTxs.isEmpty()) {
+            LinearLayout emptyCard = Ui.card(this);
+            emptyCard.setGravity(Gravity.CENTER);
+            emptyCard.setPadding(Ui.dp(this, 24), Ui.dp(this, 36), Ui.dp(this, 24), Ui.dp(this, 36));
+            emptyCard.addView(Ui.text(this, "📒", 34, Ui.MUTED, Typeface.NORMAL));
+            emptyCard.addView(Ui.spacer(this, 10));
+            emptyCard.addView(Ui.text(this, "本月还没有账单记录", 15, Ui.INK_SUB, Typeface.BOLD));
+            emptyCard.addView(Ui.spacer(this, 4));
+            emptyCard.addView(Ui.text(this, "点底部 + 记一笔，或开启自动记账自动捕获", 12, Ui.MUTED, Typeface.NORMAL));
+            contentContainer.addView(emptyCard);
+            return;
+        }
+
+        // 按日期分组（yyyy-MM-dd）
+        SimpleDateFormat keyFmt = new SimpleDateFormat("yyyy-MM-dd", Locale.CHINA);
+        SimpleDateFormat dayLabelFmt = new SimpleDateFormat("M月d日 E", Locale.CHINA);
+        String todayKey = keyFmt.format(Calendar.getInstance().getTime());
+
+        Map<String, List<Transaction>> grouped = new LinkedHashMap<>();
+        for (Transaction tx : monthTxs) {
+            String key = keyFmt.format(tx.occurredAt);
+            List<Transaction> list = grouped.get(key);
+            if (list == null) {
+                list = new ArrayList<>();
+                grouped.put(key, list);
+            }
+            list.add(tx);
+        }
+
+        for (Map.Entry<String, List<Transaction>> entry : grouped.entrySet()) {
+            List<Transaction> dayList = entry.getValue();
+            long dayExpense = 0;
+            long dayIncome = 0;
+            for (Transaction t : dayList) {
+                if ("expense".equals(t.type)) dayExpense += t.amountCents;
+                else if ("income".equals(t.type) || "refund".equals(t.type)) dayIncome += t.amountCents;
+            }
+
+            LinearLayout dayCard = Ui.card(this);
+            dayCard.setPadding(Ui.dp(this, 14), Ui.dp(this, 10), Ui.dp(this, 14), Ui.dp(this, 6));
+
+            LinearLayout dayHeader = Ui.row(this);
+            dayHeader.setPadding(0, Ui.dp(this, 2), 0, Ui.dp(this, 8));
+            String dateTitle = dayLabelFmt.format(dayList.get(0).occurredAt);
+            if (todayKey.equals(entry.getKey())) {
+                dateTitle = dateTitle + " · 今天";
+            }
+            dayHeader.addView(Ui.text(this, dateTitle, 12, Ui.INK_SUB, Typeface.BOLD),
+                    new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+
+            StringBuilder summary = new StringBuilder();
+            if (dayExpense > 0) summary.append("支 ").append(PaymentParser.formatMoney(dayExpense));
+            if (dayIncome > 0) {
+                if (summary.length() > 0) summary.append("  ");
+                summary.append("收 ").append(PaymentParser.formatMoney(dayIncome));
+            }
+            dayHeader.addView(Ui.text(this, summary.toString(), 12, Ui.MUTED, Typeface.NORMAL));
+            dayCard.addView(dayHeader);
+
+            for (int i = 0; i < dayList.size(); i++) {
+                dayCard.addView(Ui.line(this));
+                dayCard.addView(billRow(dayList.get(i)));
+            }
+            contentContainer.addView(dayCard);
+        }
+    }
+
+    private LinearLayout billRow(final Transaction tx) {
+        LinearLayout row = Ui.row(this);
+        row.setPadding(0, Ui.dp(this, 11), 0, Ui.dp(this, 11));
+        Ui.rippleMasked(row);
+        row.setOnClickListener(v -> openTransaction(tx));
+
+        String iconKey = (tx.confirmTag != null && !tx.confirmTag.isEmpty()) ? tx.confirmTag : tx.category;
+        if ("transfer".equals(tx.type)) iconKey = "转账";
+        else if ("adjustment".equals(tx.type)) iconKey = "平账";
+
+        TextView icon = Ui.text(this, Ui.categoryEmoji(iconKey), 18, Ui.INK, Typeface.NORMAL);
+        icon.setGravity(Gravity.CENTER);
+        icon.setBackground(Ui.bg(this, Ui.categoryPastelBg(iconKey), 999));
+        row.addView(icon, new LinearLayout.LayoutParams(Ui.dp(this, 40), Ui.dp(this, 40)));
+
+        LinearLayout info = new LinearLayout(this);
+        info.setOrientation(LinearLayout.VERTICAL);
+
+        LinearLayout titleRow = Ui.row(this);
+        TextView titleTv = Ui.text(this, billTitle(tx), 15, Ui.INK, Typeface.BOLD);
+        titleTv.setSingleLine(true);
+        titleRow.addView(titleTv);
+
+        if (tx.confirmStatus == Transaction.CONFIRM_PENDING) {
+            TextView pendingPill = Ui.text(this, "待确认", 10, Ui.PENDING_AMBER, Typeface.BOLD);
+            pendingPill.setBackground(Ui.bg(this, Ui.PENDING_BG, 6));
+            pendingPill.setPadding(Ui.dp(this, 6), Ui.dp(this, 2), Ui.dp(this, 6), Ui.dp(this, 2));
+            LinearLayout.LayoutParams pLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            pLp.setMargins(Ui.dp(this, 6), 0, 0, 0);
+            titleRow.addView(pendingPill, pLp);
+        }
+        info.addView(titleRow);
+        info.addView(Ui.spacer(this, 4));
+
+        TextView subTv = Ui.text(this, billSubTitle(tx), 12, Ui.MUTED, Typeface.NORMAL);
+        subTv.setSingleLine(true);
+        info.addView(subTv);
+
+        LinearLayout.LayoutParams infoLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1);
+        infoLp.setMargins(Ui.dp(this, 12), 0, Ui.dp(this, 8), 0);
+        row.addView(info, infoLp);
+
+        TextView amount = Ui.text(this, billAmount(tx), 16, billColor(tx), Typeface.BOLD);
+        amount.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
+        row.addView(amount);
+        return row;
+    }
+
+    private void openTransaction(Transaction tx) {
+        if (tx.confirmStatus == Transaction.CONFIRM_PENDING) {
+            startActivity(QuickConfirmActivity.intentForTransaction(this, tx.id));
+            return;
+        }
+        if ("income".equals(tx.type) || "expense".equals(tx.type) || "refund".equals(tx.type)) {
+            startActivity(EditTransactionActivity.intentForTransaction(this, tx.id));
+        } else if ("adjustment".equals(tx.type)) {
+            startActivity(AdjustBalanceActivity.intentForAccount(this, tx.accountName));
+        }
+    }
+
+    // ── Tab 1: 资产 ──
+
+    private void addAssetHeroCard() {
         long totalAssets = store.totalByKind("asset");
         long totalLiabilities = Math.abs(store.totalByKind("liability"));
         long netAssets = totalAssets - totalLiabilities;
         List<Account> accounts = store.accounts();
         final boolean allHidden = PrefsManager.areAllBalancesHidden(this, accounts);
 
-        LinearLayout card = new LinearLayout(this);
-        card.setOrientation(LinearLayout.VERTICAL);
-        card.setBackground(Ui.bg(this, Color.WHITE, 16));
-        card.setPadding(0, 0, 0, 0);
+        LinearLayout hero = new LinearLayout(this);
+        hero.setOrientation(LinearLayout.VERTICAL);
+        hero.setBackground(Ui.gradientBg(this, Color.rgb(30, 64, 175), Ui.ACCENT, 20));
+        hero.setPadding(Ui.dp(this, 20), Ui.dp(this, 18), Ui.dp(this, 20), Ui.dp(this, 18));
         if (Build.VERSION.SDK_INT >= 21) {
-            card.setElevation(Ui.dp(this, Ui.ELEVATION_CARD));
+            hero.setElevation(Ui.dp(this, 3));
         }
-        LinearLayout.LayoutParams cardLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        cardLp.setMargins(0, 0, 0, Ui.dp(this, 12));
-        card.setLayoutParams(cardLp);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.setMargins(0, 0, 0, Ui.dp(this, 12));
+        hero.setLayoutParams(lp);
 
         LinearLayout header = Ui.row(this);
-        header.setBackground(Ui.bg(this, Ui.ACCENT, 0));
-        header.setPadding(Ui.dp(this, 20), Ui.dp(this, 20), Ui.dp(this, 20), Ui.dp(this, 16));
-        GradientDrawable headerBg = Ui.bg(this, Ui.ACCENT, 16);
-        headerBg.setCornerRadii(new float[]{
-                Ui.dp(this, 16), Ui.dp(this, 16),
-                Ui.dp(this, 16), Ui.dp(this, 16),
-                0, 0,
-                0, 0
-        });
-        header.setBackground(headerBg);
+        header.addView(Ui.text(this, "净资产 (元)", 13, Color.argb(215, 255, 255, 255), Typeface.NORMAL),
+                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
 
-        TextView brand = Ui.text(this, "白日夢", 16, Color.argb(200, 255, 255, 255), Typeface.BOLD);
-        brand.setGravity(Gravity.CENTER_VERTICAL);
-        header.addView(brand, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
-
-        // sun/moon toggle
-        int sunColor = Color.rgb(255, 215, 0); // gold
-        int moonColor = Color.rgb(66, 133, 244); // blue
-        TextView eyeBtn = Ui.text(this, allHidden ? "☾" : "☀", 22, allHidden ? moonColor : sunColor, Typeface.NORMAL);
-        eyeBtn.setGravity(Gravity.CENTER);
-        eyeBtn.setPadding(Ui.dp(this, 6), 0, Ui.dp(this, 6), 0);
-        eyeBtn.setOnClickListener(v -> {
-            List<Account> freshAccounts = store.accounts();
-            if (PrefsManager.areAllBalancesHidden(MainActivity.this, freshAccounts)) {
-                PrefsManager.showAllBalances(MainActivity.this);
-            } else {
-                PrefsManager.hideAllBalances(MainActivity.this, freshAccounts);
-            }
-            refresh();
-        });
-        header.addView(eyeBtn);
-
-        TextView adjustBtn = Ui.text(this, "平账", 13, Color.WHITE, Typeface.BOLD);
-        adjustBtn.setGravity(Gravity.CENTER);
-        adjustBtn.setBackground(Ui.bg(this, Color.argb(80, 255, 255, 255), 999));
-        adjustBtn.setPadding(Ui.dp(this, 14), Ui.dp(this, 6), Ui.dp(this, 14), Ui.dp(this, 6));
-        adjustBtn.setOnClickListener(v -> startActivity(new Intent(this, AdjustBalanceActivity.class)));
-        header.addView(adjustBtn);
-        card.addView(header);
-
-        LinearLayout body = new LinearLayout(this);
-        body.setOrientation(LinearLayout.VERTICAL);
-        body.setPadding(Ui.dp(this, 20), Ui.dp(this, 14), Ui.dp(this, 20), Ui.dp(this, 20));
-        body.setBackgroundColor(Color.WHITE);
-        card.addView(body);
-
-        TextView netLabel = Ui.text(this, "净资产", 14, Ui.MUTED, Typeface.NORMAL);
-        netLabel.setGravity(Gravity.CENTER);
-        body.addView(netLabel);
-
-        String netText = allHidden ? "****" : TransactionStore.formatMoneySigned(netAssets);
-        TextView netValue = Ui.text(this, netText, 38, Ui.INK, Typeface.BOLD);
-        netValue.setGravity(Gravity.CENTER);
-        body.addView(netValue);
-        body.addView(Ui.spacer(this, 16));
-
-        LinearLayout row = Ui.row(this);
-        row.setGravity(Gravity.CENTER);
-        row.addView(assetMetric("总资产", allHidden ? "****" : TransactionStore.formatMoneySigned(totalAssets), Ui.SUCCESS));
-        View divider = new View(this);
-        divider.setBackgroundColor(Ui.LINE);
-        row.addView(divider, new LinearLayout.LayoutParams(Ui.dp(this, 1), Ui.dp(this, 32)));
-        row.addView(assetMetric("总负债", allHidden ? "****" : (totalLiabilities == 0 ? "无" : TransactionStore.formatMoneySigned(totalLiabilities)), Ui.WARNING));
-        body.addView(row);
-
-        content1.addView(card);
-    }
-
-    private TextView assetMetric(String label, String value, int valueColor) {
-        TextView view = Ui.text(this, label + "\n" + value, 15, Ui.INK, Typeface.NORMAL);
-        view.setGravity(Gravity.CENTER);
-        view.setPadding(Ui.dp(this, 20), Ui.dp(this, 4), Ui.dp(this, 20), Ui.dp(this, 4));
-        return view;
-    }
-
-    // ── month overview ──
-
-    private void addMonthOverviewCard() {
-        long[] range = selectedMonthRange();
-        long income = store.sumBetween("income", range[0], range[1]);
-        long expense = store.sumBetween("expense", range[0], range[1]);
-
-        LinearLayout card = Ui.card(this);
-        LinearLayout header = Ui.row(this);
-        header.addView(Ui.text(this, "本月收支", 20, Ui.INK, Typeface.BOLD), new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
-        TextView more = Ui.text(this, "统计", 14, Ui.ACCENT, Typeface.BOLD);
-        more.setOnClickListener(v -> startActivity(new Intent(this, StatsActivity.class)));
-        header.addView(more);
-        card.addView(header);
-        card.addView(Ui.spacer(this, 14));
-
-        LinearLayout row = Ui.row(this);
-        row.addView(monthMetric("收入", PaymentParser.formatMoney(income), Ui.SUCCESS, Ui.INCOME_BG));
-        row.addView(monthMetric("支出", PaymentParser.formatMoney(expense), Ui.WARNING, Ui.EXPENSE_BG));
-        row.addView(monthMetric("结余", TransactionStore.formatMoneySigned(income - expense), Ui.INK, Ui.CHIP_BG));
-        card.addView(row);
-        content1.addView(card);
-    }
-
-    private TextView monthMetric(String label, String value, int color, int bg) {
-        TextView view = Ui.text(this, label + "\n" + value, 14, color, Typeface.BOLD);
-        view.setGravity(Gravity.CENTER);
-        view.setBackground(Ui.bg(this, bg, 12));
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, Ui.dp(this, 68), 1);
-        lp.setMargins(Ui.dp(this, 3), 0, Ui.dp(this, 3), 0);
-        view.setLayoutParams(lp);
-        return view;
-    }
-
-    // ── quick actions ──
-
-    private void addQuickActionsCard() {
-        LinearLayout card = Ui.card(this);
-        card.setPadding(Ui.dp(this, 10), Ui.dp(this, 12), Ui.dp(this, 10), Ui.dp(this, 12));
-        LinearLayout row = Ui.row(this);
-        row.addView(quickAction("支出", Ui.WARNING, v -> startActivity(addBillIntent("expense"))));
-        row.addView(quickAction("收入", Ui.SUCCESS, v -> startActivity(addBillIntent("income"))));
-        row.addView(quickAction("转账", Ui.TRANSFER, v -> startActivity(addBillIntent("transfer"))));
-        row.addView(quickAction("预算", Ui.INK, v -> startActivity(new Intent(this, BudgetActivity.class))));
-        card.addView(row);
-        content1.addView(card);
-    }
-
-    private Intent addBillIntent(String mode) {
-        Intent intent = new Intent(this, AddBillActivity.class);
-        intent.putExtra("mode", mode);
-        return intent;
-    }
-
-    private TextView quickAction(String label, int color, View.OnClickListener listener) {
-        TextView button = Ui.text(this, label, 15, color, Typeface.BOLD);
-        button.setGravity(Gravity.CENTER);
-        button.setBackground(Ui.bg(this, Ui.CHIP_BG, 12));
-        button.setOnClickListener(listener);
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, Ui.dp(this, 46), 1);
-        lp.setMargins(Ui.dp(this, 4), 0, Ui.dp(this, 4), 0);
-        button.setLayoutParams(lp);
-        return button;
-    }
-
-    // ── accounts ──
-
-    private void addAccountsCard() {
-        LinearLayout card = Ui.card(this);
-        LinearLayout header = Ui.row(this);
-        header.addView(Ui.text(this, "资金账户", 20, Ui.INK, Typeface.BOLD), new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
-        TextView add = Ui.text(this, "+", 24, Ui.ACCENT, Typeface.BOLD);
-        add.setGravity(Gravity.CENTER);
-        add.setOnClickListener(v -> startActivity(new Intent(this, AddAccountActivity.class)));
-        header.addView(add, new LinearLayout.LayoutParams(Ui.dp(this, 40), Ui.dp(this, 40)));
-        TextView remove = Ui.text(this, "-", 24, Ui.WARNING, Typeface.BOLD);
-        remove.setGravity(Gravity.CENTER);
-        remove.setOnClickListener(v -> startActivity(new Intent(this, RemoveAccountActivity.class)));
-        header.addView(remove, new LinearLayout.LayoutParams(Ui.dp(this, 40), Ui.dp(this, 40)));
-
-        List<Account> accounts = store.accounts();
-        final boolean allHidden = PrefsManager.areAllBalancesHidden(this, accounts);
-        int sunColor = Color.rgb(255, 215, 0);
-        int moonColor = Color.rgb(135, 206, 250);
-        TextView eyeBtn = Ui.text(this, allHidden ? "☾" : "☀", 22, allHidden ? moonColor : sunColor, Typeface.NORMAL);
-        eyeBtn.setGravity(Gravity.CENTER);
-        eyeBtn.setPadding(Ui.dp(this, 6), 0, Ui.dp(this, 8), 0);
-        eyeBtn.setOnClickListener(v -> {
+        TextView hideBtn = Ui.text(this, allHidden ? "显示" : "隐藏", 12, Color.WHITE, Typeface.BOLD);
+        hideBtn.setBackground(Ui.bg(this, Color.argb(46, 255, 255, 255), 999));
+        hideBtn.setPadding(Ui.dp(this, 10), Ui.dp(this, 4), Ui.dp(this, 10), Ui.dp(this, 4));
+        hideBtn.setOnClickListener(v -> {
             List<Account> fresh = store.accounts();
             if (PrefsManager.areAllBalancesHidden(MainActivity.this, fresh)) {
                 PrefsManager.showAllBalances(MainActivity.this);
@@ -547,138 +577,165 @@ public class MainActivity extends Activity {
             }
             refresh();
         });
-        header.addView(eyeBtn);
+        header.addView(hideBtn);
+        header.addView(new View(this), new LinearLayout.LayoutParams(Ui.dp(this, 8), 1));
 
-        String totalText = allHidden ? "****" : TransactionStore.formatMoneySigned(store.totalByKind("asset"));
-        TextView total = Ui.text(this, totalText + "  ", 18, allHidden ? Ui.MUTED : Ui.INK, Typeface.NORMAL);
-        total.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
-        header.addView(total);
+        TextView adjustBtn = Ui.text(this, "平账", 12, Color.WHITE, Typeface.BOLD);
+        adjustBtn.setBackground(Ui.bg(this, Color.argb(46, 255, 255, 255), 999));
+        adjustBtn.setPadding(Ui.dp(this, 12), Ui.dp(this, 4), Ui.dp(this, 12), Ui.dp(this, 4));
+        adjustBtn.setOnClickListener(v -> startActivity(new Intent(this, AdjustBalanceActivity.class)));
+        header.addView(adjustBtn);
+        hero.addView(header);
+        hero.addView(Ui.spacer(this, 8));
 
-        card.addView(header);
-        card.addView(Ui.line(this));
+        String netText = allHidden ? "****" : TransactionStore.formatMoneySigned(netAssets);
+        hero.addView(Ui.text(this, netText, 34, Color.WHITE, Typeface.BOLD));
+        hero.addView(Ui.spacer(this, 14));
 
-        for (int i = 0; i < accounts.size(); i++) {
-            card.addView(accountRow(accounts.get(i)));
-            if (i < accounts.size() - 1) card.addView(Ui.line(this));
-        }
-        content1.addView(card);
+        LinearLayout sub = Ui.row(this);
+        sub.addView(heroMetric("总资产", allHidden ? "****" : TransactionStore.formatMoneySigned(totalAssets)));
+        View divider = new View(this);
+        divider.setBackgroundColor(Color.argb(55, 255, 255, 255));
+        sub.addView(divider, new LinearLayout.LayoutParams(Ui.dp(this, 1), Ui.dp(this, 26)));
+        sub.addView(heroMetric("总负债", allHidden ? "****" : (totalLiabilities == 0 ? "0.00" : TransactionStore.formatMoneySigned(totalLiabilities))));
+        hero.addView(sub);
+
+        contentContainer.addView(hero);
+        addInvestmentCard();
     }
 
-    private LinearLayout accountRow(Account account) {
+    private void addInvestmentCard() {
+        long totalVal = store.totalInvestmentValueCents(null);
+        long totalProfit = store.totalInvestmentProfitCents(null);
+        long fundVal = store.totalInvestmentValueCents("fund");
+        long goldVal = store.totalInvestmentValueCents("gold");
+
+        LinearLayout card = Ui.card(this);
+        card.setOnClickListener(v -> startActivity(new Intent(this, InvestmentActivity.class)));
+
+        LinearLayout header = Ui.row(this);
+        header.addView(Ui.text(this, "🪙 基金与黄金持仓", 16, Ui.INK, Typeface.BOLD),
+                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        TextView enter = Ui.text(this, "管理 / 接口 ›", 12, Ui.ACCENT, Typeface.BOLD);
+        enter.setBackground(Ui.bg(this, Ui.ACCENT_SOFT, 999));
+        enter.setPadding(Ui.dp(this, 10), Ui.dp(this, 4), Ui.dp(this, 10), Ui.dp(this, 4));
+        header.addView(enter);
+        card.addView(header);
+        card.addView(Ui.spacer(this, 10));
+
+        LinearLayout row = Ui.row(this);
+        LinearLayout left = new LinearLayout(this);
+        left.setOrientation(LinearLayout.VERTICAL);
+        left.addView(Ui.text(this, "¥ " + PaymentParser.formatMoney(totalVal), 22, Ui.INK, Typeface.BOLD));
+        left.addView(Ui.spacer(this, 3));
+        left.addView(Ui.text(this,
+                "基金 ¥" + PaymentParser.formatMoney(fundVal) + " · 黄金交易池 ¥" + PaymentParser.formatMoney(goldVal),
+                11, Ui.MUTED, Typeface.NORMAL));
+        row.addView(left, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+
+        boolean positive = totalProfit >= 0;
+        String profitText = (positive ? "+" : "-") + "¥" + PaymentParser.formatMoney(Math.abs(totalProfit));
+        TextView profitBadge = Ui.chip(this, "盈亏 " + profitText,
+                positive ? Ui.WARNING : Ui.SUCCESS,
+                positive ? Ui.EXPENSE_BG : Ui.INCOME_BG);
+        row.addView(profitBadge);
+        card.addView(row);
+
+        contentContainer.addView(card);
+    }
+
+    private void addAccountsCard() {
+        LinearLayout card = Ui.card(this);
+        LinearLayout header = Ui.row(this);
+        header.addView(Ui.text(this, "资金账户", 16, Ui.INK, Typeface.BOLD),
+                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+
+        TextView addBtn = Ui.text(this, "+ 添加", 13, Ui.ACCENT, Typeface.BOLD);
+        addBtn.setPadding(Ui.dp(this, 8), Ui.dp(this, 4), Ui.dp(this, 8), Ui.dp(this, 4));
+        addBtn.setOnClickListener(v -> startActivity(new Intent(this, AddAccountActivity.class)));
+        header.addView(addBtn);
+
+        TextView removeBtn = Ui.text(this, "隐藏", 13, Ui.MUTED, Typeface.BOLD);
+        removeBtn.setPadding(Ui.dp(this, 8), Ui.dp(this, 4), Ui.dp(this, 4), Ui.dp(this, 4));
+        removeBtn.setOnClickListener(v -> startActivity(new Intent(this, RemoveAccountActivity.class)));
+        header.addView(removeBtn);
+
+        card.addView(header);
+        card.addView(Ui.spacer(this, 6));
+
+        List<Account> accounts = store.accounts();
+        for (int i = 0; i < accounts.size(); i++) {
+            card.addView(Ui.line(this));
+            card.addView(accountRow(accounts.get(i)));
+        }
+        contentContainer.addView(card);
+    }
+
+    private LinearLayout accountRow(final Account account) {
         LinearLayout row = Ui.row(this);
         row.setPadding(0, Ui.dp(this, 12), 0, Ui.dp(this, 12));
-        row.setOnClickListener(v -> startActivity(AdjustBalanceActivity.intentForAccount(this, account.name)));
+        row.setOnClickListener(v -> {
+            if ("京东基金".equals(account.name) || "黄金交易池".equals(account.name) || "京东黄金".equals(account.name)) {
+                startActivity(new Intent(this, InvestmentActivity.class));
+            } else {
+                startActivity(AdjustBalanceActivity.intentForAccount(this, account.name));
+            }
+        });
 
-        TextView icon = Ui.text(this, accountInitial(account.name), 17, Color.WHITE, Typeface.BOLD);
+        TextView icon = Ui.text(this, accountInitial(account.name), 15, Color.WHITE, Typeface.BOLD);
         icon.setGravity(Gravity.CENTER);
-        icon.setBackground(Ui.bg(this, accountColor(account.name), 10));
-        row.addView(icon, new LinearLayout.LayoutParams(Ui.dp(this, 42), Ui.dp(this, 42)));
+        icon.setBackground(Ui.bg(this, accountColor(account.name), 12));
+        row.addView(icon, new LinearLayout.LayoutParams(Ui.dp(this, 38), Ui.dp(this, 38)));
 
-        TextView name = Ui.text(this, account.name, 18, Ui.INK, Typeface.NORMAL);
+        TextView name = Ui.text(this, account.name, 15, Ui.INK, Typeface.BOLD);
         LinearLayout.LayoutParams nameLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1);
-        nameLp.setMargins(Ui.dp(this, 14), 0, 0, 0);
+        nameLp.setMargins(Ui.dp(this, 12), 0, 0, 0);
         row.addView(name, nameLp);
 
         boolean hidden = PrefsManager.isAccountBalanceHidden(this, account.name);
         String balanceText = hidden ? "****" : TransactionStore.formatMoneySigned(account.balanceCents);
-        TextView balance = Ui.text(this, balanceText, 18, hidden ? Ui.MUTED : Ui.INK, Typeface.NORMAL);
+        TextView balance = Ui.text(this, balanceText, 16, hidden ? Ui.MUTED : Ui.INK, Typeface.BOLD);
         row.addView(balance);
 
-        // per-account sun/moon
-        int sunColor = Color.rgb(255, 215, 0);
-        int moonColor = Color.rgb(135, 206, 250);
-        TextView eye = Ui.text(this, hidden ? "☾" : "☀", 18, hidden ? moonColor : sunColor, Typeface.NORMAL);
-        eye.setGravity(Gravity.CENTER);
-        eye.setPadding(Ui.dp(this, 4), 0, 0, 0);
-        eye.setClickable(true);
+        TextView eye = Ui.text(this, hidden ? "显" : "隐", 11, Ui.MUTED, Typeface.NORMAL);
+        eye.setBackground(Ui.bg(this, Ui.CHIP_BG, 6));
+        eye.setPadding(Ui.dp(this, 6), Ui.dp(this, 3), Ui.dp(this, 6), Ui.dp(this, 3));
+        LinearLayout.LayoutParams eyeLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        eyeLp.setMargins(Ui.dp(this, 8), 0, 0, 0);
         eye.setOnClickListener(v -> {
             PrefsManager.toggleAccountBalanceHidden(MainActivity.this, account.name);
             refresh();
         });
-        row.addView(eye);
+        row.addView(eye, eyeLp);
         return row;
     }
 
-    // ── recent bills ──
-
-    private void addBillsCard() {
+    private void addAutoBookkeepingCard() {
         LinearLayout card = Ui.card(this);
-        LinearLayout header = Ui.row(this);
-        header.addView(Ui.text(this, "最近账单", 20, Ui.INK, Typeface.BOLD), new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
-        TextView more = Ui.text(this, "全部", 14, Ui.ACCENT, Typeface.BOLD);
-        more.setOnClickListener(v -> startActivity(new Intent(this, CalendarActivity.class)));
-        header.addView(more);
-        card.addView(header);
+        card.setOnClickListener(v -> startActivity(new Intent(this, AutoLogActivity.class)));
 
-        List<Transaction> transactions = store.recent(5);
-        if (transactions.isEmpty()) {
-            TextView empty = Ui.text(this, "还没有账单，点 + 记一笔吧", 15, Ui.MUTED, Typeface.NORMAL);
-            empty.setGravity(Gravity.CENTER);
-            empty.setPadding(0, Ui.dp(this, 28), 0, Ui.dp(this, 20));
-            card.addView(empty);
-        } else {
-            for (int i = 0; i < transactions.size(); i++) {
-                card.addView(Ui.line(this));
-                card.addView(billRow(transactions.get(i)));
-            }
-        }
-        content2.addView(card);
-    }
-
-    private LinearLayout billRow(Transaction tx) {
         LinearLayout row = Ui.row(this);
-        row.setPadding(0, Ui.dp(this, 11), 0, Ui.dp(this, 11));
-        row.setOnClickListener(v -> openTransaction(tx));
-
-        TextView icon = Ui.text(this, billIcon(tx), 15, billColor(tx), Typeface.BOLD);
-        icon.setGravity(Gravity.CENTER);
-        icon.setBackground(Ui.bg(this, billBg(tx), 8));
-        row.addView(icon, new LinearLayout.LayoutParams(Ui.dp(this, 38), Ui.dp(this, 38)));
+        TextView badge = Ui.text(this, "🤖", 18, Ui.ACCENT, Typeface.NORMAL);
+        badge.setGravity(Gravity.CENTER);
+        badge.setBackground(Ui.bg(this, Ui.ACCENT_SOFT, 12));
+        row.addView(badge, new LinearLayout.LayoutParams(Ui.dp(this, 40), Ui.dp(this, 40)));
 
         LinearLayout info = new LinearLayout(this);
         info.setOrientation(LinearLayout.VERTICAL);
-        info.addView(Ui.text(this, billTitle(tx), 16, Ui.INK, Typeface.BOLD));
-        info.addView(Ui.text(this, billSubTitle(tx), 14, Ui.INK, Typeface.NORMAL));
-        info.addView(Ui.text(this, TransactionStore.formatDateTime(tx.occurredAt), 13, Ui.MUTED, Typeface.NORMAL));
-        LinearLayout.LayoutParams infoLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1);
-        infoLp.setMargins(Ui.dp(this, 12), 0, Ui.dp(this, 8), 0);
-        row.addView(info, infoLp);
+        info.addView(Ui.text(this, "智能自动记账日志", 15, Ui.INK, Typeface.BOLD));
+        info.addView(Ui.spacer(this, 3));
+        info.addView(Ui.text(this, "后台自动入账 · 智能弹窗确认用途", 12, Ui.MUTED, Typeface.NORMAL));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1);
+        lp.setMargins(Ui.dp(this, 12), 0, 0, 0);
+        row.addView(info, lp);
 
-        TextView amount = Ui.text(this, billAmount(tx), 17, billColor(tx), Typeface.BOLD);
-        amount.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
-        row.addView(amount);
-        return row;
-    }
-
-    private void openTransaction(Transaction tx) {
-        if ("income".equals(tx.type) || "expense".equals(tx.type) || "refund".equals(tx.type)) {
-            startActivity(EditTransactionActivity.intentForTransaction(this, tx.id));
-        } else if ("adjustment".equals(tx.type)) {
-            startActivity(AdjustBalanceActivity.intentForAccount(this, tx.accountName));
-        }
-    }
-
-    // ── auto record ──
-
-    private void addAutoRecordCard() {
-        LinearLayout card = Ui.card(this);
-        card.setPadding(Ui.dp(this, 18), Ui.dp(this, 14), Ui.dp(this, 18), Ui.dp(this, 14));
-        LinearLayout row = Ui.row(this);
-        TextView indicator = new TextView(this);
-        indicator.setBackground(Ui.bg(this, Ui.ACCENT, 999));
-        row.addView(indicator, new LinearLayout.LayoutParams(Ui.dp(this, 4), Ui.dp(this, 18)));
-        TextView label = Ui.text(this, "  自动记账", 18, Ui.INK, Typeface.BOLD);
-        row.addView(label, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
-        TextView arrow = Ui.text(this, ">", 20, Ui.MUTED, Typeface.NORMAL);
-        row.addView(arrow);
+        row.addView(Ui.text(this, "›", 22, Ui.MUTED, Typeface.NORMAL));
         card.addView(row);
-        card.addView(Ui.spacer(this, 4));
-        card.addView(Ui.text(this, "微信、支付宝支付通知自动识别记录", 13, Ui.MUTED, Typeface.NORMAL));
-        card.setOnClickListener(v -> startActivity(new Intent(this, AutoLogActivity.class)));
-        content2.addView(card);
+        contentContainer.addView(card);
     }
 
-    // ── drawer ──
+    // ── 侧边抽屉（钱迹清新风） ──
 
     private void showDrawer() {
         Dialog dialog = new Dialog(this);
@@ -686,7 +743,7 @@ public class MainActivity extends Activity {
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.HORIZONTAL);
 
-        int drawerWidth = (int) (getResources().getDisplayMetrics().widthPixels * 0.74f);
+        int drawerWidth = (int) (getResources().getDisplayMetrics().widthPixels * 0.76f);
         ScrollView drawerScroll = new ScrollView(this);
         drawerScroll.setBackgroundColor(Ui.PANEL);
         drawerScroll.setFillViewport(true);
@@ -695,11 +752,11 @@ public class MainActivity extends Activity {
         LinearLayout drawer = new LinearLayout(this);
         drawer.setOrientation(LinearLayout.VERTICAL);
         drawer.setBackgroundColor(Ui.PANEL);
-        drawer.setPadding(Ui.dp(this, 28), Ui.dp(this, 56), Ui.dp(this, 24), Ui.dp(this, 28));
-        drawerScroll.addView(drawer, new ScrollView.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        drawer.setPadding(Ui.dp(this, 22), Ui.statusBarHeight(this) + Ui.dp(this, 24), Ui.dp(this, 20), Ui.dp(this, 24));
+        drawerScroll.addView(drawer, new ScrollView.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        // ── header ──
-        Drawable avatarDrawable = PrefsManager.loadAvatarDrawable(this, 72);
+        Drawable avatarDrawable = PrefsManager.loadAvatarDrawable(this, 60);
         if (avatarDrawable != null) {
             ImageView avatar = new ImageView(this);
             avatar.setImageDrawable(avatarDrawable);
@@ -711,62 +768,40 @@ public class MainActivity extends Activity {
                     outline.setOval(0, 0, v.getWidth(), v.getHeight());
                 }
             });
-            int avatarSize = Ui.dp(this, 72);
-            drawer.addView(avatar, new LinearLayout.LayoutParams(avatarSize, avatarSize));
+            drawer.addView(avatar, new LinearLayout.LayoutParams(Ui.dp(this, 60), Ui.dp(this, 60)));
         } else {
-            TextView avatar = Ui.text(this, "夢", 30, Color.WHITE, Typeface.BOLD);
+            TextView avatar = Ui.text(this, "夢", 24, Color.WHITE, Typeface.BOLD);
             avatar.setGravity(Gravity.CENTER);
-            avatar.setBackground(Ui.bg(this, Ui.ACCENT_GOLD, 999));
-            drawer.addView(avatar, new LinearLayout.LayoutParams(Ui.dp(this, 72), Ui.dp(this, 72)));
+            avatar.setBackground(Ui.gradientBg(this, Ui.ACCENT_LIGHT, Ui.ACCENT, 999));
+            drawer.addView(avatar, new LinearLayout.LayoutParams(Ui.dp(this, 60), Ui.dp(this, 60)));
         }
-        drawer.addView(Ui.spacer(this, 16));
-        drawer.addView(Ui.text(this, PrefsManager.getDisplayName(this), 26, Ui.INK, Typeface.BOLD));
+        drawer.addView(Ui.spacer(this, 12));
+        drawer.addView(Ui.text(this, PrefsManager.getDisplayName(this), 22, Ui.INK, Typeface.BOLD));
         drawer.addView(Ui.spacer(this, 4));
-        drawer.addView(Ui.text(this, PrefsManager.getSignature(this), 14, Ui.MUTED, Typeface.NORMAL));
-        drawer.addView(Ui.spacer(this, 6));
+        drawer.addView(Ui.text(this, PrefsManager.getSignature(this), 13, Ui.MUTED, Typeface.NORMAL));
+        drawer.addView(Ui.spacer(this, 16));
         drawer.addView(Ui.line(this));
-        drawer.addView(Ui.spacer(this, 20));
-
-        // ── 功能 ──
-        drawer.addView(drawerSection("功能"));
-        drawer.addView(drawerItem("📅", "日历视图", v -> { dialog.dismiss(); startActivity(new Intent(this, CalendarActivity.class)); }));
-        drawer.addView(drawerItem("🔍", "搜索账单", v -> { dialog.dismiss(); startActivity(new Intent(this, SearchActivity.class)); }));
-        drawer.addView(drawerItem("📊", "统计分析", v -> { dialog.dismiss(); startActivity(new Intent(this, StatsActivity.class)); }));
         drawer.addView(Ui.spacer(this, 14));
 
-        // ── 管理 ──
-        drawer.addView(drawerSection("管理"));
+        drawer.addView(drawerSection("记账视图"));
+        drawer.addView(drawerItem("📅", "日历账单", v -> { dialog.dismiss(); startActivity(new Intent(this, CalendarActivity.class)); }));
+        drawer.addView(drawerItem("📊", "图表统计", v -> { dialog.dismiss(); startActivity(new Intent(this, StatsActivity.class)); }));
+        drawer.addView(drawerItem("🔍", "搜索账单", v -> { dialog.dismiss(); startActivity(new Intent(this, SearchActivity.class)); }));
+        drawer.addView(Ui.spacer(this, 10));
+
+        drawer.addView(drawerSection("管理与智能"));
         drawer.addView(drawerItem("💰", "预算管理", v -> { dialog.dismiss(); startActivity(new Intent(this, BudgetActivity.class)); }));
         drawer.addView(drawerItem("📂", "分类管理", v -> { dialog.dismiss(); startActivity(new Intent(this, CategoryManageActivity.class)); }));
-        drawer.addView(drawerItem("🔄", "周期账单", v -> Toast.makeText(this, "周期账单下一版继续补", Toast.LENGTH_SHORT).show(), true));
-        drawer.addView(Ui.spacer(this, 14));
-
-        // ── 工具 ──
-        drawer.addView(drawerSection("工具"));
         drawer.addView(drawerItem("🤖", "自动记账日志", v -> { dialog.dismiss(); startActivity(new Intent(this, AutoLogActivity.class)); }));
-        drawer.addView(drawerItem("💼", "报销管理", v -> Toast.makeText(this, "报销管理下一版继续补", Toast.LENGTH_SHORT).show(), true));
-        drawer.addView(drawerItem("🎯", "存钱计划", v -> Toast.makeText(this, "存钱计划下一版继续补", Toast.LENGTH_SHORT).show(), true));
-        drawer.addView(Ui.spacer(this, 14));
+        drawer.addView(Ui.spacer(this, 10));
 
-        // ── 其他 ──
-        drawer.addView(drawerSection("其他"));
-        drawer.addView(drawerItem("⚙️", "设置·关于", v -> { dialog.dismiss(); startActivity(new Intent(this, SettingsActivity.class)); }));
+        drawer.addView(drawerSection("系统"));
+        drawer.addView(drawerItem("⚙️", "设置与数据导出", v -> { dialog.dismiss(); startActivity(new Intent(this, SettingsActivity.class)); }));
 
-        // shade
-        final View shade = new View(this);
-        shade.setBackgroundColor(Color.argb(160, 0, 0, 0));
-        shade.setAlpha(0f);
-        View.OnClickListener dismissAction = v -> {
-            drawerScroll.animate().translationX(-drawerWidth).setDuration(220)
-                    .setInterpolator(new android.view.animation.AccelerateInterpolator())
-                    .withEndAction(dialog::dismiss).start();
-            shade.animate().alpha(0f).setDuration(220).start();
-        };
-        shade.setOnClickListener(dismissAction);
-        root.addView(shade, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1));
-
-        // start drawer off-screen
-        drawerScroll.setTranslationX(-drawerWidth);
+        View mask = new View(this);
+        mask.setBackgroundColor(Color.argb(110, 15, 23, 42));
+        mask.setOnClickListener(v -> dialog.dismiss());
+        root.addView(mask, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1));
 
         dialog.setContentView(root);
         Window window = dialog.getWindow();
@@ -774,185 +809,204 @@ public class MainActivity extends Activity {
             window.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
             window.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
         }
+        drawerScroll.setTranslationX(-drawerWidth);
+        mask.setAlpha(0f);
         dialog.show();
-        Window shown = dialog.getWindow();
-        if (shown != null) {
-            shown.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
-        }
-
-        // slide drawer in
-        drawerScroll.animate().translationX(0f).setDuration(260)
-                .setInterpolator(new android.view.animation.DecelerateInterpolator()).start();
-        shade.animate().alpha(1f).setDuration(260).start();
+        drawerScroll.animate().translationX(0f).setDuration(240).start();
+        mask.animate().alpha(1f).setDuration(240).start();
     }
 
     private TextView drawerSection(String title) {
-        TextView tv = Ui.text(this, title, 12, Ui.MUTED, Typeface.BOLD);
-        tv.setPadding(Ui.dp(this, 4), Ui.dp(this, 4), 0, Ui.dp(this, 6));
+        TextView tv = Ui.text(this, title, 11, Ui.MUTED, Typeface.BOLD);
+        tv.setPadding(Ui.dp(this, 6), Ui.dp(this, 4), 0, Ui.dp(this, 6));
         return tv;
     }
 
-    private LinearLayout drawerItem(String icon, String title, View.OnClickListener listener) {
-        return drawerItem(icon, title, listener, false);
-    }
-
-    private LinearLayout drawerItem(String icon, String title, View.OnClickListener listener, boolean comingSoon) {
+    private LinearLayout drawerItem(String emoji, String label, View.OnClickListener listener) {
         LinearLayout row = Ui.row(this);
         row.setPadding(Ui.dp(this, 8), Ui.dp(this, 11), Ui.dp(this, 8), Ui.dp(this, 11));
-        row.setOnClickListener(listener);
-        row.setClickable(true);
         Ui.rippleMasked(row);
-
-        TextView i = Ui.text(this, icon, 22, comingSoon ? Ui.MUTED : Ui.INK, Typeface.NORMAL);
-        i.setGravity(Gravity.CENTER);
-        row.addView(i, new LinearLayout.LayoutParams(Ui.dp(this, 44), Ui.dp(this, 44)));
-
-        TextView t = Ui.text(this, title, 18, comingSoon ? Ui.MUTED : Ui.INK, Typeface.NORMAL);
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1);
-        lp.setMargins(Ui.dp(this, 14), 0, 0, 0);
-        row.addView(t, lp);
-
-        if (comingSoon) {
-            TextView tag = Ui.text(this, "待做", 11, Ui.MUTED, Typeface.NORMAL);
-            tag.setGravity(Gravity.CENTER);
-            tag.setBackground(Ui.bg(this, Ui.LINE, 999));
-            tag.setPadding(Ui.dp(this, 8), Ui.dp(this, 2), Ui.dp(this, 8), Ui.dp(this, 2));
-            row.addView(tag);
-        }
+        row.setOnClickListener(listener);
+        TextView icon = Ui.text(this, emoji, 17, Ui.INK, Typeface.NORMAL);
+        row.addView(icon, new LinearLayout.LayoutParams(Ui.dp(this, 30), ViewGroup.LayoutParams.WRAP_CONTENT));
+        row.addView(Ui.text(this, label, 15, Ui.INK, Typeface.NORMAL));
         return row;
     }
 
-    // ── month picker ──
+    // ── 月份选择弹窗 ──
 
     private void showMonthPicker() {
         Dialog dialog = new Dialog(this);
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setBackground(Ui.bg(this, Ui.PANEL, 20));
+        box.setPadding(Ui.dp(this, 20), Ui.dp(this, 18), Ui.dp(this, 20), Ui.dp(this, 18));
 
-        LinearLayout root = new LinearLayout(this);
-        root.setOrientation(LinearLayout.VERTICAL);
-        root.setBackground(Ui.bg(this, Color.WHITE, 16));
-        root.setPadding(Ui.dp(this, 18), Ui.dp(this, 16), Ui.dp(this, 18), Ui.dp(this, 16));
+        final int[] year = {selectedMonth.get(Calendar.YEAR)};
+        LinearLayout yearRow = Ui.row(this);
+        TextView prev = Ui.text(this, "‹", 26, Ui.ACCENT, Typeface.BOLD);
+        prev.setGravity(Gravity.CENTER);
+        TextView yearLabel = Ui.text(this, year[0] + "年", 18, Ui.INK, Typeface.BOLD);
+        yearLabel.setGravity(Gravity.CENTER);
+        TextView next = Ui.text(this, "›", 26, Ui.ACCENT, Typeface.BOLD);
+        next.setGravity(Gravity.CENTER);
 
-        LinearLayout body = Ui.row(this);
+        prev.setOnClickListener(v -> { year[0]--; yearLabel.setText(year[0] + "年"); });
+        next.setOnClickListener(v -> { year[0]++; yearLabel.setText(year[0] + "年"); });
 
-        LinearLayout years = new LinearLayout(this);
-        years.setOrientation(LinearLayout.VERTICAL);
-        for (int y = 2029; y >= 2023; y--) {
-            final int fy = y;
-            boolean sel = y == selectedMonth.get(Calendar.YEAR);
-            TextView year = Ui.text(this, y + "年", 20, sel ? Color.WHITE : Ui.INK, sel ? Typeface.BOLD : Typeface.NORMAL);
-            year.setGravity(Gravity.CENTER);
-            year.setBackground(Ui.bg(this, sel ? Ui.ACCENT : Ui.CHIP_BG, 999));
-            year.setOnClickListener(v -> {
-                selectedMonth.set(Calendar.YEAR, fy);
-                if (monthText != null) monthText.setText(monthTitle());
+        yearRow.addView(prev, new LinearLayout.LayoutParams(Ui.dp(this, 44), Ui.dp(this, 40)));
+        yearRow.addView(yearLabel, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        yearRow.addView(next, new LinearLayout.LayoutParams(Ui.dp(this, 44), Ui.dp(this, 40)));
+        box.addView(yearRow);
+        box.addView(Ui.spacer(this, 12));
+
+        GridLayout grid = new GridLayout(this);
+        grid.setColumnCount(4);
+        int curMonth = selectedMonth.get(Calendar.MONTH);
+        int curYear = selectedMonth.get(Calendar.YEAR);
+        for (int m = 0; m < 12; m++) {
+            final int monthIndex = m;
+            boolean active = (year[0] == curYear && m == curMonth);
+            TextView cell = Ui.text(this, (m + 1) + "月", 14,
+                    active ? Color.WHITE : Ui.INK, Typeface.BOLD);
+            cell.setGravity(Gravity.CENTER);
+            cell.setBackground(Ui.bg(this, active ? Ui.ACCENT : Ui.CHIP_BG, 12));
+            cell.setPadding(0, Ui.dp(this, 10), 0, Ui.dp(this, 10));
+            cell.setOnClickListener(v -> {
+                selectedMonth.set(Calendar.YEAR, year[0]);
+                selectedMonth.set(Calendar.MONTH, monthIndex);
                 dialog.dismiss();
                 refresh();
             });
-            years.addView(year, new LinearLayout.LayoutParams(Ui.dp(this, 130), Ui.dp(this, 50)));
+            GridLayout.LayoutParams glp = new GridLayout.LayoutParams();
+            glp.width = 0;
+            glp.columnSpec = GridLayout.spec(GridLayout.UNDEFINED, 1f);
+            glp.setMargins(Ui.dp(this, 4), Ui.dp(this, 4), Ui.dp(this, 4), Ui.dp(this, 4));
+            grid.addView(cell, glp);
         }
-        body.addView(years);
+        box.addView(grid);
 
-        GridLayout months = new GridLayout(this);
-        months.setColumnCount(2);
-        for (int m = 1; m <= 12; m++) {
-            final int fm = m;
-            boolean isCurrent = m == selectedMonth.get(Calendar.MONTH) + 1;
-            TextView month = Ui.text(this, m + "月", 20, isCurrent ? Ui.ACCENT : Ui.INK, isCurrent ? Typeface.BOLD : Typeface.NORMAL);
-            month.setGravity(Gravity.CENTER);
-            month.setOnClickListener(v -> {
-                selectedMonth.set(Calendar.MONTH, fm - 1);
-                if (monthText != null) monthText.setText(monthTitle());
-                dialog.dismiss();
-                refresh();
-            });
-            months.addView(month, new ViewGroup.LayoutParams(Ui.dp(this, 100), Ui.dp(this, 52)));
-        }
-        body.addView(months);
-        root.addView(body);
-
-        dialog.setContentView(root);
-        Window window = dialog.getWindow();
-        if (window != null) {
-            window.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
-            window.setLayout((int) (getResources().getDisplayMetrics().widthPixels * 0.84f), ViewGroup.LayoutParams.WRAP_CONTENT);
+        dialog.setContentView(box);
+        if (dialog.getWindow() != null) {
+            dialog.getWindow().setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+            dialog.getWindow().setLayout((int) (getResources().getDisplayMetrics().widthPixels * 0.86f),
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
         }
         dialog.show();
     }
 
-    // ── helpers ──
+    // ── 辅助方法 ──
+
+    private Intent addBillIntent(String mode) {
+        Intent intent = new Intent(this, AddBillActivity.class);
+        intent.putExtra("mode", mode);
+        return intent;
+    }
+
+    private long[] selectedMonthRange() {
+        Calendar cal = (Calendar) selectedMonth.clone();
+        cal.set(Calendar.DAY_OF_MONTH, 1);
+        cal.set(Calendar.HOUR_OF_DAY, 0);
+        cal.set(Calendar.MINUTE, 0);
+        cal.set(Calendar.SECOND, 0);
+        cal.set(Calendar.MILLISECOND, 0);
+        long start = cal.getTimeInMillis();
+        cal.add(Calendar.MONTH, 1);
+        return new long[]{start, cal.getTimeInMillis()};
+    }
+
+    private boolean isCurrentMonth() {
+        Calendar now = Calendar.getInstance();
+        return now.get(Calendar.YEAR) == selectedMonth.get(Calendar.YEAR)
+                && now.get(Calendar.MONTH) == selectedMonth.get(Calendar.MONTH);
+    }
 
     private String monthTitle() {
         return new SimpleDateFormat("yyyy年M月", Locale.CHINA).format(selectedMonth.getTime());
     }
 
     private String billTitle(Transaction tx) {
-        if ("adjustment".equals(tx.type)) return "平账";
-        if ("transfer".equals(tx.type)) return "转账";
-        return safe(tx.category);
+        if ("transfer".equals(tx.type)) return "账户转账";
+        if ("adjustment".equals(tx.type)) return "资产平账";
+        if (tx.confirmTag != null && !tx.confirmTag.isEmpty()) {
+            if (tx.category != null && !tx.category.isEmpty() && !tx.category.equals(tx.confirmTag)) {
+                return tx.confirmTag + " · " + tx.category;
+            }
+            return tx.confirmTag;
+        }
+        return (tx.category == null || tx.category.isEmpty()) ? "其它" : tx.category;
     }
 
     private String billSubTitle(Transaction tx) {
-        if ("transfer".equals(tx.type)) return safe(tx.accountName) + " -> " + safe(tx.targetAccountName);
-        if (tx.merchant != null && !tx.merchant.isEmpty()) return safe(tx.merchant) + " · " + safe(tx.accountName);
-        return safe(tx.accountName);
+        String timeStr = new SimpleDateFormat("HH:mm", Locale.CHINA).format(tx.occurredAt);
+        if ("transfer".equals(tx.type)) {
+            String target = tx.targetAccountName == null ? "" : tx.targetAccountName;
+            return tx.accountName + " → " + target + " · " + timeStr;
+        }
+        StringBuilder sb = new StringBuilder();
+        if (tx.note != null && !tx.note.isEmpty() && !tx.note.equals(tx.rawText)) {
+            sb.append(tx.note.length() > 16 ? tx.note.substring(0, 16) + "…" : tx.note);
+        } else if (tx.merchant != null && !tx.merchant.isEmpty() && !tx.merchant.equals(tx.category)) {
+            sb.append(tx.merchant.length() > 16 ? tx.merchant.substring(0, 16) + "…" : tx.merchant);
+        }
+        if (tx.accountName != null && !tx.accountName.isEmpty()) {
+            if (sb.length() > 0) sb.append(" · ");
+            sb.append(tx.accountName);
+        }
+        if (sb.length() > 0) sb.append(" · ");
+        sb.append(timeStr);
+        return sb.toString();
     }
 
     private String billAmount(Transaction tx) {
-        if ("adjustment".equals(tx.type)) return "调 " + PaymentParser.formatMoney(tx.amountCents);
-        if ("transfer".equals(tx.type)) return "转 " + PaymentParser.formatMoney(tx.amountCents);
-        return ("income".equals(tx.type) ? "+" : "-") + PaymentParser.formatMoney(tx.amountCents);
-    }
-
-    private String billIcon(Transaction tx) {
-        if ("income".equals(tx.type)) return "收";
-        if ("transfer".equals(tx.type)) return "转";
-        if ("adjustment".equals(tx.type)) return "调";
-        return "支";
+        if ("income".equals(tx.type) || "refund".equals(tx.type)) {
+            return "+" + PaymentParser.formatMoney(tx.amountCents);
+        }
+        if ("expense".equals(tx.type)) {
+            return "-" + PaymentParser.formatMoney(tx.amountCents);
+        }
+        if ("adjustment".equals(tx.type)) {
+            return TransactionStore.formatMoneySigned(tx.amountCents);
+        }
+        return PaymentParser.formatMoney(tx.amountCents);
     }
 
     private int billColor(Transaction tx) {
-        if ("income".equals(tx.type)) return Ui.SUCCESS;
+        if ("income".equals(tx.type) || "refund".equals(tx.type)) return Ui.SUCCESS;
+        if ("expense".equals(tx.type)) return Ui.WARNING;
         if ("transfer".equals(tx.type)) return Ui.TRANSFER;
-        if ("adjustment".equals(tx.type)) return Ui.MUTED;
-        return Ui.WARNING;
-    }
-
-    private int billBg(Transaction tx) {
-        if ("income".equals(tx.type)) return Ui.INCOME_BG;
-        if ("transfer".equals(tx.type)) return Ui.TRANSFER_BG;
-        if ("adjustment".equals(tx.type)) return Ui.ADJUST_BG;
-        return Ui.EXPENSE_BG;
+        return Ui.INK;
     }
 
     private String accountInitial(String name) {
-        if (name.contains("中国")) return "中";
-        if (name.contains("交通")) return "交";
-        if (name.contains("招商")) return "招";
+        if (name == null || name.isEmpty()) return "账";
         if (name.contains("微信")) return "微";
-        if (name.contains("支付宝")) return "支";
-        if (name.contains("京东")) return "京";
-        return name.isEmpty() ? "账" : name.substring(0, 1);
+        if (name.contains("支付") || name.contains("余额宝")) return "支";
+        if (name.contains("中国银行")) return "中";
+        if (name.contains("交通银行")) return "交";
+        if (name.contains("招商银行")) return "招";
+        if (name.contains("浙商银行")) return "浙";
+        if (name.contains("长安通")) return "通";
+        return name.substring(0, 1);
     }
 
     private int accountColor(String name) {
-        if (name.contains("中国")) return Color.rgb(197, 34, 49);
-        if (name.contains("交通")) return Color.rgb(39, 72, 169);
-        if (name.contains("招商")) return Color.rgb(201, 58, 70);
-        if (name.contains("微信")) return Color.rgb(24, 183, 82);
-        if (name.contains("支付宝")) return Color.rgb(24, 132, 241);
-        if (name.contains("京东")) return Color.rgb(226, 45, 52);
+        if (name == null) return Ui.ACCENT;
+        if (name.contains("微信")) return Color.rgb(7, 193, 96);
+        if (name.contains("支付") || name.contains("余额宝")) return Color.rgb(22, 119, 255);
+        if (name.contains("中国银行")) return Color.rgb(183, 28, 28);
+        if (name.contains("交通银行")) return Color.rgb(25, 118, 210);
+        if (name.contains("招商银行")) return Color.rgb(211, 47, 47);
+        if (name.contains("浙商银行")) return Color.rgb(198, 40, 40);
+        if (name.contains("长安通")) return Color.rgb(14, 165, 233);
         return Ui.ACCENT;
-    }
-
-    private String safe(String value) {
-        return value == null || value.isEmpty() ? "未填写" : value;
     }
 
     private void requestPostNotifications() {
         if (Build.VERSION.SDK_INT >= 33
                 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
-            requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, 1001);
+            requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, 101);
         }
     }
 }

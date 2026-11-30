@@ -3,225 +3,142 @@ package com.personal.xiaomiledger;
 import android.content.Context;
 import android.content.SharedPreferences;
 import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
+/** Dedupe delivery identities, not an amount in a time bucket. */
 final class RecentPaymentGate {
-    private static final String PREFS = "recent_payment_gate";
-    private static final String KEYS = "keys";
-    private static final String BANK_EXPENSES = "bank_expenses";
-    private static final String BANK_INCOMES = "bank_incomes";
-    private static final String LAST_BANK_SEEN = "last_bank_seen";
-    private static final int MAX_KEYS = 120;
-    private static final int MAX_BANK_EVENTS = 40;
-    private static final long CROSS_SOURCE_WINDOW_MS = 2000L;
+    private static final String PREFS = "recent_payment_gate_v2";
+    private static final int MAX_KEYS = 240;
+    private static final long FUSION_WINDOW_MS = 90000L;
 
-    private RecentPaymentGate() {
-    }
+    private RecentPaymentGate() {}
 
-    static boolean shouldSkipAndRemember(Context context, ParsedPayment payment) {
-        String fingerprint = fingerprint(payment);
+    static synchronized boolean shouldSkipAndRemember(Context context, ParsedPayment payment) {
+        if (payment == null || safe(payment.notificationKey).isEmpty()) return false;
         SharedPreferences prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
-        LinkedHashSet<String> keys = new LinkedHashSet<>(prefs.getStringSet(KEYS, new LinkedHashSet<>()));
-        if (keys.contains(fingerprint)) {
-            return true;
-        }
-        keys.add(fingerprint);
+        LinkedHashSet<String> keys = new LinkedHashSet<>(prefs.getStringSet("keys", new LinkedHashSet<>()));
+        if (!keys.add(payment.notificationKey)) return true;
+        SharedPreferences.Editor editor = prefs.edit();
         while (keys.size() > MAX_KEYS) {
-            keys.remove(keys.iterator().next());
+            String expired = keys.iterator().next();
+            keys.remove(expired);
+            editor.remove("tx:" + expired);
         }
-        prefs.edit().putStringSet(KEYS, keys).apply();
+        editor.putStringSet("keys", keys).apply();
         return false;
     }
 
-    static boolean shouldSkipWechatAfterRecentBank(Context context, ParsedPayment payment) {
-        if (payment == null || payment.amountCents <= 0) {
-            return false;
-        }
-        if (isWechatExpense(payment)) {
-            if (isWechatWalletExpense(payment, context)) return false;
-            return recentBankMatch(context, payment, BANK_EXPENSES);
-        }
-        if (isWechatRefundIncome(payment)) {
-            if (isWechatWalletRefund(payment)) return false;
-            return recentBankMatch(context, payment, BANK_INCOMES);
-        }
-        return false;
+    static synchronized boolean wasHandled(Context context, ParsedPayment payment) {
+        return payment != null && context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .getStringSet("keys", new LinkedHashSet<>()).contains(safe(payment.notificationKey));
     }
 
-    static boolean shouldWaitForPossibleBankPayment(Context context, ParsedPayment payment) {
-        if (payment == null || payment.amountCents <= 0) return false;
-        if (isWechatExpense(payment)) {
-            if (PaymentContextStore.isExplicitWechatWalletPayment(payment)) return false;
-            return !PaymentContextStore.hasRecentWechatWalletPaymentContext(context, payment);
-        }
-        if (isWechatRefundIncome(payment)) {
-            return !isWechatWalletRefund(payment);
-        }
-        return false;
-    }
-
-    static long crossSourceWindowMs() {
-        return CROSS_SOURCE_WINDOW_MS;
-    }
-
-    static void rememberBankExpense(Context context, ParsedPayment payment) {
-        rememberBankEvent(context, payment, BANK_EXPENSES, isBankExpense(payment));
-    }
-
-    static void rememberBankIncome(Context context, ParsedPayment payment) {
-        rememberBankEvent(context, payment, BANK_INCOMES, isBankIncome(payment));
-    }
-
-    private static void rememberBankEvent(Context context, ParsedPayment payment, String prefKey, boolean eligible) {
-        if (!eligible || payment.amountCents <= 0) {
-            return;
-        }
-        long now = System.currentTimeMillis();
-        if (payment.occurredAt > 0 && now - payment.occurredAt > CROSS_SOURCE_WINDOW_MS) {
-            return;
-        }
+    static synchronized void rememberTransactionSource(Context context, long id, ParsedPayment payment) {
         SharedPreferences prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
-        LinkedHashSet<String> records = new LinkedHashSet<>(prefs.getStringSet(prefKey, new LinkedHashSet<>()));
-        for (String record : new LinkedHashSet<>(records)) {
-            BankEvent event = BankEvent.parse(record);
-            if (event == null || now - event.seenAt > CROSS_SOURCE_WINDOW_MS) {
-                records.remove(record);
-            }
-        }
-        records.add(payment.amountCents + "|" + now);
-        while (records.size() > MAX_BANK_EVENTS) {
-            records.remove(records.iterator().next());
-        }
-        prefs.edit().putStringSet(prefKey, records).apply();
+        LinkedHashSet<String> sources = new LinkedHashSet<>(prefs.getStringSet("sources", new LinkedHashSet<>()));
+        sources.add(id + "|" + channel(payment));
+        trim(sources);
+        prefs.edit().putStringSet("sources", sources)
+                .putLong("tx:" + safe(payment.notificationKey), id).apply();
     }
 
-    private static boolean recentBankMatch(Context context, ParsedPayment payment, String prefKey) {
-        long now = System.currentTimeMillis();
+    static Transaction findFusionCandidate(Context context, TransactionStore store, Transaction incoming, ParsedPayment payment) {
+        if (incoming.amountCents <= 0) return null;
         SharedPreferences prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
-        LinkedHashSet<String> records = new LinkedHashSet<>(prefs.getStringSet(prefKey, new LinkedHashSet<>()));
-        boolean matched = false;
-        boolean changed = false;
-        for (String record : new LinkedHashSet<>(records)) {
-            BankEvent event = BankEvent.parse(record);
-            if (event == null || now - event.seenAt > CROSS_SOURCE_WINDOW_MS) {
-                records.remove(record);
-                changed = true;
-                continue;
+        LinkedHashSet<String> sources = new LinkedHashSet<>(prefs.getStringSet("sources", new LinkedHashSet<>()));
+        List<Transaction> recent = store.recent(120);
+        for (Transaction prior : recent) {
+            if (!safe(prior.type).equals(incoming.type) || prior.amountCents != incoming.amountCents
+                    || !safe(prior.accountName).equals(incoming.accountName)
+                    || Math.abs(prior.occurredAt - incoming.occurredAt) > FUSION_WINDOW_MS) continue;
+            // Each bill consumes each delivery channel once. Other bills may still need this source.
+            if (sources.contains(prior.id + "|" + channel(payment))) continue;
+            boolean differentSource = !safe(prior.sourceApp).equals(payment.sourceApp);
+            boolean oppositeCapture = safe(prior.notificationKey).startsWith("access:")
+                    != safe(payment.notificationKey).startsWith("access:");
+            if (!differentSource && !oppositeCapture) continue;
+            if (!differentSource) {
+                String oldOrder = orderReference(prior.rawText), newOrder = orderReference(incoming.rawText);
+                if (!oldOrder.isEmpty() && !newOrder.isEmpty() && !oldOrder.equals(newOrder)) continue;
             }
-            if (event.amountCents == payment.amountCents) {
-                matched = true;
+            boolean oldMerchant = SmartPurposePredictor.hasExplicitMerchant(prior.merchant, prior.sourceApp);
+            boolean newMerchant = SmartPurposePredictor.hasExplicitMerchant(incoming.merchant, incoming.sourceApp);
+            if (oldMerchant && newMerchant && !TransactionStore.normalizeMerchantKey(prior.merchant, "")
+                    .equals(TransactionStore.normalizeMerchantKey(incoming.merchant, ""))) continue;
+            if (differentSource) {
+                boolean oldBank = safe(prior.sourceApp).endsWith("银行");
+                boolean newBank = PaymentContextStore.isBankSource(payment);
+                if (oldBank == newBank) continue;
+                String walletSource = oldBank ? incoming.sourceApp : prior.sourceApp;
+                String walletRaw = oldBank ? incoming.rawText : prior.rawText;
+                if (!("微信".equals(walletSource) || "支付宝".equals(walletSource))
+                        || !safe(walletRaw).contains(incoming.accountName)) continue;
+                String bankRaw = oldBank ? prior.rawText : incoming.rawText;
+                if ("微信".equals(walletSource) && containsAny(bankRaw, "支付宝", "蚂蚁")) continue;
+                if ("支付宝".equals(walletSource) && containsAny(bankRaw, "微信", "财付通")) continue;
+            } else {
+                // Notification + page fusion needs merchant evidence and a short delivery gap.
+                if (!oldMerchant || !newMerchant
+                        || Math.abs(prior.occurredAt - incoming.occurredAt) > 10000L) continue;
             }
+            // enrichRecentTransaction searches a +/-1ms interval: refuse timestamp collisions.
+            for (Transaction other : recent) {
+                if (other.id != prior.id && other.amountCents == prior.amountCents
+                        && safe(other.type).equals(prior.type) && safe(other.accountName).equals(prior.accountName)
+                        && Math.abs(other.occurredAt - prior.occurredAt) <= 1L) return null;
+            }
+            return prior;
         }
-        if (changed) {
-            prefs.edit().putStringSet(prefKey, records).apply();
-        }
-        return matched;
+        return null;
     }
 
-    private static boolean isWechatWalletExpense(ParsedPayment payment, Context context) {
-        if (PaymentContextStore.isExplicitWechatWalletPayment(payment)) return true;
-        return PaymentContextStore.hasRecentWechatWalletPaymentContext(context, payment);
+    static String orderReference(String raw) {
+        Matcher match = Pattern.compile("(?:交易单号|订单号|商户单号)[:：\\s]*([a-zA-Z0-9-]{4,})").matcher(safe(raw));
+        return match.find() ? match.group(1) : "";
     }
 
-    private static boolean isWechatWalletRefund(ParsedPayment payment) {
-        String raw = payment.rawText == null ? "" : payment.rawText;
-        return raw.contains("退回零钱");
+    static long handledTransactionId(Context context, ParsedPayment payment) {
+        return context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .getLong("tx:" + safe(payment.notificationKey), -1L);
     }
 
-    private static String fingerprint(ParsedPayment payment) {
-        long bucket = payment.occurredAt / 120000L;
-        if (PaymentContextStore.isBankSource(payment)) {
-            int rawHash = payment.rawText == null ? 0 : payment.rawText.hashCode();
-            return payment.sourceApp + "|" + payment.type + "|" + payment.amountCents + "|" + payment.occurredAt + "|" + rawHash;
-        }
-        if (isPaymentAppSource(payment)) {
-            int rawHash = payment.rawText == null ? 0 : payment.rawText.hashCode();
-            return payment.sourceApp + "|" + payment.type + "|" + payment.amountCents + "|" + payment.occurredAt + "|" + rawHash;
-        }
-        String extra = payment.amountCents <= 0 && payment.rawText != null ? "|" + payment.rawText.hashCode() : "";
-        return payment.sourceApp + "|" + payment.type + "|" + payment.amountCents + "|" + bucket + extra;
+    static boolean hasSource(Context context, long id, ParsedPayment payment) {
+        return context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .getStringSet("sources", new LinkedHashSet<>()).contains(id + "|" + channel(payment));
     }
 
+    private static String channel(ParsedPayment payment) {
+        return safe(payment.sourceApp) + (safe(payment.notificationKey).startsWith("access:") ? ":access" : ":notify");
+    }
+
+    private static void trim(LinkedHashSet<String> keys) {
+        while (keys.size() > MAX_KEYS) keys.remove(keys.iterator().next());
+    }
+
+    // Compatibility methods deliberately do not suppress or delay a purchase based on bank activity.
+    static boolean shouldSkipWechatAfterRecentBank(Context context, ParsedPayment payment) { return false; }
+    static boolean shouldWaitForPossibleBankPayment(Context context, ParsedPayment payment) { return false; }
+    static long crossSourceWindowMs() { return 2000L; }
+    static void rememberBankExpense(Context context, ParsedPayment payment) {}
+    static void rememberBankIncome(Context context, ParsedPayment payment) {}
+    static void rememberBankSeen(Context context) {}
+    static boolean wasBankRecentlySeen(Context context) { return false; }
     static boolean isWechatExpense(ParsedPayment payment) {
-        if (payment == null || !"expense".equals(payment.type)) {
-            return false;
-        }
-        String source = payment.sourceApp == null ? "" : payment.sourceApp;
-        String pkg = payment.sourcePackage == null ? "" : payment.sourcePackage;
-        return "微信".equals(source) || "com.tencent.mm".equals(pkg);
+        return payment != null && "微信".equals(payment.sourceApp) && "expense".equals(payment.type);
     }
-
     static boolean isWechatRefundIncome(ParsedPayment payment) {
-        if (payment == null || !"income".equals(payment.type)) {
-            return false;
-        }
-        String source = payment.sourceApp == null ? "" : payment.sourceApp;
-        String pkg = payment.sourcePackage == null ? "" : payment.sourcePackage;
-        if (!"微信".equals(source) && !"com.tencent.mm".equals(pkg)) {
-            return false;
-        }
-        String raw = payment.rawText == null ? "" : payment.rawText;
-        return raw.contains("退款") || raw.contains("退回");
+        return payment != null && "微信".equals(payment.sourceApp) && "income".equals(payment.type)
+                && containsAny(payment.rawText, "退款", "退回");
     }
-
-    private static boolean isBankExpense(ParsedPayment payment) {
-        return payment != null
-                && "expense".equals(payment.type)
-                && PaymentContextStore.isBankSource(payment);
-    }
-
     static boolean isBankIncome(ParsedPayment payment) {
-        return payment != null
-                && "income".equals(payment.type)
-                && PaymentContextStore.isBankSource(payment);
+        return payment != null && "income".equals(payment.type) && PaymentContextStore.isBankSource(payment);
     }
 
-    static void rememberBankSeen(Context context) {
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-                .edit().putLong(LAST_BANK_SEEN, System.currentTimeMillis()).apply();
+    private static boolean containsAny(String raw, String... words) {
+        for (String word : words) if (safe(raw).contains(word)) return true;
+        return false;
     }
-
-    static boolean wasBankRecentlySeen(Context context) {
-        long lastSeen = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-                .getLong(LAST_BANK_SEEN, 0);
-        return lastSeen > 0 && System.currentTimeMillis() - lastSeen < CROSS_SOURCE_WINDOW_MS * 3;
-    }
-
-    private static boolean isPaymentAppSource(ParsedPayment payment) {
-        if (payment == null) {
-            return false;
-        }
-        String source = payment.sourceApp == null ? "" : payment.sourceApp;
-        String pkg = payment.sourcePackage == null ? "" : payment.sourcePackage;
-        return "微信".equals(source)
-                || "支付宝".equals(source)
-                || "淘宝".equals(source)
-                || "com.tencent.mm".equals(pkg)
-                || "com.eg.android.AlipayGphone".equals(pkg)
-                || "com.taobao.taobao".equals(pkg);
-    }
-
-    private static final class BankEvent {
-        final long amountCents;
-        final long seenAt;
-
-        BankEvent(long amountCents, long seenAt) {
-            this.amountCents = amountCents;
-            this.seenAt = seenAt;
-        }
-
-        static BankEvent parse(String value) {
-            if (value == null) {
-                return null;
-            }
-            String[] parts = value.split("\\|");
-            if (parts.length != 2) {
-                return null;
-            }
-            try {
-                return new BankEvent(Long.parseLong(parts[0]), Long.parseLong(parts[1]));
-            } catch (NumberFormatException ignored) {
-                return null;
-            }
-        }
-    }
+    private static String safe(String value) { return value == null ? "" : value; }
 }

@@ -46,7 +46,7 @@ public class LedgerWidgetProvider extends AppWidgetProvider {
         Intent intent = new Intent(context, MainActivity.class);
         PendingIntent pending = PendingIntent.getActivity(context, 0, intent,
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
-        views.setOnClickPendingIntent(R.id.widget_title, pending);
+        views.setOnClickPendingIntent(R.id.widget_root, pending);
 
         manager.updateAppWidget(widgetId, views);
     }

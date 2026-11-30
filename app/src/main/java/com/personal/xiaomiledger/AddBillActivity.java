@@ -60,7 +60,7 @@ public class AddBillActivity extends Activity {
         // ── top bar ──
         LinearLayout top = Ui.row(this);
         top.setBackgroundColor(Color.WHITE);
-        top.setPadding(Ui.dp(this, 12), Ui.dp(this, 10), Ui.dp(this, 12), Ui.dp(this, 8));
+        top.setPadding(Ui.dp(this, 12), Ui.statusBarHeight(this) + Ui.dp(this, 6), Ui.dp(this, 12), Ui.dp(this, 8));
         if (Build.VERSION.SDK_INT >= 21) {
             top.setElevation(Ui.dp(this, 1));
         }
@@ -92,6 +92,7 @@ public class AddBillActivity extends Activity {
         bottom.setOrientation(LinearLayout.VERTICAL);
         bottom.setBackgroundColor(Color.WHITE);
         bottom.setPadding(Ui.dp(this, 18), Ui.dp(this, 10), Ui.dp(this, 18), Ui.dp(this, 12));
+        Ui.applyBottomNavInset(bottom, 12);
         if (Build.VERSION.SDK_INT >= 21) {
             bottom.setElevation(Ui.dp(this, 4));
         }

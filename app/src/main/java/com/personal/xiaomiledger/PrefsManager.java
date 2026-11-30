@@ -23,8 +23,8 @@ final class PrefsManager {
     private static final String KEY_AVATAR_PATH = "avatar_path";
 
     private static final String DEFAULT_DISPLAY = "白日夢";
-    private static final String DEFAULT_SIGNATURE = "本地私用记账 · 油屋风格";
-    private static final String DEFAULT_NOTIFY = "安乃近提醒";
+    private static final String DEFAULT_SIGNATURE = "极简清新 · 本地私用记账";
+    private static final String DEFAULT_NOTIFY = "白日夢记账";
 
     private PrefsManager() {}
 
@@ -105,7 +105,7 @@ final class PrefsManager {
         if (file != null && file.exists()) {
             return Drawable.createFromPath(path);
         }
-        return ctx.getDrawable(R.drawable.back_ground);
+        return null;
     }
 
     static Drawable loadAvatarDrawable(Context ctx, int sizeDp) {

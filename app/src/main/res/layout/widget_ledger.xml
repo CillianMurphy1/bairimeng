@@ -1,28 +1,37 @@
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/widget_root"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
     android:orientation="vertical"
     android:gravity="center"
-    android:background="#FEF9E6"
-    android:padding="12dp">
+    android:background="@drawable/widget_bg"
+    android:padding="14dp">
 
-    <TextView
-        android:id="@+id/widget_title"
-        android:layout_width="wrap_content"
+    <LinearLayout
+        android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:text="白日夢"
-        android:textSize="13sp"
-        android:textColor="#A1887F"
-        android:textStyle="bold" />
+        android:orientation="horizontal"
+        android:gravity="center_vertical"
+        android:layout_marginBottom="10dp">
 
-    <TextView
-        android:id="@+id/widget_month"
-        android:layout_width="wrap_content"
-        android:layout_height="wrap_content"
-        android:text=""
-        android:textSize="11sp"
-        android:textColor="#A1887F"
-        android:layout_marginBottom="6dp" />
+        <TextView
+            android:id="@+id/widget_title"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:text="白日夢记账"
+            android:textSize="13sp"
+            android:textColor="#2A7BF6"
+            android:textStyle="bold" />
+
+        <TextView
+            android:id="@+id/widget_month"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text=""
+            android:textSize="11sp"
+            android:textColor="#94A3B8" />
+    </LinearLayout>
 
     <LinearLayout
         android:layout_width="match_parent"
@@ -38,22 +47,21 @@
             android:gravity="center">
 
             <TextView
-                android:id="@+id/widget_income_label"
+                android:id="@+id/widget_expense_label"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:text="收入"
+                android:text="本月支出"
                 android:textSize="10sp"
-                android:textColor="#A1887F" />
+                android:textColor="#94A3B8" />
 
             <TextView
-                android:id="@+id/widget_income"
+                android:id="@+id/widget_expense"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:text="0.00"
                 android:textSize="16sp"
-                android:textColor="#66BB6A"
+                android:textColor="#EF4444"
                 android:textStyle="bold" />
-
         </LinearLayout>
 
         <LinearLayout
@@ -64,22 +72,21 @@
             android:gravity="center">
 
             <TextView
-                android:id="@+id/widget_expense_label"
+                android:id="@+id/widget_income_label"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:text="支出"
+                android:text="本月收入"
                 android:textSize="10sp"
-                android:textColor="#A1887F" />
+                android:textColor="#94A3B8" />
 
             <TextView
-                android:id="@+id/widget_expense"
+                android:id="@+id/widget_income"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:text="0.00"
                 android:textSize="16sp"
-                android:textColor="#E57373"
+                android:textColor="#10B981"
                 android:textStyle="bold" />
-
         </LinearLayout>
 
         <LinearLayout
@@ -95,7 +102,7 @@
                 android:layout_height="wrap_content"
                 android:text="结余"
                 android:textSize="10sp"
-                android:textColor="#A1887F" />
+                android:textColor="#94A3B8" />
 
             <TextView
                 android:id="@+id/widget_balance"
@@ -103,11 +110,8 @@
                 android:layout_height="wrap_content"
                 android:text="0.00"
                 android:textSize="16sp"
-                android:textColor="#3E2723"
+                android:textColor="#0F172A"
                 android:textStyle="bold" />
-
         </LinearLayout>
-
     </LinearLayout>
-
 </LinearLayout>

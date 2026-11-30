@@ -19,337 +19,254 @@ import android.widget.TextView;
 import android.widget.Toast;
 import java.util.Arrays;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Set;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 public class PaymentAccessibilityService extends AccessibilityService {
     private static final Set<String> TARGET_PACKAGES = new HashSet<>(Arrays.asList(
-            "com.tencent.mm",
-            "com.eg.android.AlipayGphone",
-            "com.taobao.taobao"
-    ));
-    private long lastLaunchAt;
-    private String delayedWechatKey = "";
-    private long delayedWechatAt;
+            "com.tencent.mm", "com.eg.android.AlipayGphone", "com.taobao.taobao"));
+    private static volatile PaymentAccessibilityService activeService;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private WindowManager windowManager;
     private View overlayView;
+    private long overlayTransactionId;
+    private String lastResultIdentity = "";
+    private String lastResultPackage = "";
+    private String lastResultRaw = "";
+    private String lastDeliveryKey = "";
+    private String lastOrderReference = "";
+    private final Runnable overlayTimeout = this::removeOverlayNow;
 
     @Override
     public void onAccessibilityEvent(AccessibilityEvent event) {
-        if (event == null || event.getPackageName() == null) {
-            return;
-        }
-        int type = event.getEventType();
-        if (type != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
-                && type != AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED) {
-            return;
-        }
-        String packageName = event.getPackageName().toString();
-        if (!TARGET_PACKAGES.contains(packageName)) {
-            return;
-        }
+        if (event == null || event.getPackageName() == null) return;
+        int eventType = event.getEventType();
+        if (eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
+                && eventType != AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED) return;
+        String pkg = event.getPackageName().toString();
+        if (!TARGET_PACKAGES.contains(pkg)) return;
         AccessibilityNodeInfo root = getRootInActiveWindow();
-        if (root == null) {
-            return;
+        if (root == null) return;
+        String raw;
+        try {
+            if (root.getPackageName() != null && !pkg.contentEquals(root.getPackageName())) return;
+            StringBuilder text = new StringBuilder();
+            appendNodeText(root, text, 0);
+            raw = text.toString().replaceAll("\\s+", " ").trim();
+        } finally {
+            root.recycle();
         }
-        String raw = collectText(root);
-        PaymentContextStore.rememberIfUseful(this, packageName, raw,
-                event.getEventTime() > 0 ? event.getEventTime() : System.currentTimeMillis());
-        if (!looksLikePaymentResult(packageName, raw)) {
-            return;
-        }
-        ParsedPayment payment = PaymentParser.parseRawText(packageName, raw,
-                event.getEventTime() > 0 ? event.getEventTime() : System.currentTimeMillis());
-        if (payment == null) {
-            return;
-        }
-        if (PaymentContextStore.shouldDeferWechatCardPaymentToBank(payment)) {
-            TransactionStore store = new TransactionStore(this);
-            store.logAutoRecord("ignored", payment.sourceApp, payment.rawText,
-                    "微信银行卡支付页面，等待银行动账通知入账，避免重复记录", payment.amountCents);
-            return;
-        }
-        if (RecentPaymentGate.shouldSkipWechatAfterRecentBank(this, payment)) {
-            TransactionStore store = new TransactionStore(this);
-            store.logAutoRecord("duplicate", payment.sourceApp, payment.rawText,
-                    "近期已有同金额银行支出，微信支付页面已忽略，避免重复记录", payment.amountCents);
-            return;
-        }
-        if (RecentPaymentGate.shouldWaitForPossibleBankPayment(this, payment)) {
-            delayWechatPayment(payment);
-            return;
-        }
-        continuePayment(payment);
-    }
-
-    private void continuePayment(ParsedPayment payment) {
         long now = System.currentTimeMillis();
-        if (now - lastLaunchAt < 2500L) {
+        if (!looksLikePaymentResult(pkg, raw)) {
+            if (pkg.equals(lastResultPackage)) lastResultIdentity = "";
+            PaymentContextStore.rememberIfUseful(this, pkg, raw, now);
             return;
         }
-        TransactionStore store = new TransactionStore(this);
-        if (store.hasNotificationKey(payment.notificationKey) || RecentPaymentGate.shouldSkipAndRemember(this, payment)) {
-            store.logAutoRecord("duplicate", payment.sourceApp, payment.rawText, "无障碍重复识别，已忽略", payment.amountCents);
-            return;
+        ParsedPayment payment = PaymentParser.parseRawText(pkg, raw, now);
+        if (payment == null) return;
+        payment = PaymentContextStore.enrichBankPayment(this, payment);
+        PaymentContextStore.rememberIfUseful(this, pkg, payment.rawText, now);
+        String identity = pkg + "|" + payment.type + "|" + payment.amountCents;
+        String order = orderReference(raw);
+        boolean sameDelivery = pkg.equals(lastResultPackage) && identity.equals(lastResultIdentity)
+                && (order.isEmpty() || lastOrderReference.isEmpty() || order.equals(lastOrderReference));
+        if (sameDelivery && payment.rawText.equals(lastResultRaw)) return;
+        if (sameDelivery) payment.notificationKey = lastDeliveryKey;
+        else {
+            lastDeliveryKey = payment.notificationKey;
+            lastOrderReference = "";
         }
-
-        String category = ClassificationRules.inferCategory(payment.rawText, payment.sourceApp, payment.merchant, payment.type);
-        String account = store.inferAccount(payment.rawText, payment.sourceApp);
-        store.logAutoRecord("recognized", payment.sourceApp, payment.rawText,
-                "无障碍识别：" + category + " / " + account, payment.amountCents);
-        lastLaunchAt = now;
-        if (AutoSaveManager.tryAutoSave(this, store, payment)) {
-            return;
+        if (!order.isEmpty()) lastOrderReference = order;
+        lastResultIdentity = identity;
+        lastResultPackage = pkg;
+        lastResultRaw = payment.rawText;
+        try (TransactionStore store = new TransactionStore(this)) {
+            if (AutoSaveManager.tryAutoSave(this, store, payment)) return;
+            store.logAutoRecord("recognized", payment.sourceApp, payment.rawText,
+                    "金额或账户待补全", payment.amountCents);
+            NotificationHelper.showPending(this, payment);
+        } catch (RuntimeException ignored) {
+            lastResultIdentity = ""; // A failed write may be retried by the next event.
         }
-        showPaymentOverlay(payment);
-    }
-
-    private void delayWechatPayment(ParsedPayment payment) {
-        long now = System.currentTimeMillis();
-        String key = payment.notificationKey == null || payment.notificationKey.length() == 0
-                ? payment.sourceApp + ":" + payment.amountCents + ":" + now
-                : payment.notificationKey;
-        if (key.equals(delayedWechatKey) && now - delayedWechatAt < RecentPaymentGate.crossSourceWindowMs()) {
-            return;
-        }
-        delayedWechatKey = key;
-        delayedWechatAt = now;
-        lastLaunchAt = now;
-        TransactionStore store = new TransactionStore(this);
-        store.logAutoRecord("seen", payment.sourceApp, payment.rawText,
-                "微信支付页面等待银行动账 " + (RecentPaymentGate.crossSourceWindowMs() / 1000L) + " 秒", payment.amountCents);
-        mainHandler.postDelayed(() -> {
-            if (RecentPaymentGate.shouldSkipWechatAfterRecentBank(this, payment)) {
-                TransactionStore delayedStore = new TransactionStore(this);
-                delayedStore.logAutoRecord("duplicate", payment.sourceApp, payment.rawText,
-                        "近期已有同金额银行支出，微信支付页面已忽略，避免重复记录", payment.amountCents);
-                return;
-            }
-            continuePayment(payment);
-        }, RecentPaymentGate.crossSourceWindowMs());
     }
 
     @Override
     protected void onServiceConnected() {
         super.onServiceConnected();
         windowManager = (WindowManager) getSystemService(WINDOW_SERVICE);
+        activeService = this;
     }
 
-    @Override
-    public void onInterrupt() {
+    static boolean tryShowSmartConfirm(long transactionId) {
+        PaymentAccessibilityService service = activeService;
+        if (service == null || transactionId <= 0) return false;
+        service.mainHandler.post(() -> service.showSmartOverlay(transactionId));
+        return true;
     }
 
-    private void tryLaunchEditor(ParsedPayment payment) {
-        try {
-            removeOverlay();
-            Intent intent = EditTransactionActivity.intentForPayment(this, payment);
-            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
-            startActivity(intent);
+    static void dismissSmartConfirm(long transactionId) {
+        PaymentAccessibilityService service = activeService;
+        if (service != null) service.mainHandler.post(() -> {
+            if (service.overlayTransactionId == transactionId) service.removeOverlayNow();
+        });
+    }
+
+    private void showSmartOverlay(long transactionId) {
+        if (activeService != this) return;
+        try (TransactionStore store = new TransactionStore(this)) {
+            Transaction tx = store.transactionById(transactionId);
+            if (tx == null || tx.confirmStatus != Transaction.CONFIRM_PENDING) return;
+            List<SmartPurposePredictor.PurposeSuggestion> suggestions = SmartPurposePredictor.predict(store, tx);
+            removeOverlayNow();
+            if (windowManager == null) windowManager = (WindowManager) getSystemService(WINDOW_SERVICE);
+            if (windowManager == null) return;
+            View view = buildSmartOverlay(tx, suggestions);
+            WindowManager.LayoutParams params = new WindowManager.LayoutParams(
+                    WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.WRAP_CONTENT,
+                    WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
+                    PixelFormat.TRANSLUCENT);
+            params.gravity = Gravity.BOTTOM;
+            windowManager.addView(view, params);
+            overlayView = view;
+            overlayTransactionId = transactionId;
+            mainHandler.postDelayed(overlayTimeout, 12000L);
         } catch (RuntimeException ignored) {
-            // The high-priority notification remains available when Android blocks activity launch.
+            removeOverlayNow(); // The already posted notification remains the fallback.
         }
     }
 
-    private void showPaymentOverlay(ParsedPayment payment) {
-        mainHandler.post(() -> {
-            try {
-                removeOverlay();
-                if (windowManager == null) {
-                    windowManager = (WindowManager) getSystemService(WINDOW_SERVICE);
-                }
-                if (windowManager == null) {
-                    NotificationHelper.showPending(this, payment);
-                    tryLaunchEditor(payment);
-                    return;
-                }
-                overlayView = buildOverlay(payment);
-                WindowManager.LayoutParams params = new WindowManager.LayoutParams(
-                        WindowManager.LayoutParams.MATCH_PARENT,
-                        WindowManager.LayoutParams.WRAP_CONTENT,
-                        WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
-                        WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
-                                | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
-                        PixelFormat.TRANSLUCENT);
-                params.gravity = Gravity.BOTTOM;
-                params.softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE;
-                windowManager.addView(overlayView, params);
-                mainHandler.postDelayed(() -> {
-                    if (overlayView != null) {
-                        NotificationHelper.showPending(this, payment);
-                    }
-                }, 35000L);
-            } catch (RuntimeException ignored) {
-                NotificationHelper.showPending(this, payment);
-                tryLaunchEditor(payment);
-            }
-        });
-    }
-
-    private View buildOverlay(ParsedPayment payment) {
-        String category = ClassificationRules.inferCategory(payment.rawText, payment.sourceApp, payment.merchant, payment.type);
-        TransactionStore store = new TransactionStore(this);
-        String account = store.inferAccount(payment.rawText, payment.sourceApp);
-        int actionColor = "income".equals(payment.type) ? Color.rgb(44, 188, 128) : Ui.WARNING;
-
+    private View buildSmartOverlay(Transaction tx, List<SmartPurposePredictor.PurposeSuggestion> suggestions) {
         LinearLayout shell = new LinearLayout(this);
-        shell.setOrientation(LinearLayout.VERTICAL);
-        shell.setPadding(Ui.dp(this, 14), Ui.dp(this, 8), Ui.dp(this, 14), Ui.dp(this, 14));
-        shell.setBackgroundColor(Color.TRANSPARENT);
-
+        shell.setPadding(dp(12), dp(8), dp(12), dp(16));
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
+        card.setPadding(dp(18), dp(14), dp(18), dp(14));
         card.setBackground(Ui.bg(this, Color.WHITE, 22));
-        card.setPadding(Ui.dp(this, 18), Ui.dp(this, 16), Ui.dp(this, 18), Ui.dp(this, 16));
         shell.addView(card, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-
-        LinearLayout top = Ui.row(this);
-        TextView title = Ui.text(this, "识别到一笔" + ("income".equals(payment.type) ? "收入" : "支出"), 20, Ui.INK, Typeface.BOLD);
-        top.addView(title, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
-        TextView close = Ui.text(this, "×", 28, Ui.MUTED, Typeface.NORMAL);
-        close.setGravity(Gravity.CENTER);
-        close.setOnClickListener(v -> removeOverlay());
-        top.addView(close, new LinearLayout.LayoutParams(Ui.dp(this, 42), Ui.dp(this, 42)));
-        card.addView(top);
-
-        TextView amount = Ui.text(this,
-                payment.amountCents > 0 ? PaymentParser.formatMoney(payment.amountCents) : "金额待填写",
-                36, actionColor, Typeface.BOLD);
-        amount.setGravity(Gravity.CENTER_HORIZONTAL);
+        TextView title = Ui.text(this, "已自动入账 · 确认用途", 15, Ui.MUTED, Typeface.BOLD);
+        card.addView(title);
+        String verb = "income".equals(tx.type) ? "+" : "−";
+        TextView amount = Ui.text(this, verb + " ¥" + PaymentParser.formatMoney(tx.amountCents), 30, Ui.INK, Typeface.BOLD);
+        amount.setPadding(0, dp(8), 0, dp(4));
         card.addView(amount);
-        card.addView(Ui.spacer(this, 8));
-
-        card.addView(detailRow("来源", safe(payment.sourceApp)));
-        card.addView(detailRow("分类", category));
-        card.addView(detailRow("账户", account));
-        card.addView(detailRow("商户", safe(payment.merchant)));
-
-        LinearLayout actions = Ui.row(this);
-        actions.setPadding(0, Ui.dp(this, 14), 0, 0);
-        Button edit = actionButton("编辑", Ui.INK, Color.WHITE);
-        edit.setBackground(Ui.strokeBg(this, Color.WHITE, 16, Ui.LINE));
-        edit.setOnClickListener(v -> tryLaunchEditor(payment));
-        actions.addView(edit, new LinearLayout.LayoutParams(0, Ui.dp(this, 50), 1));
-
-        Button save = actionButton(payment.amountCents > 0 ? "确认保存" : "补全记录", Color.WHITE, actionColor);
-        save.setOnClickListener(v -> {
-            if (payment.amountCents <= 0) {
-                tryLaunchEditor(payment);
-                return;
+        String merchant = tx.merchant == null || tx.merchant.isEmpty() ? tx.sourceApp : tx.merchant;
+        TextView detail = Ui.text(this, merchant + " · " + tx.accountName, 13, Ui.MUTED, Typeface.NORMAL);
+        detail.setMaxLines(2);
+        card.addView(detail);
+        int count = Math.min(6, suggestions.size());
+        for (int start = 0; start < count; start += 3) {
+            LinearLayout row = new LinearLayout(this);
+            row.setPadding(0, dp(8), 0, 0);
+            for (int i = start; i < Math.min(start + 3, count); i++) {
+                SmartPurposePredictor.PurposeSuggestion item = suggestions.get(i);
+                Button chip = button(item.emoji + " " + item.tag);
+                chip.setTextSize(14);
+                chip.setOnClickListener(v -> {
+                    if (QuickConfirmReceiver.confirm(this, tx.id, item.category, item.tag)) {
+                        removeOverlayNow();
+                        Toast.makeText(this, "已确认 · " + item.tag, Toast.LENGTH_SHORT).show();
+                    } else {
+                        Toast.makeText(this, "请通过通知查看账单状态", Toast.LENGTH_SHORT).show();
+                    }
+                });
+                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(46), 1);
+                lp.setMargins(dp(2), 0, dp(2), 0);
+                row.addView(chip, lp);
             }
-            if (savePayment(payment, category, account)) {
-                Toast.makeText(this, "已记账", Toast.LENGTH_SHORT).show();
-                removeOverlay();
-            } else {
-                tryLaunchEditor(payment);
+            card.addView(row);
+        }
+        LinearLayout actions = new LinearLayout(this);
+        actions.setPadding(0, dp(10), 0, 0);
+        Button more = button("更多");
+        more.setOnClickListener(v -> {
+            removeOverlayNow();
+            try {
+                Intent intent = QuickConfirmActivity.intentForTransaction(this, tx.id);
+                startActivity(intent);
+            } catch (RuntimeException ignored) {
+                Toast.makeText(this, "请点击通知选择用途", Toast.LENGTH_SHORT).show();
             }
         });
-        LinearLayout.LayoutParams saveLp = new LinearLayout.LayoutParams(0, Ui.dp(this, 50), 1);
-        saveLp.setMargins(Ui.dp(this, 10), 0, 0, 0);
-        actions.addView(save, saveLp);
+        actions.addView(more, new LinearLayout.LayoutParams(0, dp(44), 1));
+        Button ignore = button("忽略");
+        ignore.setOnClickListener(v -> {
+            try (TransactionStore store = new TransactionStore(this)) {
+                Transaction current = store.transactionById(tx.id);
+                if (current != null && store.ignorePendingTransaction(tx.id)) {
+                    NotificationHelper.cancelSmartConfirm(this, current);
+                    AutoSaveManager.refreshWidgets(this);
+                    Toast.makeText(this, "已忽略该笔记录", Toast.LENGTH_SHORT).show();
+                }
+            } catch (RuntimeException ignored) {
+                Toast.makeText(this, "操作失败，可稍后从通知重试", Toast.LENGTH_SHORT).show();
+            }
+            removeOverlayNow();
+        });
+        actions.addView(ignore, new LinearLayout.LayoutParams(0, dp(44), 1));
         card.addView(actions);
         return shell;
     }
 
-    private LinearLayout detailRow(String label, String value) {
-        LinearLayout row = Ui.row(this);
-        row.setPadding(0, Ui.dp(this, 4), 0, Ui.dp(this, 4));
-        row.addView(Ui.text(this, label, 15, Ui.MUTED, Typeface.BOLD), new LinearLayout.LayoutParams(Ui.dp(this, 58), ViewGroup.LayoutParams.WRAP_CONTENT));
-        TextView text = Ui.text(this, value, 16, Ui.INK, Typeface.NORMAL);
-        text.setSingleLine(false);
-        row.addView(text, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
-        return row;
-    }
-
-    private Button actionButton(String label, int textColor, int bgColor) {
+    private Button button(String label) {
         Button button = new Button(this);
         button.setText(label);
         button.setAllCaps(false);
-        button.setTextSize(16);
-        button.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
-        button.setTextColor(textColor);
-        button.setBackground(Ui.bg(this, bgColor, 16));
+        button.setTextColor(Ui.INK);
+        button.setBackground(Ui.bg(this, Color.rgb(245, 247, 250), 12));
         return button;
     }
 
-    private boolean savePayment(ParsedPayment payment, String category, String account) {
-        Transaction transaction = new Transaction();
-        transaction.type = payment.type;
-        transaction.amountCents = payment.amountCents;
-        transaction.sourceApp = payment.sourceApp;
-        transaction.accountName = account;
-        transaction.category = category;
-        transaction.merchant = payment.merchant == null || payment.merchant.length() == 0 ? category : payment.merchant;
-        transaction.note = payment.rawText;
-        transaction.rawText = payment.rawText;
-        transaction.notificationKey = payment.notificationKey;
-        transaction.occurredAt = payment.occurredAt;
-        transaction.createdAt = System.currentTimeMillis();
-        TransactionStore store = new TransactionStore(this);
-        long result = store.insert(transaction);
-        if (result != -1) {
-            store.logAutoRecord("saved", payment.sourceApp, payment.rawText,
-                    "浮层保存：" + category + " / " + account, payment.amountCents);
+    private int dp(int value) { return Math.round(value * getResources().getDisplayMetrics().density); }
+
+    private void removeOverlayNow() {
+        mainHandler.removeCallbacks(overlayTimeout);
+        if (overlayView != null && windowManager != null) {
+            try { windowManager.removeView(overlayView); } catch (RuntimeException ignored) {}
         }
-        return result != -1;
+        overlayView = null;
+        overlayTransactionId = 0;
     }
 
-    private void removeOverlay() {
-        mainHandler.post(() -> {
-            if (overlayView != null && windowManager != null) {
-                try {
-                    windowManager.removeView(overlayView);
-                } catch (RuntimeException ignored) {
-                }
-            }
-            overlayView = null;
-        });
-    }
+    @Override
+    public void onInterrupt() { mainHandler.post(this::removeOverlayNow); }
 
-    private String safe(String value) {
-        return value == null || value.length() == 0 ? "未识别" : value;
-    }
-
-    private String collectText(AccessibilityNodeInfo root) {
-        StringBuilder builder = new StringBuilder();
-        appendNodeText(root, builder, 0);
-        return builder.toString().replace('\n', ' ').replaceAll("\\s+", " ").trim();
+    @Override
+    public void onDestroy() {
+        if (activeService == this) activeService = null;
+        mainHandler.removeCallbacksAndMessages(null);
+        removeOverlayNow();
+        super.onDestroy();
     }
 
     private void appendNodeText(AccessibilityNodeInfo node, StringBuilder builder, int depth) {
-        if (node == null || depth > 12 || builder.length() > 5000) {
-            return;
-        }
-        CharSequence text = node.getText();
-        if (text != null && text.length() > 0) {
-            builder.append(' ').append(text);
-        }
-        CharSequence desc = node.getContentDescription();
-        if (desc != null && desc.length() > 0) {
-            builder.append(' ').append(desc);
-        }
+        if (node == null || depth > 12 || builder.length() > 5000) return;
+        if (node.getText() != null) builder.append(' ').append(node.getText());
+        if (node.getContentDescription() != null) builder.append(' ').append(node.getContentDescription());
         for (int i = 0; i < node.getChildCount(); i++) {
-            appendNodeText(node.getChild(i), builder, depth + 1);
-        }
-    }
-
-    private boolean looksLikePaymentResult(String packageName, String raw) {
-        if (raw == null || raw.length() == 0) {
-            return false;
-        }
-        boolean hasResult = containsAny(raw, "支付成功", "付款成功", "交易成功", "已支付", "扣款成功",
-                "收款到账", "到账成功", "转账成功", "你已收款", "已收款", "资金已存入零钱");
-        boolean hasAmount = containsAny(raw, "¥", "￥", "元", "人民币", "RMB", "CNY");
-        boolean noisy = containsAny(raw, "验证码", "登录", "密码", "银行卡号");
-        boolean allowMissingAmount = "com.taobao.taobao".equals(packageName);
-        return hasResult && (hasAmount || allowMissingAmount) && !noisy;
-    }
-
-    private boolean containsAny(String value, String... needles) {
-        for (String needle : needles) {
-            if (value.contains(needle)) {
-                return true;
+            AccessibilityNodeInfo child = node.getChild(i);
+            if (child != null) {
+                try { appendNodeText(child, builder, depth + 1); } finally { child.recycle(); }
             }
         }
+    }
+
+    private static String orderReference(String raw) {
+        Matcher matcher = Pattern.compile("(?:交易单号|订单号|商户单号)[:：\\s]*([a-zA-Z0-9-]{4,})").matcher(raw);
+        return matcher.find() ? matcher.group(1) : "";
+    }
+
+    private boolean looksLikePaymentResult(String pkg, String raw) {
+        boolean result = containsAny(raw, "支付成功", "付款成功", "交易成功", "已支付", "扣款成功",
+                "收款到账", "到账成功", "转账成功", "你已收款", "已收款", "资金已存入零钱");
+        return result && (containsAny(raw, "¥", "￥", "元", "人民币", "RMB", "CNY")
+                || "com.taobao.taobao".equals(pkg)) && !containsAny(raw, "验证码", "登录", "密码", "银行卡号");
+    }
+
+    private boolean containsAny(String raw, String... words) {
+        for (String word : words) if (raw.contains(word)) return true;
         return false;
     }
 }

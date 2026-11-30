@@ -37,7 +37,7 @@ public class CategoryManageActivity extends Activity {
         scroll.setBackgroundColor(Ui.PAPER);
         root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setPadding(Ui.dp(this, 18), Ui.dp(this, 16), Ui.dp(this, 18), Ui.dp(this, 30));
+        root.setPadding(Ui.dp(this, 18), Ui.statusBarHeight(this) + Ui.dp(this, 12), Ui.dp(this, 18), Ui.dp(this, 30));
         scroll.addView(root);
         setContentView(scroll);
     }

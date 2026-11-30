@@ -28,7 +28,7 @@ final class PaymentParser {
     private static final Pattern LABELED_AMOUNT_PATTERN = Pattern.compile(
             "(?:实付|实付款|支付金额|付款金额|订单金额|合计|共计|扣款金额|消费金额|交易金额|支出金额|入账金额|到账金额|退款金额)[:：\\s]*(?:人民币|RMB|CNY|￥|¥)?\\s*([0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\\.([0-9]{1,2}))?(?![0-9,.])\\s*元?");
     private static final Pattern BANK_AMOUNT_PATTERN = Pattern.compile(
-            "(?:动账|交易|消费|支出|扣款|付款|支付|入账|到账|转入|增加)[^0-9￥¥]{0,24}(?:人民币|RMB|CNY|￥|¥)?\\s*([0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\\.([0-9]{1,2}))?(?![0-9,.])\\s*元?");
+            "(?:消费|支出|扣款|付款|支付|入账|到账|转入|增加)[^0-9￥¥]{0,24}(?:人民币|RMB|CNY|￥|¥)?\\s*([0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\\.([0-9]{1,2}))?(?![0-9,.])\\s*元?");
     private static final Pattern MERCHANT_PAY_TO = Pattern.compile("(?:支付给|付款给|转账给|向)([^，,。；;\\n]{2,24})");
     private static final Pattern MERCHANT_LABEL = Pattern.compile("(?:商户|收款方|对方|店铺)[:：\\s]+([^，,。；;\\n]{2,24})");
     private static final Pattern TAOBAO_SUCCESS_TITLE = Pattern.compile("支付成功\\s+(.{2,50}?)(?:\\s+查看订单|\\s+本单奖励|\\s+该宝贝|$)");
@@ -133,7 +133,8 @@ final class PaymentParser {
                 : (transitCardPackage ? findAmount(raw) : ((isBankPackage(packageName) || bankMovementPackage) ? findBankAmount(raw) : findPreferredAmount(raw)));
         if (amountCents == null) {
             if (("com.taobao.taobao".equals(packageName) && raw.contains("支付成功"))
-                    || (isWechatPackage(packageName) && isWechatIncomeReceipt(raw))) {
+                    || (isWechatPackage(packageName) && isWechatIncomeReceipt(raw))
+                    || ((isBankPackage(packageName) || bankMovementPackage) && looksLikeBankMovement(raw))) {
                 amountCents = 0L;
             } else {
                 return null;
@@ -156,9 +157,10 @@ final class PaymentParser {
         parsed.sourceApp = sourceName(packageName, raw);
         parsed.rawText = raw;
         parsed.merchant = merchant;
-        parsed.occurredAt = occurredAt > 0 ? occurredAt : System.currentTimeMillis();
-        long bucket = parsed.occurredAt / 120000L;
-        parsed.notificationKey = "access:" + packageName + ":" + type + ":" + amountCents + ":" + bucket + ":" + Math.abs(raw.hashCode());
+        // AccessibilityEvent time is uptime; persist wall clock only.
+        parsed.occurredAt = occurredAt >= 1000000000000L && occurredAt <= System.currentTimeMillis() + 60000L
+                ? occurredAt : System.currentTimeMillis();
+        parsed.notificationKey = "access:" + packageName + ":" + type + ":" + amountCents + ":" + parsed.occurredAt + ":" + raw.hashCode();
         return parsed;
     }
 
@@ -371,7 +373,8 @@ final class PaymentParser {
         if (matcher.find()) {
             return centsFromGroups(matcher.group(1), matcher.group(2));
         }
-        return findAmount(raw);
+        // A movement without an explicit amount must not spend the account balance.
+        return null;
     }
 
     private static Long centsFromGroups(String integerPart, String fractionPart) {
@@ -397,14 +400,14 @@ final class PaymentParser {
         if (label.find()) {
             return cleanMerchant(label.group(1));
         }
-        if (title != null && title.trim().length() > 0) {
-            return cleanMerchant(title);
-        }
+        // A platform or bank name is not a merchant.
         return "";
     }
 
     private static String cleanMerchant(String merchant) {
-        return merchant == null ? "" : merchant.replaceAll("\\s+", " ").trim();
+        if (merchant == null) return "";
+        return merchant.split("(?:支付方式|付款方式|支付金额|付款金额|交易单号|商户单号|订单号|支付成功|付款成功|交易时间|￥|¥|\\d+\\.\\d{2}元)", 2)[0]
+                .replaceAll("[：:，,。\\s]+$", "").replaceAll("\\s+", " ").trim();
     }
 
     private static String findTaobaoTitle(String raw) {
@@ -452,6 +455,10 @@ final class PaymentParser {
             case "com.jd.jrapp":
                 return isGoldTradeNotice(raw) ? "浙商银行" : "京东金融";
             default:
+                if (containsAny(raw, "中国银行", "中行")) return "中国银行";
+                if (containsAny(raw, "交通银行", "交行")) return "交通银行";
+                if (containsAny(raw, "招商银行", "招行")) return "招商银行";
+                if (containsAny(raw, "浙商银行")) return "浙商银行";
                 if (isGoldTradeNotice(raw)) {
                     return "浙商银行";
                 }

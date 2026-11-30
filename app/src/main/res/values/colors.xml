@@ -1,7 +1,7 @@
 <resources>
-    <color name="ink">#3E2723</color>
-    <color name="paper">#FEF9E6</color>
-    <color name="panel">#FFFEFA</color>
-    <color name="accent">#CB4335</color>
-    <color name="warning">#E57373</color>
+    <color name="ink">#1E293B</color>
+    <color name="paper">#F5F7FA</color>
+    <color name="panel">#FFFFFF</color>
+    <color name="accent">#2A7BF6</color>
+    <color name="warning">#EF4444</color>
 </resources>
