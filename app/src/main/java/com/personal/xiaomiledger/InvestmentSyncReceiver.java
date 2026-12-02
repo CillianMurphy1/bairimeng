@@ -13,6 +13,7 @@ public final class InvestmentSyncReceiver extends BroadcastReceiver {
         String action = intent.getAction();
         if (Intent.ACTION_BOOT_COMPLETED.equals(action)) {
             InvestmentSyncScheduler.scheduleNext21(context);
+            LedgerKeepAliveService.ensureRunning(context);
             return;
         }
         if (!InvestmentSyncScheduler.ACTION_DAILY_SYNC.equals(action)) return;

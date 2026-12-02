@@ -8,4 +8,7 @@ final class AutoRecordLog {
     String message;
     long amountCents;
     long createdAt;
+    long txId;
+    String accountName;
+    String dedupeKey;
 }

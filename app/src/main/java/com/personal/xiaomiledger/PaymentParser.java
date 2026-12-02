@@ -28,7 +28,9 @@ final class PaymentParser {
     private static final Pattern LABELED_AMOUNT_PATTERN = Pattern.compile(
             "(?:实付|实付款|支付金额|付款金额|订单金额|合计|共计|扣款金额|消费金额|交易金额|支出金额|入账金额|到账金额|退款金额)[:：\\s]*(?:人民币|RMB|CNY|￥|¥)?\\s*([0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\\.([0-9]{1,2}))?(?![0-9,.])\\s*元?");
     private static final Pattern BANK_AMOUNT_PATTERN = Pattern.compile(
-            "(?:消费|支出|扣款|付款|支付|入账|到账|转入|增加)[^0-9￥¥]{0,24}(?:人民币|RMB|CNY|￥|¥)?\\s*([0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\\.([0-9]{1,2}))?(?![0-9,.])\\s*元?");
+            "(?:消费|支出|扣款|付款|支付|入账|到账|转入|增加|买入|买金|购金|购买|卖金|卖出|赎回|打款|资金)[^0-9￥¥]{0,24}(?:人民币|RMB|CNY|￥|¥)?\\s*([0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\\.([0-9]{1,2}))?(?![0-9,.])\\s*元?");
+    private static final Pattern GOLD_AMOUNT_PATTERN = Pattern.compile(
+            "(?:买入|买金|购金|购买|卖金|卖出|赎回|打款|资金|成交金额|交易金额)[^0-9￥¥元克gG]{0,16}(?:人民币|RMB|CNY|￥|¥)?\\s*([0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\\.([0-9]{1,2}))?(?![0-9,.])\\s*元(?![/／]?(?:克|g|G))");
     private static final Pattern MERCHANT_PAY_TO = Pattern.compile("(?:支付给|付款给|转账给|向)([^，,。；;\\n]{2,24})");
     private static final Pattern MERCHANT_LABEL = Pattern.compile("(?:商户|收款方|对方|店铺)[:：\\s]+([^，,。；;\\n]{2,24})");
     private static final Pattern TAOBAO_SUCCESS_TITLE = Pattern.compile("支付成功\\s+(.{2,50}?)(?:\\s+查看订单|\\s+本单奖励|\\s+该宝贝|$)");
@@ -54,6 +56,9 @@ final class PaymentParser {
         if (isObservedThirdPartyFinanceNotice(packageName, raw)) {
             return null;
         }
+        if (isFailedGoldNotice(raw)) {
+            return null;
+        }
         if (isPromotionalOrQuotaNotice(raw) && !isGoldTradeNotice(raw) && !isTransitCardNotification(raw)) {
             return null;
         }
@@ -70,9 +75,11 @@ final class PaymentParser {
         if (type == null) {
             return null;
         }
+        boolean goldNotice = isGoldTradeNotice(raw);
         Long amountCents = "com.taobao.taobao".equals(packageName)
                 ? findLabeledAmount(raw)
-                : (transitCardPackage ? findAmount(raw) : ((isBankPackage(packageName) || bankMovementPackage) ? findBankAmount(raw) : findPreferredAmount(raw)));
+                : (goldNotice ? findGoldAmount(raw)
+                : (transitCardPackage ? findAmount(raw) : ((isBankPackage(packageName) || bankMovementPackage) ? findBankAmount(raw) : findPreferredAmount(raw))));
         if (amountCents == null) {
             if (("com.taobao.taobao".equals(packageName) && raw.contains("支付成功"))
                     || (isWechatPackage(packageName) && isWechatIncomeReceipt(raw))
@@ -118,6 +125,9 @@ final class PaymentParser {
         if (isObservedThirdPartyFinanceNotice(packageName, raw)) {
             return null;
         }
+        if (isFailedGoldNotice(raw)) {
+            return null;
+        }
         if (isPromotionalOrQuotaNotice(raw) && !isGoldTradeNotice(raw) && !isTransitCardNotification(raw)) {
             return null;
         }
@@ -128,9 +138,11 @@ final class PaymentParser {
         if (type == null) {
             return null;
         }
+        boolean goldNotice = isGoldTradeNotice(raw);
         Long amountCents = "com.taobao.taobao".equals(packageName)
                 ? findLabeledAmount(raw)
-                : (transitCardPackage ? findAmount(raw) : ((isBankPackage(packageName) || bankMovementPackage) ? findBankAmount(raw) : findPreferredAmount(raw)));
+                : (goldNotice ? findGoldAmount(raw)
+                : (transitCardPackage ? findAmount(raw) : ((isBankPackage(packageName) || bankMovementPackage) ? findBankAmount(raw) : findPreferredAmount(raw))));
         if (amountCents == null) {
             if (("com.taobao.taobao".equals(packageName) && raw.contains("支付成功"))
                     || (isWechatPackage(packageName) && isWechatIncomeReceipt(raw))
@@ -282,11 +294,21 @@ final class PaymentParser {
         return null;
     }
 
+    private static boolean isFailedGoldNotice(String raw) {
+        return raw != null
+                && containsAny(raw, "黄金", "买金", "卖金", "积存金")
+                && containsAny(raw, "失败", "未成功", "撤单", "已撤销", "已取消", "待确认", "处理中", "审核中", "受理中", "预约");
+    }
+
     private static boolean isGoldTradeNotice(String raw) {
         return raw != null
+                && !containsAny(raw, "测试提醒", "黄金雷达", "Webhook",
+                        "失败", "未成功", "撤单", "已撤销", "已取消", "待确认", "处理中", "审核中", "受理中", "预约")
+                && !isPromotionalOrQuotaNotice(raw)
                 && !isObservedThirdPartyFinanceNotice(raw)
-                && containsAny(raw, "黄金", "买金", "卖金")
-                && containsAny(raw, "成功", "确认", "成交", "买入", "卖出", "赎回");
+                && containsAny(raw, "黄金", "买金", "卖金", "积存金")
+                && containsAny(raw, "确认成功", "买入成功", "买金成功", "购金成功", "卖金成功", "卖出成功", "赎回成功",
+                        "成交", "到账", "打款", "已买入", "已卖出", "已赎回", "已扣款");
     }
 
     private static boolean isObservedThirdPartyFinanceNotice(String packageName, String raw) {
@@ -316,6 +338,9 @@ final class PaymentParser {
         if (raw == null || raw.length() == 0) {
             return false;
         }
+        if (containsAny(raw, "测试提醒", "黄金雷达", "Webhook")) {
+            return true;
+        }
         if (containsAny(raw, "验证码", "登录", "密码")) {
             return true;
         }
@@ -337,7 +362,7 @@ final class PaymentParser {
         return containsAny(raw, "充值30元到账35元", "充30元到账35元", "充值可享", "充值优惠", "用券充值");
     }
 
-    private static Long findPreferredAmount(String raw) {
+    static Long findPreferredAmount(String raw) {
         Long labeled = findLabeledAmount(raw);
         return labeled != null ? labeled : findAmount(raw);
     }
@@ -362,6 +387,51 @@ final class PaymentParser {
             return null;
         }
         return centsFromGroups(matcher.group(1), matcher.group(2));
+    }
+
+    static Long findGoldAmount(String raw) {
+        if (raw == null || raw.length() == 0) {
+            return null;
+        }
+        Matcher goldMatcher = GOLD_AMOUNT_PATTERN.matcher(raw);
+        while (goldMatcher.find()) {
+            if (isInvalidGoldAmountContext(raw, goldMatcher.start(1), goldMatcher.end())) {
+                continue;
+            }
+            return centsFromGroups(goldMatcher.group(1), goldMatcher.group(2));
+        }
+        Matcher labeledMatcher = LABELED_AMOUNT_PATTERN.matcher(raw);
+        while (labeledMatcher.find()) {
+            if (isInvalidGoldAmountContext(raw, labeledMatcher.start(1), labeledMatcher.end())) {
+                continue;
+            }
+            return centsFromGroups(labeledMatcher.group(1), labeledMatcher.group(2));
+        }
+        Matcher matcher = AMOUNT_PATTERN.matcher(raw);
+        while (matcher.find()) {
+            String token = matcher.group();
+            String before = raw.substring(Math.max(0, matcher.start() - 8), matcher.start());
+            String after = raw.substring(matcher.end(), Math.min(raw.length(), matcher.end() + 6));
+            if (!containsAny(before + token + after, "元", "￥", "¥", "人民币", "RMB", "CNY")) {
+                continue;
+            }
+            if (isInvalidGoldAmountContext(raw, matcher.start(1), matcher.end())) {
+                continue;
+            }
+            return centsFromGroups(matcher.group(1), matcher.group(2));
+        }
+        return null;
+    }
+
+    private static boolean isInvalidGoldAmountContext(String raw, int numStart, int matchEnd) {
+        String before = raw.substring(Math.max(0, numStart - 10), numStart);
+        String after = raw.substring(matchEnd, Math.min(raw.length(), matchEnd + 6));
+        if (containsAny(before, "余额", "剩余", "可用", "限额", "单价", "金价", "克价", "参考价", "均价", "奖励", "可享", "满")) {
+            return true;
+        }
+        return after.startsWith("/克") || after.startsWith("／克")
+                || after.startsWith("/g") || after.startsWith("/G")
+                || after.startsWith("克") || after.startsWith("g") || after.startsWith("G");
     }
 
     private static Long findBankAmount(String raw) {
@@ -468,7 +538,7 @@ final class PaymentParser {
 
     static boolean isWatchedOrBankLike(String packageName, String rawText) {
         String raw = rawText == null ? "" : rawText;
-        if (isObservedThirdPartyFinanceNotice(packageName, raw)) {
+        if (isObservedThirdPartyFinanceNotice(packageName, raw) || isFailedGoldNotice(raw)) {
             return false;
         }
         if (isPromotionalOrQuotaNotice(raw) && !isGoldTradeNotice(raw) && !isTransitCardNotification(raw)) {

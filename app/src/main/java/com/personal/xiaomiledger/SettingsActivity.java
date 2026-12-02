@@ -83,6 +83,19 @@ public class SettingsActivity extends Activity {
         autoSave.setOnCheckedChangeListener((buttonView, isChecked) -> AutoSaveManager.setAutoSaveEnabled(this, isChecked));
         permCard.addView(autoSave, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 46)));
         permCard.addView(Ui.text(this, "银行卡/模糊扣款会先后台入账并弹出智能确认（早餐/午餐/晚餐/零食/洗衣/洗澡等），一键点选即学习习惯。", 12, Ui.MUTED, Typeface.NORMAL));
+        permCard.addView(Ui.spacer(this, 8));
+
+        Switch keepAlive = new Switch(this);
+        keepAlive.setText("后台防杀保活通知（防漏记买金/银行动账）");
+        keepAlive.setTextSize(15);
+        keepAlive.setTextColor(Ui.INK);
+        keepAlive.setChecked(LedgerKeepAliveService.isEnabled(this));
+        keepAlive.setOnCheckedChangeListener((buttonView, isChecked) -> {
+            LedgerKeepAliveService.setEnabled(this, isChecked);
+            Toast.makeText(this, isChecked ? "已开启静默后台保活守护" : "已关闭后台保活通知", Toast.LENGTH_SHORT).show();
+        });
+        permCard.addView(keepAlive, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 46)));
+        permCard.addView(Ui.text(this, "在通知栏保持低优先级静默常驻，防止小米 HyperOS 夜间/锁屏冻结导致漏收黄金与银行通知。", 12, Ui.MUTED, Typeface.NORMAL));
         permCard.addView(Ui.spacer(this, 12));
 
         Button logs = new Button(this);

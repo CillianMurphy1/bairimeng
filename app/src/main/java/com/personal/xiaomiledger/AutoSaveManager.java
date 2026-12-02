@@ -11,6 +11,10 @@ final class AutoSaveManager {
     private static final String PREFS = "automation_settings";
     private static final String AUTO_SAVE = "auto_save_high_confidence";
     private static final Pattern GOLD_GRAMS_PATTERN = Pattern.compile("([0-9]+(?:\\.[0-9]+)?)\\s*(?:克|g|G)");
+    private static final Pattern ORDER_ID_PATTERN = Pattern.compile("(?:订单号|流水号|交易单号|交易号|单号|编号)[:：\\s#]*([A-Za-z0-9_-]{8,40})");
+    private static final int GOLD_NOT_APPLICABLE = 0;
+    private static final int GOLD_HANDLED = 1;
+    private static final int GOLD_NEEDS_CONFIRM = 2;
 
     private AutoSaveManager() {}
 
@@ -36,8 +40,13 @@ final class AutoSaveManager {
         String account = store.inferAccount(payment.rawText, payment.sourceApp);
         if (account == null || account.isEmpty() || "未确认账户".equals(account)) return false;
 
-        if (tryHandleGoldTradeNotification(context, store, payment, account)) {
+        int goldStatus = tryHandleGoldTradeNotification(context, store, payment, account);
+        if (goldStatus == GOLD_HANDLED) {
             return true;
+        }
+        if (goldStatus == GOLD_NEEDS_CONFIRM) {
+            // 明确黄金交易但校验未通过（如超卖/价差过大），绝不降级成普通消费，交由通知提醒人工确认
+            return false;
         }
 
         if (PaymentContextStore.isBankSource(payment) && "income".equals(payment.type)
@@ -81,17 +90,8 @@ final class AutoSaveManager {
                 Transaction enriched = store.transactionById(enrichedId);
                 refreshWidgets(context);
                 if (enriched != null && enriched.confirmStatus == Transaction.CONFIRM_PENDING) presentPending(context, store, enriched);
-                store.logAutoRecord("saved", payment.sourceApp, payment.rawText, "跨来源补全已有账单", payment.amountCents);
-                return true;
-            }
-        } else {
-            // Short ±8s idempotency fallback for same account/type/amount notification updates.
-            long quickMergedId = store.enrichRecentTransaction(tx, 8_000L);
-            if (quickMergedId > 0) {
-                RecentPaymentGate.rememberTransactionSource(context, quickMergedId, payment);
-                RecentPaymentGate.shouldSkipAndRemember(context, payment);
-                refreshWidgets(context);
-                store.logAutoRecord("saved", payment.sourceApp, payment.rawText, "短时同额通知合并防重", payment.amountCents);
+                store.logAutoRecord("saved", payment.sourceApp, payment.rawText, "跨来源补全已有账单",
+                        payment.amountCents, enrichedId, account, "");
                 return true;
             }
         }
@@ -116,7 +116,8 @@ final class AutoSaveManager {
         RecentPaymentGate.rememberTransactionSource(context, id, payment);
         refreshWidgets(context);
         store.logAutoRecord("saved", payment.sourceApp, payment.rawText,
-                (pending ? "后台入账，待确认用途：" : "高置信自动入账：") + tx.category + " / " + account, payment.amountCents);
+                (pending ? "后台入账，待确认用途：" : "高置信自动入账：") + tx.category + " / " + account,
+                payment.amountCents, id, account, "");
         if (pending) presentPending(context, store, tx);
         else NotificationHelper.showAutoSaved(context, tx);
         return true;
@@ -168,79 +169,110 @@ final class AutoSaveManager {
         }
     }
 
-    private static boolean tryHandleGoldTradeNotification(Context context, TransactionStore store,
-                                                          ParsedPayment payment, String account) {
+    private static int tryHandleGoldTradeNotification(Context context, TransactionStore store,
+                                                      ParsedPayment payment, String account) {
         String raw = payment.rawText == null ? "" : payment.rawText;
-        if (containsAny(raw, "测试提醒", "雷达", "Webhook")) return false;
-        boolean mentionsGold = containsAny(raw, "积存金", "卖金", "买金", "购金", "浙商黄金")
+        if (containsAny(raw, "测试提醒", "黄金雷达", "雷达", "Webhook",
+                "失败", "未成功", "撤单", "已撤销", "已取消", "待确认", "处理中", "审核中", "受理中", "预约")) {
+            return GOLD_NOT_APPLICABLE;
+        }
+
+        boolean explicitGold = containsAny(raw, "积存金", "卖金", "买金", "购金", "浙商黄金")
                 || (containsAny(raw, "黄金") && containsAny(payment.sourceApp, "京东", "浙商"));
-        if (!mentionsGold) return false;
+        boolean zheshangDefaultGold = !explicitGold
+                && "浙商银行".equals(account)
+                && ("expense".equals(payment.type) || "income".equals(payment.type))
+                && payment.amountCents >= 30000L
+                && !isNonGoldBankMovement(raw);
+        if (!explicitGold && !zheshangDefaultGold) return GOLD_NOT_APPLICABLE;
 
-        boolean isSell = containsAny(raw, "卖金", "赎回", "卖出")
-                || ("income".equals(payment.type) && containsAny(raw, "积存金", "黄金"));
-        boolean isBuy = !isSell && (containsAny(raw, "买金", "购金", "买入", "申购")
-                || ("expense".equals(payment.type) && containsAny(raw, "积存金", "黄金")));
-        if (!isSell && !isBuy) return false;
+        boolean isSell;
+        boolean isBuy;
+        if (explicitGold) {
+            isSell = containsAny(raw, "卖金", "赎回", "卖出")
+                    || ("income".equals(payment.type) && containsAny(raw, "积存金", "黄金"));
+            isBuy = !isSell && (containsAny(raw, "买金", "购金", "买入", "申购")
+                    || ("expense".equals(payment.type) && containsAny(raw, "积存金", "黄金")));
+        } else {
+            isBuy = "expense".equals(payment.type);
+            isSell = "income".equals(payment.type);
+        }
+        if (!isSell && !isBuy) return GOLD_NOT_APPLICABLE;
 
-        List<InvestmentHolding> golds = store.investmentsByType("gold");
-        if (golds.isEmpty()) return false;
-        InvestmentHolding gold = golds.get(0);
+        double explicitGrams = extractExplicitGoldGrams(raw);
+        String bankAccount = (containsAny(raw, "浙商") || "浙商银行".equals(account)) ? "浙商银行" : account;
+        long occurredAt = payment.occurredAt > 0 ? payment.occurredAt : System.currentTimeMillis();
+        String direction = isBuy ? "buy" : "sell";
+        String distinctSource = resolveDistinctGoldSource(payment);
+        String orderId = extractOrderId(raw);
+        String dedupeKey = orderId.length() > 0
+                ? ("order:" + direction + ":" + orderId)
+                : ("gold:" + direction + ":" + payment.amountCents + ":" + occurredAt + ":" + Math.abs(raw.hashCode()));
 
-        double amountYuan = payment.amountCents / 100.0;
-        double refPrice = gold.lastPrice > 0 ? gold.lastPrice : (gold.avgCost > 0 ? gold.avgCost : 780.0);
-        double grams = extractGoldGrams(raw, amountYuan, refPrice);
-        if (grams <= 0) return false;
+        TransactionStore.GoldTradeResult res = store.applyGoldTradeTransaction(
+                bankAccount, isBuy, payment.amountCents, explicitGrams,
+                distinctSource, raw, payment.notificationKey, occurredAt, dedupeKey);
+        if (!res.success) {
+            if (zheshangDefaultGold) return GOLD_NOT_APPLICABLE;
+            store.logAutoRecord("recognized", distinctSource, raw,
+                    "黄金交易待确认：" + res.errorMessage, payment.amountCents, 0L, bankAccount, dedupeKey);
+            return GOLD_NEEDS_CONFIRM;
+        }
 
-        String bankAccount = containsAny(raw, "浙商") ? "浙商银行" : account;
-        Transaction tx = new Transaction();
-        tx.type = "transfer";
-        tx.amountCents = payment.amountCents;
-        tx.sourceApp = payment.sourceApp;
-        tx.accountName = isSell ? "黄金交易池" : bankAccount;
-        tx.targetAccountName = isSell ? bankAccount : "黄金交易池";
-        tx.category = isSell ? "卖金" : "买金";
-        String gramLabel = (grams == Math.rint(grams))
-                ? String.format(Locale.CHINA, "%.0fg", grams)
-                : String.format(Locale.CHINA, "%.2fg", grams);
-        tx.confirmTag = (isSell ? "卖金 " : "买金 ") + gramLabel;
-        tx.tags = tx.confirmTag;
-        tx.merchant = gold.name;
-        tx.note = raw;
-        tx.rawText = raw;
-        tx.notificationKey = payment.notificationKey;
-        tx.occurredAt = payment.occurredAt > 0 ? payment.occurredAt : System.currentTimeMillis();
-        tx.createdAt = System.currentTimeMillis();
-        tx.confirmStatus = Transaction.CONFIRM_CONFIRMED;
-
-        long id = store.insert(tx);
-        if (id <= 0) return store.hasNotificationKey(payment.notificationKey);
-        tx.id = id;
-
-        // 银行余额已由 transfer 事务更新，此处仅同步扣减/增加交易池克重并按「克重 × 当前单价」重算交易池市值
-        store.recordGoldTrade(gold.id, isBuy, grams, amountYuan / grams, false, -1.0);
         RecentPaymentGate.shouldSkipAndRemember(context, payment);
-        RecentPaymentGate.rememberTransactionSource(context, id, payment);
+        if (res.transactionId > 0) {
+            RecentPaymentGate.rememberTransactionSource(context, res.transactionId, payment);
+        }
         refreshWidgets(context);
-        store.logAutoRecord("saved", payment.sourceApp, raw,
-                (isSell ? "自动卖金 " : "自动买金 ") + gramLabel + "：" + tx.accountName + " → " + tx.targetAccountName,
-                payment.amountCents);
-        NotificationHelper.showAutoSaved(context, tx);
-        return true;
+
+        String gramLabel = TransactionStore.formatGrams(res.grams);
+        if (res.duplicate) {
+            store.logAutoRecord("duplicate", distinctSource, raw,
+                    "已合并同笔黄金交易（" + (isSell ? "卖金 " : "买金 ") + gramLabel + "），未重复扣款/改克重",
+                    payment.amountCents, res.transactionId, bankAccount, dedupeKey);
+            return GOLD_HANDLED;
+        }
+
+        Transaction tx = store.transactionById(res.transactionId);
+        store.logAutoRecord("saved", distinctSource, raw,
+                (isSell ? "自动卖金 " : "自动买金 ") + gramLabel + "："
+                        + (isSell ? "黄金交易池 → " + bankAccount : bankAccount + " → 黄金交易池"),
+                payment.amountCents, res.transactionId, bankAccount, dedupeKey);
+        if (tx != null) {
+            NotificationHelper.showAutoSaved(context, tx);
+        }
+        return GOLD_HANDLED;
     }
 
-    private static double extractGoldGrams(String raw, double amountYuan, double refPrice) {
-        if (raw != null) {
-            Matcher m = GOLD_GRAMS_PATTERN.matcher(raw);
-            if (m.find()) {
-                try {
-                    double parsed = Double.parseDouble(m.group(1));
-                    if (parsed > 0 && parsed <= 1000) return parsed;
-                } catch (NumberFormatException ignored) {}
-            }
+    private static String resolveDistinctGoldSource(ParsedPayment payment) {
+        if ("com.jd.jrapp".equals(payment.sourcePackage)) return "京东金融";
+        if ("com.czbank.mbank".equals(payment.sourcePackage)) return "浙商银行";
+        if (payment.sourcePackage != null && payment.sourcePackage.contains("mms")) return "银行短信";
+        return payment.sourceApp == null || payment.sourceApp.length() == 0 ? "浙商银行" : payment.sourceApp;
+    }
+
+    private static String extractOrderId(String raw) {
+        if (raw == null || raw.length() == 0) return "";
+        Matcher m = ORDER_ID_PATTERN.matcher(raw);
+        return m.find() ? m.group(1) : "";
+    }
+
+    private static boolean isNonGoldBankMovement(String raw) {
+        return containsAny(raw, "微信", "财付通", "支付宝", "淘宝", "天猫", "美团", "饿了么",
+                "超市", "餐饮", "工资", "社保", "公积金", "话费", "电费", "水费", "燃气",
+                "地铁", "公交", "跨行转账", "他行", "转入招行", "转入中行", "转入交行", "信用卡还款", "基金");
+    }
+
+    private static double extractExplicitGoldGrams(String raw) {
+        if (raw == null) return 0;
+        Matcher m = GOLD_GRAMS_PATTERN.matcher(raw);
+        if (m.find()) {
+            try {
+                double parsed = Double.parseDouble(m.group(1));
+                if (parsed > 0 && parsed <= 1000) return parsed;
+            } catch (NumberFormatException ignored) {}
         }
-        if (refPrice <= 0) return 0;
-        // 用户按整克买卖：例如 786.63 / 779.18 ≈ 1.01 -> 1g
-        return Math.max(1, Math.round(amountYuan / refPrice));
+        return 0;
     }
 
     private static boolean containsAny(String raw, String... words) {

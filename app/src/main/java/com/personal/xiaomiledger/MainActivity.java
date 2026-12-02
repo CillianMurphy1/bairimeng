@@ -67,12 +67,14 @@ public class MainActivity extends Activity {
         buildUi();
         requestPostNotifications();
         InvestmentSyncScheduler.scheduleNext21(this);
+        LedgerKeepAliveService.ensureRunning(this);
     }
 
     @Override
     protected void onResume() {
         super.onResume();
         Ui.applyBackground(this);
+        LedgerKeepAliveService.ensureRunning(this);
         refresh();
         LedgerWidgetProvider.updateAllWidgets(this);
     }

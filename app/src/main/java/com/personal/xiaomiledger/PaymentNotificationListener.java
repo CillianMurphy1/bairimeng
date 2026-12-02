@@ -7,6 +7,7 @@ public class PaymentNotificationListener extends NotificationListenerService {
     @Override
     public void onListenerConnected() {
         super.onListenerConnected();
+        LedgerKeepAliveService.ensureRunning(this);
         StatusBarNotification[] notifications = getActiveNotifications();
         if (notifications != null) for (StatusBarNotification sbn : notifications) handleNotification(sbn, true);
     }
@@ -32,8 +33,10 @@ public class PaymentNotificationListener extends NotificationListenerService {
             if (!fromActiveScan) PaymentContextStore.rememberIfUseful(this, sbn.getPackageName(),
                     payment.rawText, System.currentTimeMillis());
             if (AutoSaveManager.tryAutoSave(this, store, payment)) return;
+            String inferredAccount = store.inferAccount(payment.rawText, payment.sourceApp);
             store.logAutoRecord("recognized", payment.sourceApp, payment.rawText,
-                    "金额或账户待补全，已发出提醒", payment.amountCents);
+                    "金额或账户待补全，已发出提醒", payment.amountCents, 0L,
+                    "未确认账户".equals(inferredAccount) ? "" : inferredAccount, "");
             NotificationHelper.showPending(this, payment);
         } catch (RuntimeException ignored) {
             // Do not mark a failed delivery as handled; an active-notification scan can retry it.

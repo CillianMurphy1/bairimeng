@@ -18,6 +18,9 @@ import android.widget.ScrollView;
 import android.widget.Switch;
 import android.widget.TextView;
 import android.widget.Toast;
+import java.text.SimpleDateFormat;
+import java.util.ArrayList;
+import java.util.Date;
 import java.util.List;
 import java.util.Locale;
 
@@ -196,7 +199,7 @@ public class InvestmentActivity extends Activity {
 
             LinearLayout metrics = Ui.row(this);
             metrics.addView(miniStat("交易池克重", String.format(Locale.CHINA, "%.4fg", g.quantity), Ui.INK));
-            metrics.addView(miniStat("持仓均价", String.format(Locale.CHINA, "%.2f", g.avgCost), Ui.INK));
+            metrics.addView(miniStat("单笔均价", String.format(Locale.CHINA, "%.2f", g.avgCost), Ui.INK));
             metrics.addView(miniStat("交易池市值", "¥" + PaymentParser.formatMoney(poolVal), Ui.INK));
             metrics.addView(miniStat("浮动盈亏",
                     String.format(Locale.CHINA, "%s%.2f\n(%s%.2f%%)",
@@ -206,10 +209,26 @@ public class InvestmentActivity extends Activity {
             card.addView(metrics);
             card.addView(Ui.spacer(this, 6));
 
+            List<TransactionStore.GoldLot> openLots = store.openGoldLots(g.id);
             String feeInfo = String.format(Locale.CHINA,
-                    "买卖联动「浙商银行」· 交易池按克重 × 实时金价估值 · 日期 %s",
+                    "买卖联动「浙商银行」· 卖出按最低价单笔核销重算均价 · 日期 %s",
                     g.priceDate == null ? "-" : g.priceDate);
             card.addView(Ui.text(this, feeInfo, 11, Ui.MUTED, Typeface.NORMAL));
+            card.addView(Ui.spacer(this, 8));
+
+            // 单笔持仓明细入口（查看/微调各笔单价，实时重算单笔均价）
+            LinearLayout lotRow = Ui.row(this);
+            lotRow.setBackground(Ui.bg(this, Ui.PAPER_LIGHT, 10));
+            lotRow.setPadding(Ui.dp(this, 10), Ui.dp(this, 8), Ui.dp(this, 10), Ui.dp(this, 8));
+            String lotPreview = openLots.isEmpty()
+                    ? "单笔持仓明细（暂无）"
+                    : String.format(Locale.CHINA, "单笔持仓明细（%d笔 · 最低 %.2f 元/克）",
+                    openLots.size(), openLots.get(0).unitPrice);
+            lotRow.addView(Ui.text(this, lotPreview, 12, Ui.INK_SUB, Typeface.BOLD),
+                    new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+            lotRow.addView(Ui.text(this, "查看/管理 >", 12, Ui.ACCENT, Typeface.BOLD));
+            lotRow.setOnClickListener(v -> showGoldLotsDialog(g));
+            card.addView(lotRow);
             card.addView(Ui.spacer(this, 10));
 
             // 黄金快捷操作行：买入 / 卖出 / 编辑参数
@@ -462,11 +481,30 @@ public class InvestmentActivity extends Activity {
                         return;
                     }
                     boolean syncBank = syncBankCheck.isChecked();
-                    store.recordGoldTrade(gold.id, isBuy, grams, price, syncBank, actualBank);
+                    if (syncBank) {
+                        double bankYuan = (!isBuy && actualBank > 0) ? actualBank : (grams * price);
+                        long bankCents = Math.round(bankYuan * 100.0);
+                        String note = (isBuy ? "手动买入 " : "手动卖出 ") + gold.name + " " + TransactionStore.formatGrams(grams);
+                        TransactionStore.GoldTradeResult res = store.applyGoldTradeTransaction(
+                                gold.id, "浙商银行", isBuy, bankCents, grams, "手动买卖金", note,
+                                "", System.currentTimeMillis(), "");
+                        if (!res.success) {
+                            Toast.makeText(this, res.errorMessage, Toast.LENGTH_LONG).show();
+                            return;
+                        }
+                        LedgerWidgetProvider.updateAllWidgets(this);
+                        Toast.makeText(this, res.duplicate
+                                ? "已合并同笔黄金交易，未重复扣款"
+                                : (isBuy ? "已从浙商银行转入黄金交易池并重算均价" : "已扣减交易池克重并同步回款至浙商银行"),
+                                Toast.LENGTH_SHORT).show();
+                        render();
+                        return;
+                    }
+                    store.recordGoldTrade(gold.id, isBuy, grams, price, false, actualBank);
                     LedgerWidgetProvider.updateAllWidgets(this);
                     String msg;
                     if (isBuy) {
-                        msg = syncBank ? "已从浙商银行转入黄金交易池并重算均价" : "已记录买入并重算交易池均价";
+                        msg = "已记录买入并重算交易池均价";
                     } else {
                         msg = syncBank ? "已从交易池赎回并同步回款至浙商银行" : "已记录卖出并更新交易池克重";
                     }
@@ -551,6 +589,144 @@ public class InvestmentActivity extends Activity {
                 LedgerWidgetProvider.updateAllWidgets(this);
                 Toast.makeText(this, "已删除持仓", Toast.LENGTH_SHORT).show();
                 render();
+            });
+        }
+        builder.show();
+    }
+
+    private void showGoldLotsDialog(final InvestmentHolding gold) {
+        final List<TransactionStore.GoldLot> lots = new ArrayList<>(store.openGoldLots(gold.id));
+        ScrollView sv = new ScrollView(this);
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(Ui.dp(this, 18), Ui.dp(this, 12), Ui.dp(this, 18), Ui.dp(this, 8));
+        sv.addView(box);
+
+        double totalG = 0.0;
+        double totalCost = 0.0;
+        for (TransactionStore.GoldLot l : lots) {
+            totalG += l.grams;
+            totalCost += l.grams * l.unitPrice;
+        }
+        double avg = totalG > 0.000001 ? (totalCost / totalG) : 0.0;
+        box.addView(Ui.text(this,
+                String.format(Locale.CHINA, "共 %d 笔 · %.4fg · 单笔均价 %.2f 元/克", lots.size(), totalG, avg),
+                13, Ui.INK, Typeface.BOLD));
+        box.addView(Ui.spacer(this, 4));
+        box.addView(Ui.text(this, "卖出黄金时自动按单价从低到高逐笔核销，点击任意一笔可编辑或删除", 11, Ui.MUTED, Typeface.NORMAL));
+        box.addView(Ui.spacer(this, 10));
+
+        final AlertDialog[] holder = new AlertDialog[1];
+        SimpleDateFormat df = new SimpleDateFormat("yyyy-MM-dd", Locale.CHINA);
+        if (lots.isEmpty()) {
+            box.addView(Ui.text(this, "当前暂无在持单笔，可点击下方「新增单笔」添加", 12, Ui.MUTED, Typeface.NORMAL));
+        } else {
+            for (int i = 0; i < lots.size(); i++) {
+                final int idx = i;
+                final TransactionStore.GoldLot lot = lots.get(i);
+                LinearLayout row = Ui.row(this);
+                row.setBackground(Ui.bg(this, Ui.PAPER_LIGHT, 10));
+                row.setPadding(Ui.dp(this, 10), Ui.dp(this, 8), Ui.dp(this, 10), Ui.dp(this, 8));
+                LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                rlp.setMargins(0, 0, 0, Ui.dp(this, 6));
+                row.setLayoutParams(rlp);
+
+                LinearLayout left = new LinearLayout(this);
+                left.setOrientation(LinearLayout.VERTICAL);
+                String tag = idx == 0 ? "  [下次优先核销]" : "";
+                left.addView(Ui.text(this,
+                        String.format(Locale.CHINA, "%s · %.2f 元/克%s",
+                                TransactionStore.formatGrams(lot.grams), lot.unitPrice, tag),
+                        13, Ui.INK, Typeface.BOLD));
+                String dateStr = lot.boughtAt > 0 ? df.format(new Date(lot.boughtAt)) : "历史基线";
+                String noteStr = (lot.note == null || lot.note.trim().isEmpty()) ? "" : (" · " + lot.note.trim());
+                left.addView(Ui.text(this, dateStr + noteStr, 11, Ui.MUTED, Typeface.NORMAL));
+                row.addView(left, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+
+                double diff = (gold.lastPrice - lot.unitPrice) * lot.grams;
+                int pColor = diff >= 0 ? Ui.WARNING : Ui.SUCCESS;
+                row.addView(Ui.text(this,
+                        String.format(Locale.CHINA, "%s%.2f", diff >= 0 ? "+" : "-", Math.abs(diff)),
+                        12, pColor, Typeface.BOLD));
+
+                row.setOnClickListener(v -> {
+                    if (holder[0] != null) holder[0].dismiss();
+                    showEditSingleLotDialog(gold, lots, idx);
+                });
+                box.addView(row);
+            }
+        }
+
+        holder[0] = new AlertDialog.Builder(this)
+                .setTitle(gold.name + " · 单笔持仓明细")
+                .setView(sv)
+                .setPositiveButton("新增单笔", (d, w) -> showEditSingleLotDialog(gold, lots, -1))
+                .setNegativeButton("关闭", null)
+                .show();
+    }
+
+    private void showEditSingleLotDialog(final InvestmentHolding gold,
+                                         final List<TransactionStore.GoldLot> lots,
+                                         final int editIndex) {
+        final boolean isEdit = editIndex >= 0 && editIndex < lots.size();
+        final TransactionStore.GoldLot existing = isEdit ? lots.get(editIndex) : null;
+
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(Ui.dp(this, 20), Ui.dp(this, 12), Ui.dp(this, 20), Ui.dp(this, 4));
+
+        final EditText gramsInput = dialogInput("克重（例如 1）",
+                isEdit ? String.format(Locale.CHINA, "%.4f", existing.grams) : "1",
+                InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_DECIMAL);
+        final EditText priceInput = dialogInput("买入单价（元/克）",
+                isEdit ? String.format(Locale.CHINA, "%.2f", existing.unitPrice)
+                        : String.format(Locale.CHINA, "%.2f", gold.lastPrice > 0 ? gold.lastPrice : gold.avgCost),
+                InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_DECIMAL);
+        final EditText noteInput = dialogInput("备注（可选）",
+                isEdit && existing.note != null ? existing.note : "",
+                InputType.TYPE_CLASS_TEXT);
+
+        box.addView(Ui.text(this, "克重（克）", 12, Ui.INK_SUB, Typeface.BOLD));
+        box.addView(gramsInput);
+        box.addView(Ui.spacer(this, 8));
+        box.addView(Ui.text(this, "买入单价（元/克）", 12, Ui.INK_SUB, Typeface.BOLD));
+        box.addView(priceInput);
+        box.addView(Ui.spacer(this, 8));
+        box.addView(Ui.text(this, "备注", 12, Ui.INK_SUB, Typeface.BOLD));
+        box.addView(noteInput);
+
+        AlertDialog.Builder builder = new AlertDialog.Builder(this)
+                .setTitle(isEdit ? "编辑单笔持仓" : "新增单笔持仓")
+                .setView(box)
+                .setPositiveButton("保存", (d, w) -> {
+                    double g = parseDouble(gramsInput.getText().toString(), 0);
+                    double p = parseDouble(priceInput.getText().toString(), -1);
+                    if (g <= 0 || p < 0) {
+                        Toast.makeText(this, "请输入有效的克重和单价", Toast.LENGTH_SHORT).show();
+                        return;
+                    }
+                    String note = noteInput.getText().toString().trim();
+                    if (isEdit) {
+                        existing.grams = g;
+                        existing.unitPrice = p;
+                        existing.note = note;
+                    } else {
+                        lots.add(new TransactionStore.GoldLot(g, p, System.currentTimeMillis(), note));
+                    }
+                    store.saveGoldLots(gold.id, lots);
+                    LedgerWidgetProvider.updateAllWidgets(this);
+                    render();
+                    Toast.makeText(this, "已更新单笔持仓并重算均价", Toast.LENGTH_SHORT).show();
+                })
+                .setNegativeButton("取消", null);
+        if (isEdit) {
+            builder.setNeutralButton("删除该笔", (d, w) -> {
+                lots.remove(editIndex);
+                store.saveGoldLots(gold.id, lots);
+                LedgerWidgetProvider.updateAllWidgets(this);
+                render();
+                Toast.makeText(this, "已删除该笔持仓并重算均价", Toast.LENGTH_SHORT).show();
             });
         }
         builder.show();
