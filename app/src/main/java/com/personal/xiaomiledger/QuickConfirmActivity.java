@@ -11,6 +11,7 @@ import android.os.Bundle;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
+import android.widget.CheckBox;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.GridLayout;
@@ -26,15 +27,24 @@ import java.util.List;
  */
 public class QuickConfirmActivity extends Activity {
     static final String EXTRA_TRANSACTION_ID = "transaction_id";
+    static final String EXTRA_CONTINUE_QUEUE = "continue_queue";
 
     private TransactionStore store;
     private Transaction tx;
     private EditText noteInput;
+    private CheckBox autoRuleCheck;
+    private boolean continueQueue;
 
     static Intent intentForTransaction(Context context, long transactionId) {
         Intent intent = new Intent(context, QuickConfirmActivity.class);
         intent.putExtra(EXTRA_TRANSACTION_ID, transactionId);
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        return intent;
+    }
+
+    static Intent intentForQueue(Context context, long transactionId) {
+        Intent intent = intentForTransaction(context, transactionId);
+        intent.putExtra(EXTRA_CONTINUE_QUEUE, true);
         return intent;
     }
 
@@ -52,7 +62,16 @@ public class QuickConfirmActivity extends Activity {
         loadAndRender(intent);
     }
 
+    @Override
+    protected void onDestroy() {
+        if (store != null) {
+            store.close();
+        }
+        super.onDestroy();
+    }
+
     private void loadAndRender(Intent intent) {
+        continueQueue = intent != null && intent.getBooleanExtra(EXTRA_CONTINUE_QUEUE, false);
         long txId = intent == null ? -1L : intent.getLongExtra(EXTRA_TRANSACTION_ID, -1L);
         if (txId > 0) {
             tx = store.transactionById(txId);
@@ -62,6 +81,7 @@ public class QuickConfirmActivity extends Activity {
                     nm.cancel((int) (txId & 0x7fffffff));
                     nm.cancel(("smart:" + txId).hashCode());
                 }
+                if (continueQueue && advanceToNextPending()) return;
                 Toast.makeText(this, "该笔账单已处理或已撤回", Toast.LENGTH_SHORT).show();
                 finish();
                 return;
@@ -77,6 +97,16 @@ public class QuickConfirmActivity extends Activity {
             }
         }
         buildUi();
+    }
+
+    private boolean advanceToNextPending() {
+        List<Transaction> nextList = store.pendingTransactions(1);
+        if (!nextList.isEmpty()) {
+            tx = nextList.get(0);
+            buildUi();
+            return true;
+        }
+        return false;
     }
 
     private void buildUi() {
@@ -104,10 +134,12 @@ public class QuickConfirmActivity extends Activity {
 
         // 标题行：状态胶囊 + 账户 + 时间
         LinearLayout header = Ui.row(this);
-        boolean isIncome = "income".equals(tx.type);
-        TextView badge = Ui.chip(this,
-                tx.confirmStatus == Transaction.CONFIRM_PENDING ? "已自动入账 · 待确认用途" : "修改消费用途",
-                Ui.PENDING_AMBER, Ui.PENDING_BG);
+        boolean isIncome = "income".equals(tx.type) || "refund".equals(tx.type);
+        int pendingTotal = store.pendingCount();
+        String badgeLabel = tx.confirmStatus == Transaction.CONFIRM_PENDING
+                ? (pendingTotal > 1 ? "待确认用途 · 剩余 " + pendingTotal + " 笔" : "已自动入账 · 待确认用途")
+                : "修改消费用途";
+        TextView badge = Ui.chip(this, badgeLabel, Ui.PENDING_AMBER, Ui.PENDING_BG);
         header.addView(badge);
         header.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1));
         TextView timeView = Ui.text(this, TransactionStore.formatDateTime(tx.occurredAt), 12, Ui.MUTED, Typeface.NORMAL);
@@ -150,7 +182,7 @@ public class QuickConfirmActivity extends Activity {
         sheet.addView(Ui.spacer(this, 10));
 
         // 智能推荐标签网格（3列，一键确认）
-        List<SmartPurposePredictor.PurposeSuggestion> suggestions = SmartPurposePredictor.predict(store, tx);
+        List<SmartPurposePredictor.PurposeSuggestion> suggestions = SmartPurposePredictor.predict(this, store, tx);
         ScrollView gridScroll = new ScrollView(this);
         GridLayout grid = new GridLayout(this);
         grid.setColumnCount(3);
@@ -206,6 +238,17 @@ public class QuickConfirmActivity extends Activity {
         noteInput.setBackground(Ui.strokeBg(this, Ui.PAPER_LIGHT, 12, Ui.LINE));
         noteInput.setPadding(Ui.dp(this, 12), Ui.dp(this, 10), Ui.dp(this, 12), Ui.dp(this, 10));
         sheet.addView(noteInput);
+
+        autoRuleCheck = null;
+        if (SmartPurposePredictor.hasExplicitMerchant(tx.merchant, tx.sourceApp)) {
+            sheet.addView(Ui.spacer(this, 8));
+            autoRuleCheck = new CheckBox(this);
+            autoRuleCheck.setText("记住商户「" + tx.merchant + "」，下次免确认自动归类");
+            autoRuleCheck.setTextSize(12);
+            autoRuleCheck.setTextColor(Ui.ACCENT_DARK);
+            autoRuleCheck.setChecked(false);
+            sheet.addView(autoRuleCheck);
+        }
         sheet.addView(Ui.spacer(this, 14));
 
         // 底部操作栏：忽略(冲回余额) / 修改详情 / 稍后
@@ -221,6 +264,7 @@ public class QuickConfirmActivity extends Activity {
                     LedgerWidgetProvider.updateAllWidgets(this);
                     Toast.makeText(this, "已撤回该笔记录并恢复账户余额", Toast.LENGTH_SHORT).show();
                 }
+                if (continueQueue && advanceToNextPending()) return;
                 finish();
             });
             actions.addView(ignoreBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
@@ -247,34 +291,43 @@ public class QuickConfirmActivity extends Activity {
 
         sheet.addView(actions);
 
+        ScrollView sheetScroll = new ScrollView(this);
+        sheetScroll.setOverScrollMode(View.OVER_SCROLL_NEVER);
+        sheetScroll.addView(sheet);
+
         FrameLayout.LayoutParams sheetLp = new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 Gravity.BOTTOM);
-        overlay.addView(sheet, sheetLp);
+        overlay.addView(sheetScroll, sheetLp);
         setContentView(overlay);
     }
 
     private void confirmWith(String category, String tag) {
         String customNote = noteInput == null ? "" : noteInput.getText().toString().trim();
         String finalNote = customNote.isEmpty() ? null : customNote;
+        boolean saveRule = autoRuleCheck != null && autoRuleCheck.isChecked()
+                && SmartPurposePredictor.hasExplicitMerchant(tx.merchant, tx.sourceApp);
         boolean ok = store.confirmTransaction(tx.id, category, tag, finalNote, true);
         if (ok) {
+            if (saveRule) {
+                SmartRuleStore.saveCustomRule(this, new SmartRuleStore.CustomRule(
+                        tx.merchant, tx.type, category, tag, true));
+            }
             cancelNotifications();
             LedgerWidgetProvider.updateAllWidgets(this);
-            Toast.makeText(this, "已确认 · " + tag, Toast.LENGTH_SHORT).show();
+            Toast.makeText(this, saveRule
+                    ? ("已确认 · " + tag + "（已记住该商户自动归类）")
+                    : ("已确认 · " + tag), Toast.LENGTH_SHORT).show();
         }
+        if (continueQueue && advanceToNextPending()) return;
         finish();
     }
 
     private void cancelNotifications() {
-        NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
-        if (nm != null && tx != null) {
-            nm.cancel((int) (tx.id & 0x7fffffff));
-            if (tx.notificationKey != null) {
-                nm.cancel(("saved:" + tx.notificationKey).hashCode());
-                nm.cancel(("smart:" + tx.id).hashCode());
-            }
+        if (tx != null) {
+            NotificationHelper.cancelSmartConfirm(this, tx);
+            PaymentAccessibilityService.dismissSmartConfirm(tx.id);
         }
     }
 

@@ -34,6 +34,7 @@ import java.util.Locale;
 public class InvestmentActivity extends Activity {
     private TransactionStore store;
     private LinearLayout root;
+    private TextView autoSyncPill;
     private boolean syncing;
 
     @Override
@@ -49,6 +50,14 @@ public class InvestmentActivity extends Activity {
     protected void onResume() {
         super.onResume();
         render();
+    }
+
+    @Override
+    protected void onDestroy() {
+        if (store != null) {
+            store.close();
+        }
+        super.onDestroy();
     }
 
     private void buildShell() {
@@ -113,10 +122,10 @@ public class InvestmentActivity extends Activity {
         topRow.addView(Ui.text(this, "基金 + 黄金交易池总市值", 13, Color.argb(220, 255, 255, 255), Typeface.NORMAL),
                 new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
         String schedText = InvestmentQuoteClient.isAutoSyncEnabled(this) ? "每晚 21:00 自动更新" : "自动更新已关闭";
-        TextView pill = Ui.text(this, schedText, 11, Color.WHITE, Typeface.BOLD);
-        pill.setBackground(Ui.bg(this, Color.argb(46, 255, 255, 255), 999));
-        pill.setPadding(Ui.dp(this, 10), Ui.dp(this, 4), Ui.dp(this, 10), Ui.dp(this, 4));
-        topRow.addView(pill);
+        autoSyncPill = Ui.text(this, schedText, 11, Color.WHITE, Typeface.BOLD);
+        autoSyncPill.setBackground(Ui.bg(this, Color.argb(46, 255, 255, 255), 999));
+        autoSyncPill.setPadding(Ui.dp(this, 10), Ui.dp(this, 4), Ui.dp(this, 10), Ui.dp(this, 4));
+        topRow.addView(autoSyncPill);
         hero.addView(topRow);
         hero.addView(Ui.spacer(this, 8));
 
@@ -296,7 +305,7 @@ public class InvestmentActivity extends Activity {
             LinearLayout right = new LinearLayout(this);
             right.setOrientation(LinearLayout.VERTICAL);
             right.setGravity(Gravity.END);
-            right.addView(Ui.text(this, "¥ " + PaymentParser.formatMoney(f.netValueCents()), 15, Ui.INK, Typeface.BOLD));
+            right.addView(Ui.text(this, "¥ " + PaymentParser.formatMoney(f.grossValueCents()), 15, Ui.INK, Typeface.BOLD));
             right.addView(Ui.spacer(this, 3));
             long profit = f.profitCents();
             double pct = f.profitPct();
@@ -348,7 +357,9 @@ public class InvestmentActivity extends Activity {
                 InvestmentSyncScheduler.cancel(this);
                 Toast.makeText(this, "已关闭自动更新", Toast.LENGTH_SHORT).show();
             }
-            render();
+            if (autoSyncPill != null) {
+                autoSyncPill.setText(isChecked ? "每晚 21:00 自动更新" : "自动更新已关闭");
+            }
         });
         switchRow.addView(autoSwitch);
         card.addView(switchRow);
@@ -379,6 +390,11 @@ public class InvestmentActivity extends Activity {
         saveApiBtn.setOnClickListener(v -> {
             String fUrl = fundApiInput.getText().toString().trim();
             String gUrl = goldApiInput.getText().toString().trim();
+            if ((!fUrl.isEmpty() && !fUrl.toLowerCase(Locale.US).startsWith("https://"))
+                    || (!gUrl.isEmpty() && !gUrl.toLowerCase(Locale.US).startsWith("https://"))) {
+                Toast.makeText(this, "行情接口地址必须使用 https:// 开头", Toast.LENGTH_LONG).show();
+                return;
+            }
             if (!fUrl.isEmpty()) InvestmentQuoteClient.setFundApiTemplate(this, fUrl);
             if (!gUrl.isEmpty()) InvestmentQuoteClient.setGoldApiTemplate(this, gUrl);
             Toast.makeText(this, "接口已保存，正在刷新行情…", Toast.LENGTH_SHORT).show();
@@ -424,6 +440,7 @@ public class InvestmentActivity extends Activity {
             final InvestmentQuoteClient.SyncResult result = InvestmentQuoteClient.syncAll(getApplicationContext());
             runOnUiThread(() -> {
                 syncing = false;
+                if (isFinishing() || isDestroyed()) return;
                 render();
                 Toast.makeText(InvestmentActivity.this, result.message, Toast.LENGTH_LONG).show();
             });
@@ -500,14 +517,13 @@ public class InvestmentActivity extends Activity {
                         render();
                         return;
                     }
-                    store.recordGoldTrade(gold.id, isBuy, grams, price, false, actualBank);
-                    LedgerWidgetProvider.updateAllWidgets(this);
-                    String msg;
-                    if (isBuy) {
-                        msg = "已记录买入并重算交易池均价";
-                    } else {
-                        msg = syncBank ? "已从交易池赎回并同步回款至浙商银行" : "已记录卖出并更新交易池克重";
+                    boolean ok = store.recordGoldTrade(gold.id, isBuy, grams, price, false, actualBank);
+                    if (!ok) {
+                        Toast.makeText(this, "当前黄金持仓不足，卖出已取消", Toast.LENGTH_LONG).show();
+                        return;
                     }
+                    LedgerWidgetProvider.updateAllWidgets(this);
+                    String msg = isBuy ? "已记录买入并重算交易池均价" : "已记录卖出并更新交易池克重";
                     Toast.makeText(this, msg, Toast.LENGTH_SHORT).show();
                     render();
                 })
@@ -595,6 +611,7 @@ public class InvestmentActivity extends Activity {
     }
 
     private void showGoldLotsDialog(final InvestmentHolding gold) {
+        final long snapshotMaxTradeId = store.latestGoldTradeId(gold.id);
         final List<TransactionStore.GoldLot> lots = new ArrayList<>(store.openGoldLots(gold.id));
         ScrollView sv = new ScrollView(this);
         LinearLayout box = new LinearLayout(this);
@@ -652,7 +669,7 @@ public class InvestmentActivity extends Activity {
 
                 row.setOnClickListener(v -> {
                     if (holder[0] != null) holder[0].dismiss();
-                    showEditSingleLotDialog(gold, lots, idx);
+                    showEditSingleLotDialog(gold, lots, idx, snapshotMaxTradeId);
                 });
                 box.addView(row);
             }
@@ -661,14 +678,15 @@ public class InvestmentActivity extends Activity {
         holder[0] = new AlertDialog.Builder(this)
                 .setTitle(gold.name + " · 单笔持仓明细")
                 .setView(sv)
-                .setPositiveButton("新增单笔", (d, w) -> showEditSingleLotDialog(gold, lots, -1))
+                .setPositiveButton("新增单笔", (d, w) -> showEditSingleLotDialog(gold, lots, -1, snapshotMaxTradeId))
                 .setNegativeButton("关闭", null)
                 .show();
     }
 
     private void showEditSingleLotDialog(final InvestmentHolding gold,
                                          final List<TransactionStore.GoldLot> lots,
-                                         final int editIndex) {
+                                         final int editIndex,
+                                         final long snapshotMaxTradeId) {
         final boolean isEdit = editIndex >= 0 && editIndex < lots.size();
         final TransactionStore.GoldLot existing = isEdit ? lots.get(editIndex) : null;
 
@@ -714,7 +732,11 @@ public class InvestmentActivity extends Activity {
                     } else {
                         lots.add(new TransactionStore.GoldLot(g, p, System.currentTimeMillis(), note));
                     }
-                    store.saveGoldLots(gold.id, lots);
+                    if (!store.saveGoldLots(gold.id, lots, snapshotMaxTradeId)) {
+                        Toast.makeText(this, "编辑期间有新的自动买卖金记录入账，已刷新，请重新打开明细再编辑", Toast.LENGTH_LONG).show();
+                        render();
+                        return;
+                    }
                     LedgerWidgetProvider.updateAllWidgets(this);
                     render();
                     Toast.makeText(this, "已更新单笔持仓并重算均价", Toast.LENGTH_SHORT).show();
@@ -723,7 +745,11 @@ public class InvestmentActivity extends Activity {
         if (isEdit) {
             builder.setNeutralButton("删除该笔", (d, w) -> {
                 lots.remove(editIndex);
-                store.saveGoldLots(gold.id, lots);
+                if (!store.saveGoldLots(gold.id, lots, snapshotMaxTradeId)) {
+                    Toast.makeText(this, "编辑期间有新的自动买卖金记录入账，已刷新，请重新打开明细再编辑", Toast.LENGTH_LONG).show();
+                    render();
+                    return;
+                }
                 LedgerWidgetProvider.updateAllWidgets(this);
                 render();
                 Toast.makeText(this, "已删除该笔持仓并重算均价", Toast.LENGTH_SHORT).show();

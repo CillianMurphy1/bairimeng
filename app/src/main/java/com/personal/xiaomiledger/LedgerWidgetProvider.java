@@ -31,10 +31,13 @@ public class LedgerWidgetProvider extends AppWidgetProvider {
     private static void updateWidget(Context context, AppWidgetManager manager, int widgetId) {
         RemoteViews views = new RemoteViews(context.getPackageName(), R.layout.widget_ledger);
 
-        TransactionStore store = new TransactionStore(context);
-        long[] range = TransactionStore.currentMonthRange();
-        long income = store.sumBetween("income", range[0], range[1]);
-        long expense = store.sumBetween("expense", range[0], range[1]);
+        long income;
+        long expense;
+        try (TransactionStore store = new TransactionStore(context)) {
+            long[] range = TransactionStore.currentMonthRange();
+            income = store.sumBetween("income", range[0], range[1]);
+            expense = store.sumBetween("expense", range[0], range[1]);
+        }
 
         String monthLabel = new SimpleDateFormat("yyyy年M月", Locale.CHINA).format(Calendar.getInstance().getTime());
         views.setTextViewText(R.id.widget_month, monthLabel);

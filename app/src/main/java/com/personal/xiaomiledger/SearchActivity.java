@@ -31,12 +31,29 @@ public class SearchActivity extends Activity {
         refresh("");
     }
 
+    @Override
+    protected void onResume() {
+        super.onResume();
+        if (searchInput != null) {
+            refresh(searchInput.getText().toString());
+        }
+    }
+
+    @Override
+    protected void onDestroy() {
+        if (store != null) {
+            store.close();
+        }
+        super.onDestroy();
+    }
+
     private void buildUi() {
         ScrollView scroll = new ScrollView(this);
-        scroll.setBackgroundColor(Ui.PAPER);
+        scroll.setBackgroundColor(Ui.pageBgColor(this));
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setPadding(Ui.dp(this, 18), Ui.statusBarHeight(this) + Ui.dp(this, 12), Ui.dp(this, 18), Ui.dp(this, 28));
+        Ui.applyBottomNavInset(root, 28);
         scroll.addView(root);
 
         LinearLayout top = Ui.row(this);
@@ -102,7 +119,7 @@ public class SearchActivity extends Activity {
 
         long expense = 0, income = 0, adjustment = 0, transfer = 0;
         for (Transaction tx : transactions) {
-            if ("income".equals(tx.type)) income += tx.amountCents;
+            if ("income".equals(tx.type) || "refund".equals(tx.type)) income += tx.amountCents;
             else if ("expense".equals(tx.type)) expense += tx.amountCents;
             else if ("adjustment".equals(tx.type)) adjustment += tx.amountCents;
             else if ("transfer".equals(tx.type)) transfer += tx.amountCents;
@@ -190,7 +207,12 @@ public class SearchActivity extends Activity {
     }
 
     private void openTransaction(Transaction tx) {
-        if ("income".equals(tx.type) || "expense".equals(tx.type) || "refund".equals(tx.type)) {
+        if (tx.confirmStatus == Transaction.CONFIRM_PENDING) {
+            startActivity(QuickConfirmActivity.intentForTransaction(this, tx.id));
+            return;
+        }
+        if ("income".equals(tx.type) || "expense".equals(tx.type)
+                || "refund".equals(tx.type) || "transfer".equals(tx.type)) {
             startActivity(EditTransactionActivity.intentForTransaction(this, tx.id));
         } else if ("adjustment".equals(tx.type)) {
             startActivity(AdjustBalanceActivity.intentForAccount(this, tx.accountName));
@@ -199,7 +221,11 @@ public class SearchActivity extends Activity {
 
     private String title(Transaction tx) {
         if ("adjustment".equals(tx.type)) return "平账";
-        if ("transfer".equals(tx.type)) return "转账";
+        if ("transfer".equals(tx.type)) {
+            if (tx.confirmTag != null && !tx.confirmTag.isEmpty()) return tx.confirmTag;
+            if (tx.category != null && !tx.category.isEmpty() && !"转账".equals(tx.category)) return tx.category;
+            return "转账";
+        }
         return safe(tx.category);
     }
 
@@ -211,25 +237,25 @@ public class SearchActivity extends Activity {
     private String amount(Transaction tx) {
         if ("adjustment".equals(tx.type)) return "调 " + PaymentParser.formatMoney(tx.amountCents);
         if ("transfer".equals(tx.type)) return "转 " + PaymentParser.formatMoney(tx.amountCents);
-        return ("income".equals(tx.type) ? "+" : "-") + PaymentParser.formatMoney(tx.amountCents);
+        return (("income".equals(tx.type) || "refund".equals(tx.type)) ? "+" : "-") + PaymentParser.formatMoney(tx.amountCents);
     }
 
     private String billIcon(Transaction tx) {
-        if ("income".equals(tx.type)) return "收";
+        if ("income".equals(tx.type) || "refund".equals(tx.type)) return "收";
         if ("transfer".equals(tx.type)) return "转";
         if ("adjustment".equals(tx.type)) return "调";
         return "支";
     }
 
     private int billColor(Transaction tx) {
-        if ("income".equals(tx.type)) return Ui.SUCCESS;
+        if ("income".equals(tx.type) || "refund".equals(tx.type)) return Ui.SUCCESS;
         if ("transfer".equals(tx.type)) return Ui.TRANSFER;
         if ("adjustment".equals(tx.type)) return Ui.MUTED;
         return Ui.WARNING;
     }
 
     private int billBg(Transaction tx) {
-        if ("income".equals(tx.type)) return Ui.INCOME_BG;
+        if ("income".equals(tx.type) || "refund".equals(tx.type)) return Ui.INCOME_BG;
         if ("transfer".equals(tx.type)) return Ui.TRANSFER_BG;
         if ("adjustment".equals(tx.type)) return Ui.ADJUST_BG;
         return Ui.EXPENSE_BG;

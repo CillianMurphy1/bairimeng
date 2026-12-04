@@ -33,4 +33,5 @@ final class Transaction {
     double goldGrams = 0.0;
     double goldPrevAvgCost = 0.0;
     String goldDedupeKey = "";
+    String goldMatchedSources = "";
 }

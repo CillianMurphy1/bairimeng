@@ -13,7 +13,6 @@ import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
-import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -40,6 +39,14 @@ public class AutoLogActivity extends Activity {
         renderLogs();
     }
 
+    @Override
+    protected void onDestroy() {
+        if (store != null) {
+            store.close();
+        }
+        super.onDestroy();
+    }
+
     private void buildUi() {
         ScrollView scroll = new ScrollView(this);
         scroll.setBackgroundColor(Ui.pageBgColor(this));
@@ -57,9 +64,18 @@ public class AutoLogActivity extends Activity {
         top.addView(Ui.text(this, "自动记账日志", 22, Ui.INK, Typeface.BOLD),
                 new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
 
+        TextView smartBtn = Ui.text(this, "智能中心", 13, Ui.ACCENT_DARK, Typeface.BOLD);
+        smartBtn.setBackground(Ui.bg(this, Ui.ACCENT_SOFT, 999));
+        smartBtn.setPadding(Ui.dp(this, 10), Ui.dp(this, 6), Ui.dp(this, 10), Ui.dp(this, 6));
+        smartBtn.setOnClickListener(v -> startActivity(new Intent(this, SmartCenterActivity.class)));
+        LinearLayout.LayoutParams sLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        sLp.setMargins(0, 0, Ui.dp(this, 6), 0);
+        top.addView(smartBtn, sLp);
+
         TextView accountsBtn = Ui.text(this, "资金账户", 13, Ui.ACCENT, Typeface.BOLD);
         accountsBtn.setBackground(Ui.bg(this, Ui.ACCENT_SOFT, 999));
-        accountsBtn.setPadding(Ui.dp(this, 12), Ui.dp(this, 6), Ui.dp(this, 12), Ui.dp(this, 6));
+        accountsBtn.setPadding(Ui.dp(this, 10), Ui.dp(this, 6), Ui.dp(this, 10), Ui.dp(this, 6));
         accountsBtn.setOnClickListener(v -> showAccountPickerDialog());
         top.addView(accountsBtn);
         root.addView(top);
@@ -173,9 +189,27 @@ public class AutoLogActivity extends Activity {
         labels.add("🏦 选择其他资金账户修改余额");
         actions.add(this::showAccountPickerDialog);
 
+        final String sourceKey = log.sourceApp == null ? "" : log.sourceApp.trim();
+        if (!sourceKey.isEmpty() && !"手动".equals(sourceKey)) {
+            labels.add("🚫 屏蔽「" + sourceKey + "」通知（不再识别）");
+            actions.add(() -> confirmBlockSource(sourceKey));
+        }
+
         new AlertDialog.Builder(this)
                 .setTitle(safe(log.sourceApp) + " · " + TransactionStore.formatDateTime(log.createdAt))
                 .setItems(labels.toArray(new String[0]), (dialog, which) -> actions.get(which).run())
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    private void confirmBlockSource(String sourceKey) {
+        new AlertDialog.Builder(this)
+                .setTitle("屏蔽该通知来源？")
+                .setMessage("屏蔽「" + sourceKey + "」后，后续来自该来源的通知将不再触发自动记账弹窗。随时可在「智能中心」解除屏蔽。")
+                .setPositiveButton("确认屏蔽", (d, w) -> {
+                    SmartRuleStore.blockSource(this, sourceKey);
+                    Toast.makeText(this, "已屏蔽「" + sourceKey + "」通知", Toast.LENGTH_SHORT).show();
+                })
                 .setNegativeButton("取消", null)
                 .show();
     }
@@ -232,16 +266,15 @@ public class AutoLogActivity extends Activity {
                 .setTitle("修改「" + accountName + "」余额")
                 .setView(box)
                 .setPositiveButton("保存", (dialog, which) -> {
-                    try {
-                        BigDecimal yuan = new BigDecimal(input.getText().toString().trim());
-                        long newCents = yuan.movePointRight(2).longValue();
-                        store.setAccountBalance(accountName, newCents);
-                        AutoSaveManager.refreshWidgets(this);
-                        Toast.makeText(this, "「" + accountName + "」余额已更新为 ¥" + PaymentParser.formatMoney(newCents),
-                                Toast.LENGTH_SHORT).show();
-                    } catch (RuntimeException ignored) {
-                        Toast.makeText(this, "请输入正确金额", Toast.LENGTH_SHORT).show();
+                    Long newCents = TransactionStore.parseYuanToCents(input.getText().toString());
+                    if (newCents == null) {
+                        Toast.makeText(this, "请输入正确金额（最多两位小数）", Toast.LENGTH_SHORT).show();
+                        return;
                     }
+                    store.setAccountBalance(accountName, newCents);
+                    AutoSaveManager.refreshWidgets(this);
+                    Toast.makeText(this, "「" + accountName + "」余额已更新为 ¥" + TransactionStore.formatMoneySigned(newCents),
+                            Toast.LENGTH_SHORT).show();
                 })
                 .setNegativeButton("取消", null)
                 .show();

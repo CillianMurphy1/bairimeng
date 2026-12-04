@@ -73,29 +73,65 @@ final class PrefsManager {
     }
 
     static String saveImageToPrivate(Context ctx, Uri uri, String fileName) {
+        Bitmap bitmap = null;
+        Bitmap scaled = null;
         try {
-            InputStream in = ctx.getContentResolver().openInputStream(uri);
-            if (in == null) return null;
-            Bitmap bitmap = BitmapFactory.decodeStream(in);
-            in.close();
-            if (bitmap == null) return null;
             int max = 1080;
+            BitmapFactory.Options bounds = new BitmapFactory.Options();
+            bounds.inJustDecodeBounds = true;
+            try (InputStream in = ctx.getContentResolver().openInputStream(uri)) {
+                if (in == null) return null;
+                BitmapFactory.decodeStream(in, null, bounds);
+            }
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
+                return null;
+            }
+            int sampleSize = 1;
+            int halfW = bounds.outWidth / 2;
+            int halfH = bounds.outHeight / 2;
+            while (halfW / sampleSize >= max || halfH / sampleSize >= max) {
+                sampleSize *= 2;
+            }
+            BitmapFactory.Options decodeOpts = new BitmapFactory.Options();
+            decodeOpts.inSampleSize = sampleSize;
+            try (InputStream in = ctx.getContentResolver().openInputStream(uri)) {
+                if (in == null) return null;
+                bitmap = BitmapFactory.decodeStream(in, null, decodeOpts);
+            }
+            if (bitmap == null) return null;
+            Bitmap outputBitmap = bitmap;
             if (bitmap.getWidth() > max || bitmap.getHeight() > max) {
                 float scale = Math.min((float) max / bitmap.getWidth(), (float) max / bitmap.getHeight());
-                int w = Math.round(bitmap.getWidth() * scale);
-                int h = Math.round(bitmap.getHeight() * scale);
-                bitmap = Bitmap.createScaledBitmap(bitmap, w, h, true);
+                int w = Math.max(1, Math.round(bitmap.getWidth() * scale));
+                int h = Math.max(1, Math.round(bitmap.getHeight() * scale));
+                scaled = Bitmap.createScaledBitmap(bitmap, w, h, true);
+                outputBitmap = scaled;
             }
             File dir = new File(ctx.getFilesDir(), "custom");
             if (!dir.exists()) dir.mkdirs();
+            File tmp = new File(dir, fileName + ".tmp");
             File out = new File(dir, fileName);
-            FileOutputStream fos = new FileOutputStream(out);
-            bitmap.compress(Bitmap.CompressFormat.JPEG, 85, fos);
-            fos.close();
-            bitmap.recycle();
+            try (FileOutputStream fos = new FileOutputStream(tmp)) {
+                outputBitmap.compress(Bitmap.CompressFormat.JPEG, 85, fos);
+                fos.flush();
+            }
+            if (out.exists()) out.delete();
+            if (!tmp.renameTo(out)) {
+                try (FileOutputStream fos = new FileOutputStream(out)) {
+                    outputBitmap.compress(Bitmap.CompressFormat.JPEG, 85, fos);
+                }
+                tmp.delete();
+            }
             return out.getAbsolutePath();
-        } catch (Exception e) {
+        } catch (Exception | OutOfMemoryError e) {
             return null;
+        } finally {
+            if (scaled != null && scaled != bitmap && !scaled.isRecycled()) {
+                scaled.recycle();
+            }
+            if (bitmap != null && !bitmap.isRecycled()) {
+                bitmap.recycle();
+            }
         }
     }
 

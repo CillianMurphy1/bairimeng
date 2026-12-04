@@ -21,6 +21,7 @@ import java.util.Collections;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 
 /**
  * 钱迹风收支统计页：月份切换 + 环形占比图 + 分类支出排行
@@ -53,10 +54,27 @@ public class StatsActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        selectedMonth.set(Calendar.DAY_OF_MONTH, 1);
         Ui.applyBackground(this);
         store = new TransactionStore(this);
         buildShell();
         render();
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        if (body != null) {
+            render();
+        }
+    }
+
+    @Override
+    protected void onDestroy() {
+        if (store != null) {
+            store.close();
+        }
+        super.onDestroy();
     }
 
     private void buildShell() {
@@ -118,12 +136,11 @@ public class StatsActivity extends Activity {
         summary.addView(metrics);
         body.addView(summary);
 
-        // 统计各分类支出并降序排列
+        // 统计全部分类支出（含历史/自定义/空分类）并降序排列
         List<CategoryStat> stats = new ArrayList<>();
-        for (String name : store.categoryNames("expense")) {
-            long val = store.categoryExpenseBetween(name, range[0], range[1]);
-            if (val > 0) {
-                stats.add(new CategoryStat(name, val));
+        for (Map.Entry<String, Long> entry : store.expenseByCategoryBetween(range[0], range[1]).entrySet()) {
+            if (entry.getValue() != null && entry.getValue() > 0) {
+                stats.add(new CategoryStat(entry.getKey(), entry.getValue()));
             }
         }
         Collections.sort(stats, new Comparator<CategoryStat>() {
@@ -269,10 +286,12 @@ public class StatsActivity extends Activity {
             oval.set(pad, pad, w - pad, h - pad);
 
             float startAngle = -90f;
+            float gap = stats.size() > 1 ? 1.2f : 0f;
             for (int i = 0; i < stats.size(); i++) {
                 float sweep = total <= 0 ? 0f : (stats.get(i).amountCents * 360f / total);
+                float drawSweep = stats.size() == 1 ? 360f : Math.max(0.5f, sweep - Math.min(gap, sweep * 0.4f));
                 arcPaint.setColor(CHART_COLORS[i % CHART_COLORS.length]);
-                canvas.drawArc(oval, startAngle, Math.max(2f, sweep - 1.2f), false, arcPaint);
+                canvas.drawArc(oval, startAngle, drawSweep, false, arcPaint);
                 startAngle += sweep;
             }
 

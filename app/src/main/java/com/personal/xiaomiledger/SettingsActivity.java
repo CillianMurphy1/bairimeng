@@ -38,6 +38,8 @@ public class SettingsActivity extends Activity {
     private EditText displayNameInput;
     private EditText signatureInput;
     private EditText notifyNameInput;
+    private int bgOpSeq;
+    private int avatarOpSeq;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -98,6 +100,11 @@ public class SettingsActivity extends Activity {
         permCard.addView(Ui.text(this, "在通知栏保持低优先级静默常驻，防止小米 HyperOS 夜间/锁屏冻结导致漏收黄金与银行通知。", 12, Ui.MUTED, Typeface.NORMAL));
         permCard.addView(Ui.spacer(this, 12));
 
+        Button smartCenter = actionButton("🧠 智能中心（消费洞察 / 自动规则 / 屏蔽名单）", Ui.ACCENT_SOFT, Ui.ACCENT_DARK);
+        smartCenter.setOnClickListener(v -> startActivity(new Intent(this, SmartCenterActivity.class)));
+        permCard.addView(smartCenter, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 44)));
+        permCard.addView(Ui.spacer(this, 10));
+
         Button logs = new Button(this);
         logs.setText("查看自动记账日志");
         logs.setAllCaps(false);
@@ -154,7 +161,11 @@ public class SettingsActivity extends Activity {
         intent.addCategory(Intent.CATEGORY_OPENABLE);
         intent.setType("text/csv");
         intent.putExtra(Intent.EXTRA_TITLE, "白日夢账单_" + date + ".csv");
-        startActivityForResult(intent, REQ_EXPORT_CSV);
+        try {
+            startActivityForResult(intent, REQ_EXPORT_CSV);
+        } catch (RuntimeException e) {
+            Toast.makeText(this, "无法打开文件选择器", Toast.LENGTH_SHORT).show();
+        }
     }
 
     private TextView sectionTitle(String title) {
@@ -194,6 +205,7 @@ public class SettingsActivity extends Activity {
         TextView resetBg = Ui.text(this, "纯色", 13, Ui.MUTED, Typeface.NORMAL);
         resetBg.setPadding(Ui.dp(this, 6), Ui.dp(this, 4), 0, Ui.dp(this, 4));
         resetBg.setOnClickListener(v -> {
+            bgOpSeq++;
             PrefsManager.clearBackground(this);
             updateBgPreview();
             Ui.applyBackground(this);
@@ -234,6 +246,7 @@ public class SettingsActivity extends Activity {
         TextView resetAv = Ui.text(this, "默认", 13, Ui.MUTED, Typeface.NORMAL);
         resetAv.setPadding(Ui.dp(this, 6), Ui.dp(this, 4), 0, Ui.dp(this, 4));
         resetAv.setOnClickListener(v -> {
+            avatarOpSeq++;
             PrefsManager.clearAvatar(this);
             updateAvatarPreview();
         });
@@ -294,26 +307,63 @@ public class SettingsActivity extends Activity {
         if (resultCode != RESULT_OK || data == null || data.getData() == null) return;
         Uri uri = data.getData();
         if (requestCode == REQ_BG) {
-            String path = PrefsManager.saveImageToPrivate(this, uri, "custom_bg.jpg");
-            if (path != null) {
-                PrefsManager.setBackgroundPath(this, path);
-                updateBgPreview();
-            }
+            final int seq = ++bgOpSeq;
+            new Thread(() -> {
+                String path = PrefsManager.saveImageToPrivate(getApplicationContext(), uri, "custom_bg_" + seq + ".jpg");
+                runOnUiThread(() -> {
+                    if (seq != bgOpSeq) {
+                        if (path != null) new java.io.File(path).delete();
+                        return;
+                    }
+                    if (isFinishing() || isDestroyed()) return;
+                    if (path != null) {
+                        String oldPath = PrefsManager.getBackgroundPath(this);
+                        PrefsManager.setBackgroundPath(this, path);
+                        if (!oldPath.isEmpty() && !oldPath.equals(path)) new java.io.File(oldPath).delete();
+                        updateBgPreview();
+                        Ui.applyBackground(this);
+                        Toast.makeText(this, "已更新自定义背景", Toast.LENGTH_SHORT).show();
+                    } else {
+                        Toast.makeText(this, "背景图片读取失败", Toast.LENGTH_SHORT).show();
+                    }
+                });
+            }, "save-bg").start();
         } else if (requestCode == REQ_AVATAR) {
-            String path = PrefsManager.saveImageToPrivate(this, uri, "custom_avatar.jpg");
-            if (path != null) {
-                PrefsManager.setAvatarPath(this, path);
-                updateAvatarPreview();
-            }
+            final int seq = ++avatarOpSeq;
+            new Thread(() -> {
+                String path = PrefsManager.saveImageToPrivate(getApplicationContext(), uri, "custom_avatar_" + seq + ".jpg");
+                runOnUiThread(() -> {
+                    if (seq != avatarOpSeq) {
+                        if (path != null) new java.io.File(path).delete();
+                        return;
+                    }
+                    if (isFinishing() || isDestroyed()) return;
+                    if (path != null) {
+                        String oldPath = PrefsManager.getAvatarPath(this);
+                        PrefsManager.setAvatarPath(this, path);
+                        if (!oldPath.isEmpty() && !oldPath.equals(path)) new java.io.File(oldPath).delete();
+                        updateAvatarPreview();
+                        Toast.makeText(this, "已更新个人头像", Toast.LENGTH_SHORT).show();
+                    } else {
+                        Toast.makeText(this, "头像图片读取失败", Toast.LENGTH_SHORT).show();
+                    }
+                });
+            }, "save-avatar").start();
         } else if (requestCode == REQ_EXPORT_CSV) {
-            try (OutputStream out = getContentResolver().openOutputStream(uri)) {
-                if (out != null) {
-                    int rows = new TransactionStore(this).exportCsv(out, 0L, Long.MAX_VALUE);
-                    Toast.makeText(this, "导出成功，共 " + rows + " 条账单", Toast.LENGTH_LONG).show();
+            new Thread(() -> {
+                try (OutputStream out = getContentResolver().openOutputStream(uri);
+                     TransactionStore exportStore = new TransactionStore(getApplicationContext())) {
+                    if (out != null) {
+                        int rows = exportStore.exportCsv(out, 0L, Long.MAX_VALUE);
+                        runOnUiThread(() -> Toast.makeText(getApplicationContext(),
+                                "导出成功，共 " + rows + " 条账单", Toast.LENGTH_LONG).show());
+                    }
+                } catch (Exception e) {
+                    String msg = e.getMessage();
+                    runOnUiThread(() -> Toast.makeText(getApplicationContext(),
+                            "导出失败：" + (msg == null ? "未知错误" : msg), Toast.LENGTH_LONG).show());
                 }
-            } catch (Exception e) {
-                Toast.makeText(this, "导出失败：" + e.getMessage(), Toast.LENGTH_LONG).show();
-            }
+            }, "export-csv").start();
         }
     }
 

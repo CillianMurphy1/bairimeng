@@ -189,9 +189,10 @@ final class InvestmentQuoteClient {
                     if (!Double.isFinite(quote.price) || quote.price <= 0) {
                         throw new IOException("行情价格必须大于零");
                     }
-                    store.updateInvestmentQuote(holding.id, quote.price, quote.dailyChangePct,
-                            quote.priceDate, System.currentTimeMillis());
-                    updated++;
+                    if (store.updateInvestmentQuote(holding.id, holding.code, quote.price, quote.dailyChangePct,
+                            quote.priceDate, System.currentTimeMillis())) {
+                        updated++;
+                    }
                 } catch (Exception e) {
                     failed++;
                     if (firstFailure.isEmpty()) {
@@ -234,8 +235,8 @@ final class InvestmentQuoteClient {
         if (code == null || code.trim().isEmpty()) throw new IOException("投资代码为空");
         String encoded = URLEncoder.encode(code.trim(), StandardCharsets.UTF_8.name()).replace("+", "%20");
         URL url = new URL(template.replace("{code}", encoded));
-        if (!"https".equalsIgnoreCase(url.getProtocol()) && !"http".equalsIgnoreCase(url.getProtocol())) {
-            throw new IOException("接口地址必须使用 HTTP 或 HTTPS");
+        if (!"https".equalsIgnoreCase(url.getProtocol())) {
+            throw new IOException("接口地址必须使用 HTTPS（Android 默认禁止明文 HTTP）");
         }
         HttpURLConnection connection = (HttpURLConnection) url.openConnection();
         try {

@@ -57,10 +57,10 @@ final class PaymentContextStore {
     }
 
     private static void enrichFromEarlierBank(Context context, String platform, ParsedPayment payment) {
-        if (payment.amountCents <= 0 || !"未确认账户".equals(
-                ClassificationRules.inferAccount(payment.rawText, payment.sourceApp))) return;
+        if (payment.amountCents <= 0) return;
         Transaction candidate = null;
         try (TransactionStore store = new TransactionStore(context)) {
+            if (!"未确认账户".equals(store.inferAccount(payment.rawText, payment.sourceApp))) return;
             for (Transaction prior : store.recent(120)) {
                 if (!safe(prior.sourceApp).endsWith("银行") || prior.amountCents != payment.amountCents
                         || !safe(prior.type).equals(payment.type)

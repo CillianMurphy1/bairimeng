@@ -27,12 +27,21 @@ public class AddAccountActivity extends Activity {
         buildUi();
     }
 
+    @Override
+    protected void onDestroy() {
+        if (store != null) {
+            store.close();
+        }
+        super.onDestroy();
+    }
+
     private void buildUi() {
         ScrollView scrollView = new ScrollView(this);
-        scrollView.setBackgroundColor(Ui.PAPER);
+        scrollView.setBackgroundColor(Ui.pageBgColor(this));
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setPadding(Ui.dp(this, 20), Ui.dp(this, 22), Ui.dp(this, 20), Ui.dp(this, 24));
+        root.setPadding(Ui.dp(this, 20), Ui.statusBarHeight(this) + Ui.dp(this, 18), Ui.dp(this, 20), Ui.dp(this, 24));
+        Ui.applyBottomNavInset(root, 24);
         scrollView.addView(root);
 
         root.addView(Ui.text(this, "添加资金账户", 30, Ui.INK, Typeface.BOLD));
@@ -88,7 +97,11 @@ public class AddAccountActivity extends Activity {
             Toast.makeText(this, "请输入账户名称", Toast.LENGTH_SHORT).show();
             return;
         }
-        store.addAccount(name, String.valueOf(typeSpinner.getSelectedItem()));
+        if (!store.addAccount(name, String.valueOf(typeSpinner.getSelectedItem()))) {
+            Toast.makeText(this, "该名称不可用于自定义账户", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        AutoSaveManager.refreshWidgets(this);
         Toast.makeText(this, "已添加账户", Toast.LENGTH_SHORT).show();
         finish();
     }

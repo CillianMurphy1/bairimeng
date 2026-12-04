@@ -22,7 +22,9 @@ import java.util.Map;
 public class CalendarActivity extends Activity {
     private TransactionStore store;
     private Calendar viewMonth = Calendar.getInstance();
+    private Integer selectedDay;
     private TextView monthTitle;
+    private TextView navMonthTitle;
     private LinearLayout dayList;
     private GridLayout grid;
     private ScrollView scroll;
@@ -31,15 +33,34 @@ public class CalendarActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        viewMonth.set(Calendar.DAY_OF_MONTH, 1);
+        Calendar today = Calendar.getInstance();
+        selectedDay = today.get(Calendar.DAY_OF_MONTH);
         Ui.applyBackground(this);
         store = new TransactionStore(this);
         buildUi();
     }
 
+    @Override
+    protected void onResume() {
+        super.onResume();
+        if (grid != null) {
+            refresh();
+        }
+    }
+
+    @Override
+    protected void onDestroy() {
+        if (store != null) {
+            store.close();
+        }
+        super.onDestroy();
+    }
+
     private void buildUi() {
         LinearLayout page = new LinearLayout(this);
         page.setOrientation(LinearLayout.VERTICAL);
-        page.setBackgroundColor(Ui.PAPER);
+        page.setBackgroundColor(Ui.pageBgColor(this));
         page.setClipToPadding(false);
 
         page.addView(topBar());
@@ -50,6 +71,7 @@ public class CalendarActivity extends Activity {
         LinearLayout body = new LinearLayout(this);
         body.setOrientation(LinearLayout.VERTICAL);
         body.setPadding(Ui.dp(this, 14), Ui.dp(this, 8), Ui.dp(this, 14), Ui.dp(this, 16));
+        Ui.applyBottomNavInset(body, 16);
 
         summaryRow = new LinearLayout(this);
         summaryRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -83,17 +105,12 @@ public class CalendarActivity extends Activity {
         refresh();
     }
 
-    private int statusBarHeight() {
-        int id = getResources().getIdentifier("status_bar_height", "dimen", "android");
-        return id > 0 ? getResources().getDimensionPixelSize(id) : 0;
-    }
-
     private LinearLayout topBar() {
         LinearLayout bar = Ui.row(this);
         bar.setBackgroundColor(Color.WHITE);
-        int top = statusBarHeight();
+        int top = Ui.statusBarHeight(this);
         bar.setPadding(Ui.dp(this, 14), top, Ui.dp(this, 18), Ui.dp(this, 10));
-        bar.setMinimumHeight(Ui.dp(this, 40) + statusBarHeight());
+        bar.setMinimumHeight(Ui.dp(this, 40) + top);
 
         TextView back = Ui.text(this, "←", 24, Ui.INK, Typeface.NORMAL);
         back.setGravity(Gravity.CENTER);
@@ -108,7 +125,10 @@ public class CalendarActivity extends Activity {
         todayBtn.setGravity(Gravity.CENTER);
         todayBtn.setPadding(Ui.dp(this, 10), 0, 0, 0);
         todayBtn.setOnClickListener(v -> {
+            Calendar today = Calendar.getInstance();
             viewMonth = Calendar.getInstance();
+            viewMonth.set(Calendar.DAY_OF_MONTH, 1);
+            selectedDay = today.get(Calendar.DAY_OF_MONTH);
             refresh();
         });
         bar.addView(todayBtn);
@@ -121,16 +141,26 @@ public class CalendarActivity extends Activity {
 
         TextView prev = Ui.text(this, "〈", 22, Ui.ACCENT, Typeface.BOLD);
         prev.setGravity(Gravity.CENTER);
-        prev.setOnClickListener(v -> { viewMonth.add(Calendar.MONTH, -1); refresh(); });
+        prev.setOnClickListener(v -> {
+            viewMonth.set(Calendar.DAY_OF_MONTH, 1);
+            viewMonth.add(Calendar.MONTH, -1);
+            selectedDay = null;
+            refresh();
+        });
         row.addView(prev, new LinearLayout.LayoutParams(Ui.dp(this, 40), Ui.dp(this, 40)));
 
-        TextView title = Ui.text(this, yearMonthTitle(), 20, Ui.INK, Typeface.BOLD);
-        title.setGravity(Gravity.CENTER);
-        row.addView(title, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        navMonthTitle = Ui.text(this, yearMonthTitle(), 20, Ui.INK, Typeface.BOLD);
+        navMonthTitle.setGravity(Gravity.CENTER);
+        row.addView(navMonthTitle, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
 
         TextView next = Ui.text(this, "〉", 22, Ui.ACCENT, Typeface.BOLD);
         next.setGravity(Gravity.CENTER);
-        next.setOnClickListener(v -> { viewMonth.add(Calendar.MONTH, 1); refresh(); });
+        next.setOnClickListener(v -> {
+            viewMonth.set(Calendar.DAY_OF_MONTH, 1);
+            viewMonth.add(Calendar.MONTH, 1);
+            selectedDay = null;
+            refresh();
+        });
         row.addView(next, new LinearLayout.LayoutParams(Ui.dp(this, 40), Ui.dp(this, 40)));
 
         return row;
@@ -148,15 +178,25 @@ public class CalendarActivity extends Activity {
     }
 
     private void refresh() {
-        monthTitle.setText(yearMonthTitle());
+        String title = yearMonthTitle();
+        monthTitle.setText(title);
+        if (navMonthTitle != null) {
+            navMonthTitle.setText(title);
+        }
         updateSummary();
         buildCalendarGrid();
-        Calendar today = Calendar.getInstance();
-        if (viewMonth.get(Calendar.YEAR) == today.get(Calendar.YEAR)
-                && viewMonth.get(Calendar.MONTH) == today.get(Calendar.MONTH)) {
-            showDayDetail(today.get(Calendar.DAY_OF_MONTH));
+        if (selectedDay != null) {
+            int maxDay = viewMonth.getActualMaximum(Calendar.DAY_OF_MONTH);
+            showDayDetail(Math.min(selectedDay, maxDay));
         } else {
-            showDayDetail(null);
+            Calendar today = Calendar.getInstance();
+            if (viewMonth.get(Calendar.YEAR) == today.get(Calendar.YEAR)
+                    && viewMonth.get(Calendar.MONTH) == today.get(Calendar.MONTH)) {
+                selectedDay = today.get(Calendar.DAY_OF_MONTH);
+                showDayDetail(selectedDay);
+            } else {
+                showDayDetail(null);
+            }
         }
     }
 
@@ -200,6 +240,10 @@ public class CalendarActivity extends Activity {
 
         Calendar cal = (Calendar) viewMonth.clone();
         cal.set(Calendar.DAY_OF_MONTH, 1);
+        cal.set(Calendar.HOUR_OF_DAY, 0);
+        cal.set(Calendar.MINUTE, 0);
+        cal.set(Calendar.SECOND, 0);
+        cal.set(Calendar.MILLISECOND, 0);
         int firstDayOfWeek = cal.get(Calendar.DAY_OF_WEEK) - 1; // Sunday=0
         int daysInMonth = cal.getActualMaximum(Calendar.DAY_OF_MONTH);
 
@@ -219,7 +263,7 @@ public class CalendarActivity extends Activity {
                 sums = new long[2];
                 daySums.put(day, sums);
             }
-            if ("income".equals(tx.type)) sums[0] += tx.amountCents;
+            if ("income".equals(tx.type) || "refund".equals(tx.type)) sums[0] += tx.amountCents;
             else if ("expense".equals(tx.type)) sums[1] += tx.amountCents;
         }
 
@@ -261,7 +305,10 @@ public class CalendarActivity extends Activity {
             }
             cell.addView(dots, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, Ui.dp(this, 10)));
 
-            cell.setOnClickListener(v -> showDayDetail(d));
+            cell.setOnClickListener(v -> {
+                selectedDay = d;
+                showDayDetail(d);
+            });
             cell.setClickable(true);
             cell.setBackgroundColor(Ui.PANEL);
 
@@ -330,7 +377,7 @@ public class CalendarActivity extends Activity {
 
         long incomeSum = 0, expenseSum = 0;
         for (Transaction tx : txns) {
-            if ("income".equals(tx.type)) incomeSum += tx.amountCents;
+            if ("income".equals(tx.type) || "refund".equals(tx.type)) incomeSum += tx.amountCents;
             else if ("expense".equals(tx.type)) expenseSum += tx.amountCents;
         }
 
@@ -373,15 +420,24 @@ public class CalendarActivity extends Activity {
         row.addView(Ui.text(this, billAmount(tx), 16, billColor(tx), Typeface.BOLD));
 
         row.setOnClickListener(v -> {
-            if ("income".equals(tx.type) || "expense".equals(tx.type)) {
+            if (tx.confirmStatus == Transaction.CONFIRM_PENDING) {
+                startActivity(QuickConfirmActivity.intentForTransaction(this, tx.id));
+            } else if ("income".equals(tx.type) || "expense".equals(tx.type)
+                    || "refund".equals(tx.type) || "transfer".equals(tx.type)) {
                 startActivity(EditTransactionActivity.intentForTransaction(this, tx.id));
+            } else if ("adjustment".equals(tx.type)) {
+                startActivity(AdjustBalanceActivity.intentForAccount(this, tx.accountName));
             }
         });
         return row;
     }
 
     private String billTitle(Transaction tx) {
-        if ("transfer".equals(tx.type)) return "转账";
+        if ("transfer".equals(tx.type)) {
+            if (tx.confirmTag != null && !tx.confirmTag.isEmpty()) return tx.confirmTag;
+            if (tx.category != null && !tx.category.isEmpty() && !"转账".equals(tx.category)) return tx.category;
+            return "转账";
+        }
         if ("adjustment".equals(tx.type)) return "平账";
         return safe(tx.category);
     }
@@ -396,25 +452,25 @@ public class CalendarActivity extends Activity {
     private String billAmount(Transaction tx) {
         if ("transfer".equals(tx.type)) return "转 " + PaymentParser.formatMoney(tx.amountCents);
         if ("adjustment".equals(tx.type)) return "调 " + PaymentParser.formatMoney(tx.amountCents);
-        return ("income".equals(tx.type) ? "+" : "-") + PaymentParser.formatMoney(tx.amountCents);
+        return (("income".equals(tx.type) || "refund".equals(tx.type)) ? "+" : "-") + PaymentParser.formatMoney(tx.amountCents);
     }
 
     private String billIcon(Transaction tx) {
-        if ("income".equals(tx.type)) return "收";
+        if ("income".equals(tx.type) || "refund".equals(tx.type)) return "收";
         if ("transfer".equals(tx.type)) return "转";
         if ("adjustment".equals(tx.type)) return "调";
         return "支";
     }
 
     private int billColor(Transaction tx) {
-        if ("income".equals(tx.type)) return Ui.SUCCESS;
+        if ("income".equals(tx.type) || "refund".equals(tx.type)) return Ui.SUCCESS;
         if ("transfer".equals(tx.type)) return Ui.TRANSFER;
         if ("adjustment".equals(tx.type)) return Ui.MUTED;
         return Ui.WARNING;
     }
 
     private int billBg(Transaction tx) {
-        if ("income".equals(tx.type)) return Ui.INCOME_BG;
+        if ("income".equals(tx.type) || "refund".equals(tx.type)) return Ui.INCOME_BG;
         if ("transfer".equals(tx.type)) return Ui.TRANSFER_BG;
         if ("adjustment".equals(tx.type)) return Ui.ADJUST_BG;
         return Ui.EXPENSE_BG;

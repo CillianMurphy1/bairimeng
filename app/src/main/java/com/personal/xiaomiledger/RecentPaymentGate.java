@@ -4,21 +4,27 @@ import android.content.Context;
 import android.content.SharedPreferences;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import org.json.JSONArray;
 
-/** Dedupe delivery identities, not an amount in a time bucket. */
+/** Dedupe delivery identities with deterministic FIFO eviction. */
 final class RecentPaymentGate {
     private static final String PREFS = "recent_payment_gate_v2";
+    private static final String KEY_HANDLED_ORDERED = "keys_ordered";
+    private static final String KEY_SOURCES_ORDERED = "sources_ordered";
+    private static final String KEY_REMINDED_ORDERED = "reminded_ordered";
     private static final int MAX_KEYS = 240;
     private static final long FUSION_WINDOW_MS = 90000L;
+    private static final Pattern ORDER_REF_PATTERN = Pattern.compile("(?:交易单号|订单号|商户单号)[:：\\s]*([a-zA-Z0-9-]{4,})");
 
     private RecentPaymentGate() {}
 
     static synchronized boolean shouldSkipAndRemember(Context context, ParsedPayment payment) {
         if (payment == null || safe(payment.notificationKey).isEmpty()) return false;
         SharedPreferences prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
-        LinkedHashSet<String> keys = new LinkedHashSet<>(prefs.getStringSet("keys", new LinkedHashSet<>()));
+        LinkedHashSet<String> keys = readOrderedSet(prefs, KEY_HANDLED_ORDERED, "keys");
         if (!keys.add(payment.notificationKey)) return true;
         SharedPreferences.Editor editor = prefs.edit();
         while (keys.size() > MAX_KEYS) {
@@ -26,28 +32,46 @@ final class RecentPaymentGate {
             keys.remove(expired);
             editor.remove("tx:" + expired);
         }
-        editor.putStringSet("keys", keys).apply();
+        editor.putString(KEY_HANDLED_ORDERED, encodeOrderedSet(keys)).remove("keys").apply();
         return false;
     }
 
     static synchronized boolean wasHandled(Context context, ParsedPayment payment) {
-        return payment != null && context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-                .getStringSet("keys", new LinkedHashSet<>()).contains(safe(payment.notificationKey));
+        if (payment == null || safe(payment.notificationKey).isEmpty()) return false;
+        SharedPreferences prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        return readOrderedSet(prefs, KEY_HANDLED_ORDERED, "keys").contains(payment.notificationKey);
+    }
+
+    static synchronized boolean wasReminded(Context context, ParsedPayment payment) {
+        if (payment == null || safe(payment.notificationKey).isEmpty()) return false;
+        SharedPreferences prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        return readOrderedSet(prefs, KEY_REMINDED_ORDERED, null).contains(payment.notificationKey);
+    }
+
+    static synchronized void markReminded(Context context, ParsedPayment payment) {
+        if (payment == null || safe(payment.notificationKey).isEmpty()) return;
+        SharedPreferences prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        LinkedHashSet<String> keys = readOrderedSet(prefs, KEY_REMINDED_ORDERED, null);
+        if (!keys.add(payment.notificationKey)) return;
+        trim(keys);
+        prefs.edit().putString(KEY_REMINDED_ORDERED, encodeOrderedSet(keys)).apply();
     }
 
     static synchronized void rememberTransactionSource(Context context, long id, ParsedPayment payment) {
+        if (payment == null) return;
         SharedPreferences prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
-        LinkedHashSet<String> sources = new LinkedHashSet<>(prefs.getStringSet("sources", new LinkedHashSet<>()));
+        LinkedHashSet<String> sources = readOrderedSet(prefs, KEY_SOURCES_ORDERED, "sources");
         sources.add(id + "|" + channel(payment));
         trim(sources);
-        prefs.edit().putStringSet("sources", sources)
+        prefs.edit().putString(KEY_SOURCES_ORDERED, encodeOrderedSet(sources))
+                .remove("sources")
                 .putLong("tx:" + safe(payment.notificationKey), id).apply();
     }
 
-    static Transaction findFusionCandidate(Context context, TransactionStore store, Transaction incoming, ParsedPayment payment) {
+    static synchronized Transaction findFusionCandidate(Context context, TransactionStore store, Transaction incoming, ParsedPayment payment) {
         if (incoming.amountCents <= 0) return null;
         SharedPreferences prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
-        LinkedHashSet<String> sources = new LinkedHashSet<>(prefs.getStringSet("sources", new LinkedHashSet<>()));
+        LinkedHashSet<String> sources = readOrderedSet(prefs, KEY_SOURCES_ORDERED, "sources");
         List<Transaction> recent = store.recent(120);
         for (Transaction prior : recent) {
             if (!safe(prior.type).equals(incoming.type) || prior.amountCents != incoming.amountCents
@@ -95,18 +119,51 @@ final class RecentPaymentGate {
     }
 
     static String orderReference(String raw) {
-        Matcher match = Pattern.compile("(?:交易单号|订单号|商户单号)[:：\\s]*([a-zA-Z0-9-]{4,})").matcher(safe(raw));
+        Matcher match = ORDER_REF_PATTERN.matcher(safe(raw));
         return match.find() ? match.group(1) : "";
     }
 
-    static long handledTransactionId(Context context, ParsedPayment payment) {
+    static synchronized long handledTransactionId(Context context, ParsedPayment payment) {
+        if (payment == null) return -1L;
         return context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
                 .getLong("tx:" + safe(payment.notificationKey), -1L);
     }
 
-    static boolean hasSource(Context context, long id, ParsedPayment payment) {
-        return context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-                .getStringSet("sources", new LinkedHashSet<>()).contains(id + "|" + channel(payment));
+    static synchronized boolean hasSource(Context context, long id, ParsedPayment payment) {
+        if (payment == null) return false;
+        SharedPreferences prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        return readOrderedSet(prefs, KEY_SOURCES_ORDERED, "sources").contains(id + "|" + channel(payment));
+    }
+
+    private static LinkedHashSet<String> readOrderedSet(SharedPreferences prefs, String jsonKey, String legacySetKey) {
+        LinkedHashSet<String> result = new LinkedHashSet<>();
+        String json = prefs.getString(jsonKey, null);
+        if (json != null && json.length() > 0) {
+            try {
+                JSONArray array = new JSONArray(json);
+                for (int i = 0; i < array.length(); i++) {
+                    String item = array.optString(i, "");
+                    if (!item.isEmpty()) result.add(item);
+                }
+                return result;
+            } catch (Exception ignored) {
+            }
+        }
+        if (legacySetKey != null) {
+            Set<String> legacy = prefs.getStringSet(legacySetKey, null);
+            if (legacy != null) {
+                result.addAll(legacy);
+            }
+        }
+        return result;
+    }
+
+    private static String encodeOrderedSet(LinkedHashSet<String> items) {
+        JSONArray array = new JSONArray();
+        for (String item : items) {
+            array.put(item);
+        }
+        return array.toString();
     }
 
     private static String channel(ParsedPayment payment) {
@@ -129,7 +186,8 @@ final class RecentPaymentGate {
         return payment != null && "微信".equals(payment.sourceApp) && "expense".equals(payment.type);
     }
     static boolean isWechatRefundIncome(ParsedPayment payment) {
-        return payment != null && "微信".equals(payment.sourceApp) && "income".equals(payment.type)
+        return payment != null && "微信".equals(payment.sourceApp)
+                && ("income".equals(payment.type) || "refund".equals(payment.type))
                 && containsAny(payment.rawText, "退款", "退回");
     }
     static boolean isBankIncome(ParsedPayment payment) {

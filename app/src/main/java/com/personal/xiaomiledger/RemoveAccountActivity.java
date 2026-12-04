@@ -25,12 +25,21 @@ public class RemoveAccountActivity extends Activity {
         buildUi();
     }
 
+    @Override
+    protected void onDestroy() {
+        if (store != null) {
+            store.close();
+        }
+        super.onDestroy();
+    }
+
     private void buildUi() {
         ScrollView scrollView = new ScrollView(this);
-        scrollView.setBackgroundColor(Ui.PAPER);
+        scrollView.setBackgroundColor(Ui.pageBgColor(this));
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setPadding(Ui.dp(this, 20), Ui.dp(this, 22), Ui.dp(this, 20), Ui.dp(this, 24));
+        root.setPadding(Ui.dp(this, 20), Ui.statusBarHeight(this) + Ui.dp(this, 18), Ui.dp(this, 20), Ui.dp(this, 24));
+        Ui.applyBottomNavInset(root, 24);
         scrollView.addView(root);
 
         root.addView(Ui.text(this, "移除支付路径", 30, Ui.INK, Typeface.BOLD));
@@ -45,15 +54,20 @@ public class RemoveAccountActivity extends Activity {
 
     private void renderAccounts() {
         list.removeAllViews();
-        List<Account> accounts = store.accounts();
-        if (accounts.isEmpty()) {
+        java.util.ArrayList<Account> removable = new java.util.ArrayList<>();
+        for (Account account : store.accounts()) {
+            if (!TransactionStore.isDerivedInvestmentAccount(account.name)) {
+                removable.add(account);
+            }
+        }
+        if (removable.isEmpty()) {
             list.addView(Ui.text(this, "没有可移除的账户。", 16, Ui.MUTED, Typeface.NORMAL));
             return;
         }
-        for (int i = 0; i < accounts.size(); i++) {
-            Account account = accounts.get(i);
+        for (int i = 0; i < removable.size(); i++) {
+            Account account = removable.get(i);
             list.addView(accountRow(account));
-            if (i < accounts.size() - 1) {
+            if (i < removable.size() - 1) {
                 list.addView(line());
             }
         }
@@ -62,7 +76,7 @@ public class RemoveAccountActivity extends Activity {
     private LinearLayout accountRow(Account account) {
         LinearLayout row = Ui.row(this);
         row.setPadding(0, Ui.dp(this, 13), 0, Ui.dp(this, 13));
-        TextView name = Ui.text(this, account.name + "\n" + PaymentParser.formatMoney(account.balanceCents), 18, Ui.INK, Typeface.NORMAL);
+        TextView name = Ui.text(this, account.name + "\n" + TransactionStore.formatMoneySigned(account.balanceCents), 18, Ui.INK, Typeface.NORMAL);
         row.addView(name, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
 
         TextView remove = Ui.text(this, "-", 28, Color.WHITE, Typeface.BOLD);
@@ -80,6 +94,7 @@ public class RemoveAccountActivity extends Activity {
                 .setNegativeButton("取消", null)
                 .setPositiveButton("移除", (dialog, which) -> {
                     if (store.hideAccount(account.name)) {
+                        AutoSaveManager.refreshWidgets(this);
                         Toast.makeText(this, "已移除支付路径", Toast.LENGTH_SHORT).show();
                         renderAccounts();
                     } else {

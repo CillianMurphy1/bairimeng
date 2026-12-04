@@ -16,7 +16,6 @@ import android.widget.ScrollView;
 import android.widget.Spinner;
 import android.widget.TextView;
 import android.widget.Toast;
-import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -36,6 +35,22 @@ public class BudgetActivity extends Activity {
         store = new TransactionStore(this);
         buildShell();
         render();
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        if (root != null) {
+            render();
+        }
+    }
+
+    @Override
+    protected void onDestroy() {
+        if (store != null) {
+            store.close();
+        }
+        super.onDestroy();
     }
 
     private void buildShell() {
@@ -138,8 +153,9 @@ public class BudgetActivity extends Activity {
         list.addView(Ui.text(this, "本月预算明细", 16, Ui.INK, Typeface.BOLD));
         list.addView(Ui.spacer(this, 8));
         boolean hasBudget = false;
+        long now = System.currentTimeMillis();
         for (Budget budget : store.budgets()) {
-            if (budget.startAt == range[0] && budget.endAt == range[1]) {
+            if (budget.startAt <= now && budget.endAt > now) {
                 hasBudget = true;
                 list.addView(budgetRow(budget, range));
             }
@@ -213,9 +229,13 @@ public class BudgetActivity extends Activity {
     }
 
     private void saveBudget() {
+        if (categorySpinner.getSelectedItem() == null) {
+            Toast.makeText(this, "请选择预算范围", Toast.LENGTH_SHORT).show();
+            return;
+        }
         Long cents = parseAmount(amountInput.getText().toString());
         if (cents == null || cents <= 0) {
-            Toast.makeText(this, "请输入正确预算金额", Toast.LENGTH_SHORT).show();
+            Toast.makeText(this, "请输入正确预算金额（最多两位小数）", Toast.LENGTH_SHORT).show();
             return;
         }
         store.saveMonthlyBudget(String.valueOf(categorySpinner.getSelectedItem()), cents);
@@ -224,7 +244,6 @@ public class BudgetActivity extends Activity {
     }
 
     private Long parseAmount(String value) {
-        try { return new BigDecimal(value.trim()).movePointRight(2).longValue(); }
-        catch (RuntimeException ignored) { return null; }
+        return TransactionStore.parseYuanToCents(value);
     }
 }

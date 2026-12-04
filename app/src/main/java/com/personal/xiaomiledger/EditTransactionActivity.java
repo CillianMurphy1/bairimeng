@@ -9,6 +9,7 @@ import android.graphics.Color;
 import android.graphics.Typeface;
 import android.os.Bundle;
 import android.os.Handler;
+import android.os.Looper;
 import android.text.InputType;
 import android.view.Gravity;
 import android.view.View;
@@ -23,7 +24,8 @@ import android.widget.ScrollView;
 import android.widget.Spinner;
 import android.widget.TextView;
 import android.widget.Toast;
-import java.math.BigDecimal;
+import java.util.ArrayList;
+import java.util.List;
 
 public class EditTransactionActivity extends Activity {
     private static final String EXTRA_TYPE = "type";
@@ -32,6 +34,7 @@ public class EditTransactionActivity extends Activity {
     private static final String EXTRA_MERCHANT = "merchant";
     private static final String EXTRA_RAW_TEXT = "raw_text";
     private static final String EXTRA_NOTIFICATION_KEY = "notification_key";
+    private static final String EXTRA_DEDUPE_KEY = "dedupe_key";
     private static final String EXTRA_OCCURRED_AT = "occurred_at";
     private static final String EXTRA_TITLE = "title";
     private static final String EXTRA_TRANSACTION_ID = "transaction_id";
@@ -48,8 +51,12 @@ public class EditTransactionActivity extends Activity {
     private Transaction editingTransaction;
     private Transaction deletedTransaction;
     private LinearLayout undoBar;
+    private Button saveButton;
     private Button deleteButton;
-    private Handler undoHandler = new Handler();
+    private String currentCategoryType = "expense";
+    private String desiredCategory = "";
+    private boolean goldCheckInitialized;
+    private final Handler undoHandler = new Handler(Looper.getMainLooper());
     private Runnable undoRunnable;
 
     static Intent intentForPayment(Context context, ParsedPayment payment) {
@@ -99,6 +106,17 @@ public class EditTransactionActivity extends Activity {
         intent.putExtra(EXTRA_AMOUNT_CENTS, amountCents);
         intent.putExtra(EXTRA_SOURCE_APP, log.sourceApp == null ? "" : log.sourceApp);
         intent.putExtra(EXTRA_RAW_TEXT, raw);
+        String dedupe = log.dedupeKey == null ? "" : log.dedupeKey.trim();
+        if (dedupe.length() > 0) {
+            intent.putExtra(EXTRA_DEDUPE_KEY, dedupe);
+            if (dedupe.startsWith("notify:") || dedupe.startsWith("access:")) {
+                intent.putExtra(EXTRA_NOTIFICATION_KEY, dedupe);
+            } else {
+                intent.putExtra(EXTRA_NOTIFICATION_KEY, "log:" + log.id);
+            }
+        } else if (log.id > 0) {
+            intent.putExtra(EXTRA_NOTIFICATION_KEY, "log:" + log.id);
+        }
         intent.putExtra(EXTRA_OCCURRED_AT, log.createdAt > 0 ? log.createdAt : System.currentTimeMillis());
         intent.putExtra(EXTRA_TITLE, "补录 / 修改识别消息");
         return intent;
@@ -113,9 +131,21 @@ public class EditTransactionActivity extends Activity {
         fillFromIntent();
     }
 
+    @Override
+    protected void onDestroy() {
+        if (undoRunnable != null) {
+            undoHandler.removeCallbacks(undoRunnable);
+            undoRunnable = null;
+        }
+        if (store != null) {
+            store.close();
+        }
+        super.onDestroy();
+    }
+
     private void buildUi() {
         ScrollView scrollView = new ScrollView(this);
-        scrollView.setBackgroundColor(Ui.PAPER);
+        scrollView.setBackgroundColor(Ui.pageBgColor(this));
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setPadding(Ui.dp(this, 20), Ui.statusBarHeight(this) + Ui.dp(this, 16), Ui.dp(this, 20), Ui.dp(this, 24));
@@ -142,7 +172,7 @@ public class EditTransactionActivity extends Activity {
         card.addView(label("类型"));
         card.addView(typeSpinner);
 
-        accountSpinner = spinner(store.accountNames().toArray(new String[0]));
+        accountSpinner = spinner(store.cashAccountNames(true).toArray(new String[0]));
         card.addView(label("扣款/入账账户"));
         card.addView(accountSpinner);
 
@@ -150,7 +180,7 @@ public class EditTransactionActivity extends Activity {
         syncGoldPoolCheck.setText("联动更新「黄金交易池」（浙商买卖金自动按整克增减，不扣手续费）");
         syncGoldPoolCheck.setTextSize(13);
         syncGoldPoolCheck.setTextColor(Ui.ACCENT);
-        syncGoldPoolCheck.setChecked(true);
+        syncGoldPoolCheck.setChecked(false);
         syncGoldPoolCheck.setVisibility(View.GONE);
         LinearLayout.LayoutParams checkLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -168,13 +198,16 @@ public class EditTransactionActivity extends Activity {
             }
         });
 
-        categorySpinner = spinner(categoryValues("expense"));
+        categorySpinner = spinner(categoryValues("expense", ""));
         card.addView(label("分类"));
         card.addView(categorySpinner);
         typeSpinner.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
             @Override
             public void onItemSelected(AdapterView<?> parent, android.view.View view, int position, long id) {
-                setCategoryOptions(position == 1 ? "income" : "expense");
+                String targetType = position == 1 ? "income" : "expense";
+                if (!targetType.equals(currentCategoryType)) {
+                    setCategoryOptions(targetType, "");
+                }
             }
 
             @Override
@@ -196,7 +229,7 @@ public class EditTransactionActivity extends Activity {
         card.addView(label("备注"));
         card.addView(noteInput);
 
-        Button saveButton = new Button(this);
+        saveButton = new Button(this);
         saveButton.setText("保存");
         saveButton.setTextColor(Color.WHITE);
         saveButton.setBackground(Ui.bg(this, Ui.ACCENT, 14));
@@ -298,22 +331,35 @@ public class EditTransactionActivity extends Activity {
             amountInput.setText(PaymentParser.formatMoney(amountCents));
         }
         String type = intent.getStringExtra(EXTRA_TYPE);
-        typeSpinner.setSelection("income".equals(type) ? 1 : 0);
-        setCategoryOptions("income".equals(type) ? "income" : "expense");
+        boolean isIncome = "income".equals(type) || "refund".equals(type);
         String sourceApp = intent.getStringExtra(EXTRA_SOURCE_APP);
         sourceInput.setText(sourceApp == null ? "" : sourceApp);
         String merchant = intent.getStringExtra(EXTRA_MERCHANT);
         merchantInput.setText(merchant == null ? "" : merchant);
         String rawText = intent.getStringExtra(EXTRA_RAW_TEXT);
         noteInput.setText(rawText == null ? "" : rawText);
+        String inferredCat = ClassificationRules.inferCategory(rawText, sourceApp, merchant, isIncome ? "income" : "expense");
+        desiredCategory = inferredCat == null ? "" : inferredCat;
+        setCategoryOptions(isIncome ? "income" : "expense", desiredCategory);
+        typeSpinner.setSelection(isIncome ? 1 : 0);
         String account = store.inferAccount(rawText, sourceApp);
         if ("未确认账户".equals(account)) {
             account = store.inferAccount(merchant, sourceApp);
         }
+        ensureSpinnerContains(accountSpinner, account);
         selectSpinner(accountSpinner, account);
-        selectSpinner(categorySpinner, ClassificationRules.inferCategory(rawText, sourceApp, merchant, "income".equals(type) ? "income" : "expense"));
+        syncGoldPoolCheck.setChecked(looksLikeGoldContext(rawText, sourceApp, merchant));
+        goldCheckInitialized = true;
         updateGoldPoolCheckVisibility();
         deleteButton.setVisibility(View.GONE);
+    }
+
+    private static boolean looksLikeGoldContext(String rawText, String sourceApp, String merchant) {
+        String text = (rawText == null ? "" : rawText) + " "
+                + (sourceApp == null ? "" : sourceApp) + " "
+                + (merchant == null ? "" : merchant);
+        return text.contains("黄金") || text.contains("买金") || text.contains("卖金")
+                || text.contains("购金") || text.contains("积存金") || text.contains("浙商黄金");
     }
 
     private void updateGoldPoolCheckVisibility() {
@@ -325,29 +371,64 @@ public class EditTransactionActivity extends Activity {
         String selectedAccount = String.valueOf(accountSpinner.getSelectedItem());
         boolean isZheshang = "浙商银行".equals(selectedAccount);
         syncGoldPoolCheck.setVisibility(isZheshang ? View.VISIBLE : View.GONE);
+        if (!goldCheckInitialized && isZheshang) {
+            syncGoldPoolCheck.setChecked(false);
+        }
     }
 
     private void fillFromTransaction(Transaction transaction) {
         amountInput.setText(PaymentParser.formatMoney(transaction.amountCents));
-        boolean income = "income".equals(transaction.type);
+        boolean income = "income".equals(transaction.type) || "refund".equals(transaction.type);
+        desiredCategory = transaction.category == null ? "" : transaction.category;
+        setCategoryOptions(income ? "income" : "expense", desiredCategory);
         typeSpinner.setSelection(income ? 1 : 0);
-        setCategoryOptions(income ? "income" : "expense");
         sourceInput.setText(transaction.sourceApp == null ? "" : transaction.sourceApp);
         merchantInput.setText(transaction.merchant == null ? "" : transaction.merchant);
         noteInput.setText(transaction.note == null ? "" : transaction.note);
+        ensureSpinnerContains(accountSpinner, transaction.accountName);
         selectSpinner(accountSpinner, transaction.accountName);
-        selectSpinner(categorySpinner, transaction.category);
+        selectSpinner(categorySpinner, desiredCategory);
         if ("transfer".equals(transaction.type)) {
             typeSpinner.setEnabled(false);
             accountSpinner.setEnabled(false);
+            categorySpinner.setEnabled(false);
+        } else if ("refund".equals(transaction.type)) {
+            typeSpinner.setEnabled(false);
+        } else if ("adjustment".equals(transaction.type)) {
+            typeSpinner.setEnabled(false);
+            accountSpinner.setEnabled(false);
+            categorySpinner.setEnabled(false);
+            amountInput.setEnabled(false);
+            deleteButton.setVisibility(View.GONE);
         }
         updateGoldPoolCheckVisibility();
     }
 
+    private void ensureSpinnerContains(Spinner spinner, String value) {
+        if (spinner == null || value == null || value.trim().isEmpty()) return;
+        for (int i = 0; i < spinner.getCount(); i++) {
+            if (value.equals(String.valueOf(spinner.getItemAtPosition(i)))) {
+                return;
+            }
+        }
+        List<String> items = new ArrayList<>();
+        for (int i = 0; i < spinner.getCount(); i++) {
+            items.add(String.valueOf(spinner.getItemAtPosition(i)));
+        }
+        items.add(value);
+        ArrayAdapter<String> adapter = new ArrayAdapter<>(this, android.R.layout.simple_spinner_item, items);
+        adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+        spinner.setAdapter(adapter);
+    }
+
     private void save() {
+        if (deletedTransaction != null) {
+            Toast.makeText(this, "账单已删除，如需恢复请点击撤销", Toast.LENGTH_SHORT).show();
+            return;
+        }
         Long cents = parseAmount(amountInput.getText().toString());
-        if (cents == null || cents <= 0) {
-            Toast.makeText(this, "请输入正确金额", Toast.LENGTH_SHORT).show();
+        if (cents == null || (cents <= 0 && (editingTransaction == null || !"adjustment".equals(editingTransaction.type)))) {
+            Toast.makeText(this, "请输入正确金额（最多两位小数）", Toast.LENGTH_SHORT).show();
             return;
         }
 
@@ -365,11 +446,14 @@ public class EditTransactionActivity extends Activity {
             long occurredAt = getIntent().getLongExtra(EXTRA_OCCURRED_AT, System.currentTimeMillis());
             String rawText = getIntent().getStringExtra(EXTRA_RAW_TEXT);
             String notifKey = getIntent().getStringExtra(EXTRA_NOTIFICATION_KEY);
+            String dedupeKey = getIntent().getStringExtra(EXTRA_DEDUPE_KEY);
+            String combinedText = (note.length() > 0 ? note : "") + " " + (rawText == null ? "" : rawText);
+            double explicitGrams = AutoSaveManager.extractExplicitGoldGrams(combinedText);
             TransactionStore.GoldTradeResult res = store.applyGoldTradeTransaction(
-                    "浙商银行", isBuy, cents, 0.0,
+                    "浙商银行", isBuy, cents, explicitGrams,
                     "手动确认",
                     note.length() > 0 ? note : rawText,
-                    notifKey, occurredAt, "");
+                    notifKey, occurredAt, dedupeKey == null ? "" : dedupeKey);
             if (!res.success) {
                 Toast.makeText(this, res.errorMessage + "（可取消勾选黄金联动后按普通账单保存）", Toast.LENGTH_LONG).show();
                 return;
@@ -379,7 +463,7 @@ public class EditTransactionActivity extends Activity {
                     sourceApp.length() > 0 ? sourceApp : "浙商银行",
                     note.length() > 0 ? note : rawText,
                     (res.duplicate ? "已合并黄金交易 " : (isBuy ? "手动确认买金 " : "手动确认卖金 ")) + gramLabel,
-                    cents, res.transactionId, "浙商银行", "");
+                    cents, res.transactionId, "浙商银行", dedupeKey == null ? "" : dedupeKey);
             AutoSaveManager.refreshWidgets(this);
             Toast.makeText(this, res.duplicate
                     ? "已合并同笔黄金交易，未重复扣款"
@@ -395,12 +479,23 @@ public class EditTransactionActivity extends Activity {
             transaction.accountName = editingTransaction.accountName;
             transaction.targetAccountName = editingTransaction.targetAccountName;
             transaction.category = editingTransaction.category;
+            transaction.amountCents = cents;
+        } else if (editingTransaction != null && "adjustment".equals(editingTransaction.type)) {
+            transaction.type = "adjustment";
+            transaction.accountName = editingTransaction.accountName;
+            transaction.category = editingTransaction.category;
+            transaction.amountCents = editingTransaction.amountCents;
+        } else if (editingTransaction != null && "refund".equals(editingTransaction.type)) {
+            transaction.type = "refund";
+            transaction.accountName = selectedAccount;
+            transaction.category = String.valueOf(categorySpinner.getSelectedItem());
+            transaction.amountCents = cents;
         } else {
             transaction.type = selectedType;
             transaction.accountName = selectedAccount;
             transaction.category = String.valueOf(categorySpinner.getSelectedItem());
+            transaction.amountCents = cents;
         }
-        transaction.amountCents = cents;
         transaction.sourceApp = sourceApp;
         transaction.merchant = merchantInput.getText().toString().trim();
         transaction.note = note;
@@ -413,6 +508,7 @@ public class EditTransactionActivity extends Activity {
 
         if (editingTransaction != null) {
             if (store.update(transaction)) {
+                store.learnFromEdit(transaction);
                 AutoSaveManager.refreshWidgets(this);
                 Toast.makeText(this, "已修改，账户余额与关联持仓已同步", Toast.LENGTH_SHORT).show();
             } else {
@@ -435,6 +531,7 @@ public class EditTransactionActivity extends Activity {
     }
 
     private void selectSpinner(Spinner spinner, String value) {
+        if (spinner == null || value == null) return;
         for (int i = 0; i < spinner.getCount(); i++) {
             if (value.equals(String.valueOf(spinner.getItemAtPosition(i)))) {
                 spinner.setSelection(i);
@@ -443,18 +540,28 @@ public class EditTransactionActivity extends Activity {
         }
     }
 
-    private void setCategoryOptions(String type) {
-        ArrayAdapter<String> adapter = new ArrayAdapter<>(this, android.R.layout.simple_spinner_item, categoryValues(type));
+    private void setCategoryOptions(String type, String preferred) {
+        currentCategoryType = type;
+        ArrayAdapter<String> adapter = new ArrayAdapter<>(this, android.R.layout.simple_spinner_item, categoryValues(type, preferred));
         adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
         categorySpinner.setAdapter(adapter);
+        if (preferred != null && preferred.length() > 0) {
+            selectSpinner(categorySpinner, preferred);
+        }
     }
 
-    private String[] categoryValues(String type) {
-        java.util.List<String> values = store.categoryNames(type);
+    private String[] categoryValues(String type, String extraIfMissing) {
+        List<String> values = new ArrayList<>(store.categoryNames(type));
         if (values.isEmpty()) {
-            return "income".equals(type)
+            String[] defaults = "income".equals(type)
                     ? new String[]{"工资", "生活费", "收红包", "外快", "股票基金", "其它"}
                     : new String[]{"三餐", "零食", "衣服", "交通", "旅行", "日用品", "医疗", "娱乐", "其它"};
+            for (String item : defaults) {
+                values.add(item);
+            }
+        }
+        if (extraIfMissing != null && extraIfMissing.length() > 0 && !values.contains(extraIfMissing)) {
+            values.add(extraIfMissing);
         }
         return values.toArray(new String[0]);
     }
@@ -475,13 +582,17 @@ public class EditTransactionActivity extends Activity {
             Toast.makeText(this, "删除失败", Toast.LENGTH_SHORT).show();
             return;
         }
+        AutoSaveManager.refreshWidgets(this);
+        saveButton.setEnabled(false);
+        saveButton.setAlpha(0.5f);
         deleteButton.setVisibility(View.GONE);
         undoBar.setVisibility(View.VISIBLE);
         Toast.makeText(this, "已删除", Toast.LENGTH_SHORT).show();
         if (undoRunnable != null) undoHandler.removeCallbacks(undoRunnable);
         undoRunnable = () -> {
-            undoBar.setVisibility(View.GONE);
-            deleteButton.setVisibility(View.VISIBLE);
+            if (!isFinishing() && !isDestroyed()) {
+                finish();
+            }
         };
         undoHandler.postDelayed(undoRunnable, 5000);
     }
@@ -492,19 +603,22 @@ public class EditTransactionActivity extends Activity {
         if (newId != -1) {
             editingTransaction = store.transactionById(newId);
             deletedTransaction = null;
+            AutoSaveManager.refreshWidgets(this);
+            saveButton.setEnabled(true);
+            saveButton.setAlpha(1.0f);
+            undoBar.setVisibility(View.GONE);
+            deleteButton.setVisibility(View.VISIBLE);
+            if (undoRunnable != null) {
+                undoHandler.removeCallbacks(undoRunnable);
+                undoRunnable = null;
+            }
             Toast.makeText(this, "已撤销", Toast.LENGTH_SHORT).show();
+        } else {
+            Toast.makeText(this, "撤销失败", Toast.LENGTH_SHORT).show();
         }
-        undoBar.setVisibility(View.GONE);
-        deleteButton.setVisibility(View.VISIBLE);
-        if (undoRunnable != null) undoHandler.removeCallbacks(undoRunnable);
     }
 
     private Long parseAmount(String value) {
-        try {
-            BigDecimal yuan = new BigDecimal(value.trim());
-            return yuan.movePointRight(2).longValue();
-        } catch (RuntimeException ignored) {
-            return null;
-        }
+        return TransactionStore.parseYuanToCents(value);
     }
 }

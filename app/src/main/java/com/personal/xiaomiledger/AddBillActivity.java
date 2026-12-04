@@ -1,9 +1,9 @@
 package com.personal.xiaomiledger;
 
 import android.app.Activity;
+import android.app.DatePickerDialog;
 import android.graphics.Color;
 import android.graphics.Typeface;
-import android.os.Build;
 import android.os.Bundle;
 import android.view.Gravity;
 import android.view.View;
@@ -13,29 +13,49 @@ import android.widget.Button;
 import android.widget.EditText;
 import android.widget.GridLayout;
 import android.widget.LinearLayout;
+import android.widget.ScrollView;
 import android.widget.Spinner;
 import android.widget.TextView;
 import android.widget.Toast;
-import java.math.BigDecimal;
+import java.text.SimpleDateFormat;
 import java.util.ArrayList;
+import java.util.Calendar;
+import java.util.Date;
 import java.util.List;
+import java.util.Locale;
 
 public class AddBillActivity extends Activity {
+    private static final String STATE_TYPE = "state_type";
+    private static final String STATE_CATEGORY = "state_category";
+    private static final String STATE_AMOUNT = "state_amount";
+    private static final String STATE_NOTE = "state_note";
+    private static final String STATE_DATE = "state_date";
+    private static final String STATE_ACCOUNT = "state_account";
+    private static final String STATE_FROM_ACCOUNT = "state_from_account";
+    private static final String STATE_TO_ACCOUNT = "state_to_account";
+
     private final String[] expenseCategories = {"三餐", "零食", "衣服", "交通", "旅行", "孩子", "宠物", "话费网费", "烟酒", "学习", "日用品", "住房", "美妆", "医疗", "发红包", "汽车/加油", "娱乐", "请客送礼", "电器数码", "运动", "其它", "水电煤"};
     private final String[] incomeCategories = {"工资", "生活费", "收红包", "外快", "股票基金", "其它"};
     private TransactionStore store;
     private LinearLayout root;
+    private ScrollView categoryScroll;
     private LinearLayout categoryArea;
+    private ScrollView transferScroll;
     private LinearLayout transferArea;
     private TextView amountView;
     private EditText noteInput;
     private Spinner accountSpinner;
+    private TextView dateChip;
     private Spinner fromSpinner;
     private Spinner toSpinner;
     private Button saveKeyButton;
     private String type = "expense";
     private String category = "三餐";
     private String amountText = "0";
+    private long selectedDateMillis = 0L;
+    private String savedAccountName = "";
+    private String savedFromAccount = "";
+    private String savedToAccount = "";
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -47,23 +67,64 @@ public class AddBillActivity extends Activity {
             type = initialMode;
             category = defaultCategory(type);
         }
+        if (savedInstanceState != null) {
+            type = savedInstanceState.getString(STATE_TYPE, type);
+            category = savedInstanceState.getString(STATE_CATEGORY, category);
+            amountText = savedInstanceState.getString(STATE_AMOUNT, "0");
+            selectedDateMillis = savedInstanceState.getLong(STATE_DATE, 0L);
+            savedAccountName = savedInstanceState.getString(STATE_ACCOUNT, "");
+            savedFromAccount = savedInstanceState.getString(STATE_FROM_ACCOUNT, "");
+            savedToAccount = savedInstanceState.getString(STATE_TO_ACCOUNT, "");
+        }
         buildUi();
+        if (savedInstanceState != null) {
+            String savedNote = savedInstanceState.getString(STATE_NOTE, "");
+            if (savedNote != null && savedNote.length() > 0) {
+                noteInput.setText(savedNote);
+            }
+            selectSpinnerValue(accountSpinner, savedAccountName);
+        }
         renderMode();
+    }
+
+    @Override
+    protected void onSaveInstanceState(Bundle outState) {
+        super.onSaveInstanceState(outState);
+        outState.putString(STATE_TYPE, type);
+        outState.putString(STATE_CATEGORY, category);
+        outState.putString(STATE_AMOUNT, amountText);
+        outState.putString(STATE_NOTE, noteInput == null ? "" : noteInput.getText().toString());
+        outState.putLong(STATE_DATE, selectedDateMillis);
+        if (accountSpinner != null && accountSpinner.getSelectedItem() != null) {
+            outState.putString(STATE_ACCOUNT, String.valueOf(accountSpinner.getSelectedItem()));
+        }
+        if (fromSpinner != null && fromSpinner.getSelectedItem() != null) {
+            outState.putString(STATE_FROM_ACCOUNT, String.valueOf(fromSpinner.getSelectedItem()));
+        }
+        if (toSpinner != null && toSpinner.getSelectedItem() != null) {
+            outState.putString(STATE_TO_ACCOUNT, String.valueOf(toSpinner.getSelectedItem()));
+        }
+    }
+
+    @Override
+    protected void onDestroy() {
+        if (store != null) {
+            store.close();
+        }
+        super.onDestroy();
     }
 
     private void buildUi() {
         root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setBackgroundColor(Ui.PAPER);
+        root.setBackgroundColor(Ui.pageBgColor(this));
         setContentView(root);
 
         // ── top bar ──
         LinearLayout top = Ui.row(this);
         top.setBackgroundColor(Color.WHITE);
         top.setPadding(Ui.dp(this, 12), Ui.statusBarHeight(this) + Ui.dp(this, 6), Ui.dp(this, 12), Ui.dp(this, 8));
-        if (Build.VERSION.SDK_INT >= 21) {
-            top.setElevation(Ui.dp(this, 1));
-        }
+        top.setElevation(Ui.dp(this, 1));
 
         TextView close = Ui.text(this, "×", 32, Ui.MUTED, Typeface.NORMAL);
         close.setGravity(Gravity.CENTER);
@@ -76,16 +137,22 @@ public class AddBillActivity extends Activity {
 
         root.addView(top);
 
-        // ── category / transfer area ──
+        // ── scrollable category / transfer areas ──
+        categoryScroll = new ScrollView(this);
+        categoryScroll.setOverScrollMode(View.OVER_SCROLL_NEVER);
         categoryArea = new LinearLayout(this);
         categoryArea.setOrientation(LinearLayout.VERTICAL);
-        categoryArea.setPadding(Ui.dp(this, 18), Ui.dp(this, 14), Ui.dp(this, 18), 0);
-        root.addView(categoryArea, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
+        categoryArea.setPadding(Ui.dp(this, 14), Ui.dp(this, 12), Ui.dp(this, 14), Ui.dp(this, 12));
+        categoryScroll.addView(categoryArea);
+        root.addView(categoryScroll, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
 
+        transferScroll = new ScrollView(this);
+        transferScroll.setOverScrollMode(View.OVER_SCROLL_NEVER);
         transferArea = new LinearLayout(this);
         transferArea.setOrientation(LinearLayout.VERTICAL);
-        transferArea.setPadding(Ui.dp(this, 18), Ui.dp(this, 200), Ui.dp(this, 18), 0);
-        root.addView(transferArea, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
+        transferArea.setPadding(Ui.dp(this, 18), Ui.dp(this, 24), Ui.dp(this, 18), Ui.dp(this, 16));
+        transferScroll.addView(transferArea);
+        root.addView(transferScroll, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
 
         // ── bottom panel ──
         LinearLayout bottom = new LinearLayout(this);
@@ -93,9 +160,7 @@ public class AddBillActivity extends Activity {
         bottom.setBackgroundColor(Color.WHITE);
         bottom.setPadding(Ui.dp(this, 18), Ui.dp(this, 10), Ui.dp(this, 18), Ui.dp(this, 12));
         Ui.applyBottomNavInset(bottom, 12);
-        if (Build.VERSION.SDK_INT >= 21) {
-            bottom.setElevation(Ui.dp(this, 4));
-        }
+        bottom.setElevation(Ui.dp(this, 4));
         root.addView(bottom);
 
         // amount + note row
@@ -109,7 +174,7 @@ public class AddBillActivity extends Activity {
         noteInput.setBackgroundColor(Color.TRANSPARENT);
         amountRow.addView(noteInput, new LinearLayout.LayoutParams(0, Ui.dp(this, 48), 1));
 
-        amountView = Ui.text(this, "0.0", 30, Ui.WARNING, Typeface.NORMAL);
+        amountView = Ui.text(this, "0.00", 28, Ui.WARNING, Typeface.BOLD);
         amountView.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
         amountRow.addView(amountView);
         bottom.addView(amountRow);
@@ -117,11 +182,20 @@ public class AddBillActivity extends Activity {
         // chips row
         LinearLayout chips = Ui.row(this);
         chips.setPadding(0, Ui.dp(this, 6), 0, Ui.dp(this, 6));
-        accountSpinner = spinner(store.accountNames());
+        accountSpinner = spinner(store.cashAccountNames(true));
         chips.addView(accountSpinner, new LinearLayout.LayoutParams(0, Ui.dp(this, 42), 1));
-        chips.addView(chipBtn("日期"), new LinearLayout.LayoutParams(0, Ui.dp(this, 42), 1));
-        chips.addView(chipBtn("图片"), new LinearLayout.LayoutParams(0, Ui.dp(this, 42), 1));
+        dateChip = chipBtn("今天");
+        dateChip.setOnClickListener(v -> showDatePicker());
+        chips.addView(dateChip, new LinearLayout.LayoutParams(0, Ui.dp(this, 42), 1));
+        TextView clearChip = chipBtn("清零");
+        clearChip.setOnClickListener(v -> {
+            amountText = "0";
+            noteInput.setText("");
+            refreshAmount();
+        });
+        chips.addView(clearChip, new LinearLayout.LayoutParams(0, Ui.dp(this, 42), 1));
         bottom.addView(chips);
+        refreshDateChip();
 
         // keypad
         GridLayout keypad = new GridLayout(this);
@@ -150,11 +224,40 @@ public class AddBillActivity extends Activity {
         int color = "income".equals(type) ? Ui.SUCCESS : ("transfer".equals(type) ? Ui.TRANSFER : Ui.WARNING);
         amountView.setTextColor(color);
         if (saveKeyButton != null) applySaveColor(saveKeyButton);
-        categoryArea.setVisibility("transfer".equals(type) ? View.GONE : View.VISIBLE);
-        transferArea.setVisibility("transfer".equals(type) ? View.VISIBLE : View.GONE);
+        boolean isTransfer = "transfer".equals(type);
+        categoryScroll.setVisibility(isTransfer ? View.GONE : View.VISIBLE);
+        transferScroll.setVisibility(isTransfer ? View.VISIBLE : View.GONE);
+        accountSpinner.setVisibility(isTransfer ? View.GONE : View.VISIBLE);
         renderCategories();
         renderTransfer();
         refreshAmount();
+    }
+
+    private void showDatePicker() {
+        Calendar cal = Calendar.getInstance();
+        if (selectedDateMillis > 0) {
+            cal.setTimeInMillis(selectedDateMillis);
+        }
+        new DatePickerDialog(this, (view, year, month, dayOfMonth) -> {
+            Calendar chosen = Calendar.getInstance();
+            chosen.set(Calendar.YEAR, year);
+            chosen.set(Calendar.MONTH, month);
+            chosen.set(Calendar.DAY_OF_MONTH, dayOfMonth);
+            selectedDateMillis = chosen.getTimeInMillis();
+            refreshDateChip();
+        }, cal.get(Calendar.YEAR), cal.get(Calendar.MONTH), cal.get(Calendar.DAY_OF_MONTH)).show();
+    }
+
+    private void refreshDateChip() {
+        if (dateChip == null) return;
+        if (selectedDateMillis <= 0) {
+            dateChip.setText("今天");
+            dateChip.setTextColor(Ui.INK_SUB);
+            return;
+        }
+        SimpleDateFormat fmt = new SimpleDateFormat("M月d日", Locale.CHINA);
+        dateChip.setText(fmt.format(new Date(selectedDateMillis)));
+        dateChip.setTextColor(Ui.ACCENT);
     }
 
     private void refreshTabs(ViewGroup parent) {
@@ -200,33 +303,54 @@ public class AddBillActivity extends Activity {
         TextView icon = Ui.text(this, iconFor(name), 22, selColor, Typeface.BOLD);
         icon.setGravity(Gravity.CENTER);
         icon.setBackground(Ui.bg(this, selBg, 10));
-        cell.addView(icon, new LinearLayout.LayoutParams(Ui.dp(this, 50), Ui.dp(this, 50)));
+        cell.addView(icon, new LinearLayout.LayoutParams(Ui.dp(this, 48), Ui.dp(this, 48)));
 
-        TextView label = Ui.text(this, name, 13, selected ? accent : Ui.INK, selected ? Typeface.BOLD : Typeface.NORMAL);
+        TextView label = Ui.text(this, name, 12, selected ? accent : Ui.INK, selected ? Typeface.BOLD : Typeface.NORMAL);
         label.setGravity(Gravity.CENTER);
+        label.setSingleLine(true);
         cell.addView(label);
 
         GridLayout.LayoutParams lp = new GridLayout.LayoutParams();
-        lp.width = getResources().getDisplayMetrics().widthPixels / 5 - Ui.dp(this, 8);
-        lp.height = Ui.dp(this, 82);
+        lp.width = (getResources().getDisplayMetrics().widthPixels - Ui.dp(this, 28)) / 5;
+        lp.height = Ui.dp(this, 78);
         cell.setLayoutParams(lp);
         return cell;
     }
 
     private void renderTransfer() {
+        if (fromSpinner != null && fromSpinner.getSelectedItem() != null) {
+            savedFromAccount = String.valueOf(fromSpinner.getSelectedItem());
+        }
+        if (toSpinner != null && toSpinner.getSelectedItem() != null) {
+            savedToAccount = String.valueOf(toSpinner.getSelectedItem());
+        }
         transferArea.removeAllViews();
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
         box.setBackground(Ui.strokeBg(this, Color.WHITE, 12, Ui.LINE));
         box.setPadding(Ui.dp(this, 16), Ui.dp(this, 8), Ui.dp(this, 16), Ui.dp(this, 8));
-        List<String> names = new ArrayList<>(store.accountNames());
-        names.remove("未确认账户");
+        List<String> names = store.cashAccountNames(false);
         fromSpinner = spinner(names);
         toSpinner = spinner(names);
+        if (names.size() >= 2) {
+            toSpinner.setSelection(1);
+        }
+        selectSpinnerValue(fromSpinner, savedFromAccount);
+        selectSpinnerValue(toSpinner, savedToAccount);
         box.addView(labelWithSpinner("转出账户", fromSpinner));
         box.addView(Ui.line(this));
         box.addView(labelWithSpinner("转入账户", toSpinner));
         transferArea.addView(box);
+    }
+
+    private void selectSpinnerValue(Spinner spinner, String value) {
+        if (spinner == null || value == null || value.isEmpty()) return;
+        for (int i = 0; i < spinner.getCount(); i++) {
+            if (value.equals(String.valueOf(spinner.getItemAtPosition(i)))) {
+                spinner.setSelection(i);
+                return;
+            }
+        }
     }
 
     private LinearLayout labelWithSpinner(String label, Spinner spinner) {
@@ -307,76 +431,148 @@ public class AddBillActivity extends Activity {
 
     private void handleKey(String key) {
         if ("保存".equals(key)) {
-            save();
+            save(true);
+        } else if ("再记".equals(key)) {
+            save(false);
         } else if ("⌫".equals(key)) {
             amountText = amountText.length() <= 1 ? "0" : amountText.substring(0, amountText.length() - 1);
             refreshAmount();
-        } else if ("再记".equals(key)) {
-            amountText = "0";
-            noteInput.setText("");
-            refreshAmount();
         } else if ("+".equals(key)) {
-            return;
-        } else {
-            if ("0".equals(amountText) && !".".equals(key) && !"00".equals(key)) {
-                amountText = key;
-            } else if ("00".equals(key) && "0".equals(amountText)) {
+            if (amountText.endsWith("+") || amountText.endsWith(".")) {
                 return;
-            } else if (".".equals(key) && amountText.contains(".")) {
-                return;
-            } else {
-                amountText += key;
             }
+            if (amountText.contains("+")) {
+                Long sum = evaluateAmountCents(amountText);
+                if (sum != null && sum > 0) {
+                    amountText = formatInputCents(sum) + "+";
+                }
+            } else if (!"0".equals(amountText)) {
+                amountText += "+";
+            }
+            refreshAmount();
+        } else {
+            int plusIdx = amountText.lastIndexOf('+');
+            String prefix = plusIdx >= 0 ? amountText.substring(0, plusIdx + 1) : "";
+            String current = plusIdx >= 0 ? amountText.substring(plusIdx + 1) : amountText;
+
+            if (".".equals(key)) {
+                if (current.contains(".")) return;
+                current = current.isEmpty() ? "0." : current + ".";
+            } else if ("00".equals(key)) {
+                if (current.isEmpty() || "0".equals(current)) return;
+                if (current.contains(".")) {
+                    int dec = current.length() - current.indexOf('.') - 1;
+                    if (dec >= 2) return;
+                    current += dec == 1 ? "0" : "00";
+                } else {
+                    if (current.length() + 2 > 10) return;
+                    current += "00";
+                }
+            } else {
+                if (current.contains(".")) {
+                    int dec = current.length() - current.indexOf('.') - 1;
+                    if (dec >= 2) return;
+                    current += key;
+                } else if ("0".equals(current)) {
+                    current = key;
+                } else {
+                    if (current.length() >= 10) return;
+                    current += key;
+                }
+            }
+            amountText = prefix + current;
             refreshAmount();
         }
     }
 
-    private void refreshAmount() {
-        amountView.setText(amountText.contains(".") ? amountText : amountText + ".0");
+    private String formatInputCents(long cents) {
+        if (cents % 100 == 0) {
+            return String.valueOf(cents / 100);
+        }
+        return PaymentParser.formatMoney(cents);
     }
 
-    private void save() {
-        Long cents = parseAmount(amountText);
+    private void refreshAmount() {
+        amountView.setText(amountText.contains(".") || amountText.contains("+") ? amountText : amountText + ".0");
+    }
+
+    private void save(boolean finishAfterSave) {
+        Long cents = evaluateAmountCents(amountText);
         if (cents == null || cents <= 0) {
             Toast.makeText(this, "请输入正确金额", Toast.LENGTH_SHORT).show();
             return;
         }
         String note = noteInput.getText().toString().trim();
+        long occurredAt = selectedDateMillis > 0 ? selectedDateMillis : System.currentTimeMillis();
         long result;
         if ("transfer".equals(type)) {
-            result = store.transfer(String.valueOf(fromSpinner.getSelectedItem()), String.valueOf(toSpinner.getSelectedItem()), cents, note);
+            if (fromSpinner.getSelectedItem() == null || toSpinner.getSelectedItem() == null) {
+                Toast.makeText(this, "请先添加至少两个资金账户", Toast.LENGTH_SHORT).show();
+                return;
+            }
+            String from = String.valueOf(fromSpinner.getSelectedItem());
+            String to = String.valueOf(toSpinner.getSelectedItem());
+            if (from.equals(to)) {
+                Toast.makeText(this, "转出账户和转入账户不能相同", Toast.LENGTH_SHORT).show();
+                return;
+            }
+            result = store.transfer(from, to, cents, note, occurredAt);
         } else {
             Transaction tx = new Transaction();
             tx.type = type;
             tx.amountCents = cents;
             tx.sourceApp = "手动";
-            tx.accountName = String.valueOf(accountSpinner.getSelectedItem());
+            tx.accountName = accountSpinner.getSelectedItem() == null
+                    ? "未确认账户" : String.valueOf(accountSpinner.getSelectedItem());
             tx.category = category;
             tx.merchant = category;
             tx.note = note;
             tx.rawText = "";
-            tx.notificationKey = "manual:" + System.currentTimeMillis();
-            tx.occurredAt = System.currentTimeMillis();
+            tx.notificationKey = TransactionStore.uniqueKey("manual");
+            tx.occurredAt = occurredAt;
             tx.createdAt = System.currentTimeMillis();
             result = store.insert(tx);
         }
         if (result == -1) {
             Toast.makeText(this, "保存失败，请检查账户", Toast.LENGTH_SHORT).show();
         } else {
-            Toast.makeText(this, "已保存", Toast.LENGTH_SHORT).show();
-            finish();
+            AutoSaveManager.refreshWidgets(this);
+            if (finishAfterSave) {
+                Toast.makeText(this, "已保存", Toast.LENGTH_SHORT).show();
+                finish();
+            } else {
+                amountText = "0";
+                noteInput.setText("");
+                refreshAmount();
+                Toast.makeText(this, "已保存，继续记下一笔", Toast.LENGTH_SHORT).show();
+            }
         }
     }
 
-    private Long parseAmount(String value) {
-        try {
-            return new BigDecimal(value.trim()).movePointRight(2).longValue();
-        } catch (RuntimeException ignored) {
-            return null;
+    private Long evaluateAmountCents(String expr) {
+        if (expr == null) return null;
+        String trimmed = expr.trim();
+        if (trimmed.endsWith("+")) {
+            trimmed = trimmed.substring(0, trimmed.length() - 1);
         }
+        if (trimmed.isEmpty()) return null;
+        String[] parts = trimmed.split("\\+");
+        long total = 0L;
+        for (String part : parts) {
+            String clean = part.trim();
+            if (clean.endsWith(".")) {
+                clean = clean.substring(0, clean.length() - 1);
+            }
+            Long c = TransactionStore.parseYuanToCents(clean);
+            if (c == null || c < 0) return null;
+            total += c;
+            if (total > 100_000_000_000L) return null;
+        }
+        return total;
     }
 
     private String iconFor(String value) {
+        if (value == null || value.isEmpty()) return "🗂️";
         if (value.contains("三餐") || value.contains("餐")) return "🍚";
         if (value.contains("零食")) return "🍪";
         if (value.contains("衣服") || value.contains("美妆")) return "👗";

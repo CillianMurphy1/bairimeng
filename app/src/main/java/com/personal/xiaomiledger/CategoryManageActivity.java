@@ -32,12 +32,21 @@ public class CategoryManageActivity extends Activity {
         render();
     }
 
+    @Override
+    protected void onDestroy() {
+        if (store != null) {
+            store.close();
+        }
+        super.onDestroy();
+    }
+
     private void buildShell() {
         ScrollView scroll = new ScrollView(this);
-        scroll.setBackgroundColor(Ui.PAPER);
+        scroll.setBackgroundColor(Ui.pageBgColor(this));
         root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setPadding(Ui.dp(this, 18), Ui.statusBarHeight(this) + Ui.dp(this, 12), Ui.dp(this, 18), Ui.dp(this, 30));
+        Ui.applyBottomNavInset(root, 30);
         scroll.addView(root);
         setContentView(scroll);
     }
@@ -107,12 +116,14 @@ public class CategoryManageActivity extends Activity {
     }
 
     private TextView categoryChip(String name) {
-        TextView chip = Ui.text(this, name, 16, Ui.INK, Typeface.BOLD);
+        TextView chip = Ui.text(this, name, 15, Ui.INK, Typeface.BOLD);
         chip.setGravity(Gravity.CENTER);
+        chip.setSingleLine(true);
         chip.setBackground(Ui.bg(this, Ui.CHIP_BG, 999));
         GridLayout.LayoutParams lp = new GridLayout.LayoutParams();
-        lp.width = (getResources().getDisplayMetrics().widthPixels - Ui.dp(this, 70)) / 3;
+        lp.width = 0;
         lp.height = Ui.dp(this, 44);
+        lp.columnSpec = GridLayout.spec(GridLayout.UNDEFINED, 1f);
         lp.setMargins(Ui.dp(this, 3), Ui.dp(this, 4), Ui.dp(this, 3), Ui.dp(this, 4));
         chip.setLayoutParams(lp);
         return chip;

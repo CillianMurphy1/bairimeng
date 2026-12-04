@@ -327,6 +327,7 @@ final class Ui {
             case "外快": return "✨";
             case "股票基金": return "📈";
             case "转账": return "⇄";
+            case "退款": return "↩️";
             case "平账": return "⚖️";
             default: return "🏷️";
         }
@@ -349,7 +350,7 @@ final class Ui {
                 return Color.rgb(220, 252, 231); // mint green
             case "学习": case "电器数码":
                 return Color.rgb(237, 233, 254); // lavender
-            case "工资": case "生活费": case "收红包": case "外快": case "股票基金":
+            case "工资": case "生活费": case "收红包": case "外快": case "股票基金": case "退款":
                 return INCOME_BG;
             case "发红包": case "请客送礼":
                 return EXPENSE_BG;

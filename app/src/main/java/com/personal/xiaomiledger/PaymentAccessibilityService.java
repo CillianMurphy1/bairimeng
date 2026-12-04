@@ -27,6 +27,7 @@ import java.util.regex.Pattern;
 public class PaymentAccessibilityService extends AccessibilityService {
     private static final Set<String> TARGET_PACKAGES = new HashSet<>(Arrays.asList(
             "com.tencent.mm", "com.eg.android.AlipayGphone", "com.taobao.taobao"));
+    private static final Pattern ORDER_REF_PATTERN = Pattern.compile("(?:交易单号|订单号|商户单号)[:：\\s]*([a-zA-Z0-9-]{4,})");
     private static volatile PaymentAccessibilityService activeService;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private WindowManager windowManager;
@@ -37,6 +38,7 @@ public class PaymentAccessibilityService extends AccessibilityService {
     private String lastResultRaw = "";
     private String lastDeliveryKey = "";
     private String lastOrderReference = "";
+    private String lastContextRaw = "";
     private final Runnable overlayTimeout = this::removeOverlayNow;
 
     @Override
@@ -61,9 +63,13 @@ public class PaymentAccessibilityService extends AccessibilityService {
         long now = System.currentTimeMillis();
         if (!looksLikePaymentResult(pkg, raw)) {
             if (pkg.equals(lastResultPackage)) lastResultIdentity = "";
-            PaymentContextStore.rememberIfUseful(this, pkg, raw, now);
+            if (!raw.equals(lastContextRaw)) {
+                lastContextRaw = raw;
+                PaymentContextStore.rememberIfUseful(this, pkg, raw, now);
+            }
             return;
         }
+        lastContextRaw = "";
         ParsedPayment payment = PaymentParser.parseRawText(pkg, raw, now);
         if (payment == null) return;
         payment = PaymentContextStore.enrichBankPayment(this, payment);
@@ -84,8 +90,11 @@ public class PaymentAccessibilityService extends AccessibilityService {
         lastResultRaw = payment.rawText;
         try (TransactionStore store = new TransactionStore(this)) {
             if (AutoSaveManager.tryAutoSave(this, store, payment)) return;
+            if (RecentPaymentGate.wasReminded(this, payment)) return;
+            RecentPaymentGate.markReminded(this, payment);
             store.logAutoRecord("recognized", payment.sourceApp, payment.rawText,
-                    "金额或账户待补全", payment.amountCents);
+                    "金额或账户待补全", payment.amountCents, 0L, "",
+                    payment.notificationKey == null ? "" : payment.notificationKey);
             NotificationHelper.showPending(this, payment);
         } catch (RuntimeException ignored) {
             lastResultIdentity = ""; // A failed write may be retried by the next event.
@@ -118,7 +127,7 @@ public class PaymentAccessibilityService extends AccessibilityService {
         try (TransactionStore store = new TransactionStore(this)) {
             Transaction tx = store.transactionById(transactionId);
             if (tx == null || tx.confirmStatus != Transaction.CONFIRM_PENDING) return;
-            List<SmartPurposePredictor.PurposeSuggestion> suggestions = SmartPurposePredictor.predict(store, tx);
+            List<SmartPurposePredictor.PurposeSuggestion> suggestions = SmartPurposePredictor.predict(this, store, tx);
             removeOverlayNow();
             if (windowManager == null) windowManager = (WindowManager) getSystemService(WINDOW_SERVICE);
             if (windowManager == null) return;
@@ -148,7 +157,7 @@ public class PaymentAccessibilityService extends AccessibilityService {
         shell.addView(card, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         TextView title = Ui.text(this, "已自动入账 · 确认用途", 15, Ui.MUTED, Typeface.BOLD);
         card.addView(title);
-        String verb = "income".equals(tx.type) ? "+" : "−";
+        String verb = ("income".equals(tx.type) || "refund".equals(tx.type)) ? "+" : "−";
         TextView amount = Ui.text(this, verb + " ¥" + PaymentParser.formatMoney(tx.amountCents), 30, Ui.INK, Typeface.BOLD);
         amount.setPadding(0, dp(8), 0, dp(4));
         card.addView(amount);
@@ -234,6 +243,13 @@ public class PaymentAccessibilityService extends AccessibilityService {
     public void onInterrupt() { mainHandler.post(this::removeOverlayNow); }
 
     @Override
+    public boolean onUnbind(Intent intent) {
+        if (activeService == this) activeService = null;
+        mainHandler.post(this::removeOverlayNow);
+        return super.onUnbind(intent);
+    }
+
+    @Override
     public void onDestroy() {
         if (activeService == this) activeService = null;
         mainHandler.removeCallbacksAndMessages(null);
@@ -254,7 +270,7 @@ public class PaymentAccessibilityService extends AccessibilityService {
     }
 
     private static String orderReference(String raw) {
-        Matcher matcher = Pattern.compile("(?:交易单号|订单号|商户单号)[:：\\s]*([a-zA-Z0-9-]{4,})").matcher(raw);
+        Matcher matcher = ORDER_REF_PATTERN.matcher(raw);
         return matcher.find() ? matcher.group(1) : "";
     }
 
