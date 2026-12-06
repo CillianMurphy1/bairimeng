@@ -106,6 +106,15 @@ final class NotificationHelper {
         try { manager.notify(notifyId, builder.build()); } catch (RuntimeException ignored) {}
     }
 
+    static void cancelPending(Context context, String notificationKey) {
+        if (context == null || notificationKey == null || notificationKey.isEmpty()) return;
+        NotificationManager manager = (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
+        if (manager == null) return;
+        try {
+            manager.cancel(notificationKey.hashCode());
+        } catch (RuntimeException ignored) {}
+    }
+
     static void showAutoSaved(Context context, Transaction transaction) {
         showAutoSaved(context, transaction, null);
     }

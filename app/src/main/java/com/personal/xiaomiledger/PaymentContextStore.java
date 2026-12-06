@@ -6,127 +6,340 @@ import android.content.SharedPreferences;
 /** Independent wallet contexts, always timestamped with wall clock at observation time. */
 final class PaymentContextStore {
     private static final String PREFS = "payment_context_v2";
-    private static final long MAX_AGE_MS = 90000L;
+    private static final long MAX_AGE_MS = 180000L;
+    private static final long PREVIEW_WALLET_MAX_AGE_MS = 30000L;
+    private static final long ZERO_AMOUNT_BANK_WINDOW_MS = 15000L;
+    private static final long ONLINE_BANK_FALLBACK_WINDOW_MS = 25000L;
 
     private PaymentContextStore() {}
 
-    static void rememberIfUseful(Context context, String packageName, String rawText, long occurredAt) {
+    static synchronized void rememberIfUseful(Context context, String packageName, String rawText, long occurredAt) {
+        rememberIfUseful(context, packageName, rawText, occurredAt, false);
+    }
+
+    static synchronized void rememberIfUseful(Context context, String packageName, String rawText,
+                                              long occurredAt, boolean fromResult) {
         String platform = platform(packageName);
         if (platform.isEmpty() || rawText == null || rawText.isEmpty()) return;
         String raw = rawText.replaceAll("\\s+", " ").trim();
-        if (!containsAny(raw, "支付", "付款", "收款", "到账", "退款", "红包")) return;
+        SharedPreferences prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
         long now = System.currentTimeMillis();
-        ParsedPayment parsed = PaymentParser.parseRawText(packageName, raw, now);
-        if (parsed == null || parsed.amountCents <= 0) return;
+
+        // 当用户打开“选择/更换支付方式”列表页时，屏幕上同时展示零钱与多张银行卡，
+        // 必须立刻作废之前缓存的预览账户（避免默认“零钱”污染后续切卡后的成功页）。
+        if (!fromResult && ClassificationRules.isPaymentMethodPickerScreen(raw)) {
+            prefs.edit()
+                    .putBoolean(platform + ".switched", true)
+                    .putLong(platform + ".switched_at", now)
+                    .putString(platform + ".account", "未确认账户")
+                    .putBoolean(platform + ".explicit_wallet", false)
+                    .putBoolean(platform + ".from_result", false)
+                    .apply();
+            return;
+        }
+
+        if (!containsAny(raw, "支付", "付款", "收款", "到账", "退款", "红包", "付款方式", "支付方式")) return;
+
         String account;
         try (TransactionStore store = new TransactionStore(context)) {
             account = store.inferAccount(raw, platform);
         }
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+        boolean explicitWallet = ClassificationRules.hasExplicitWalletProof(raw, account);
+
+        ParsedPayment parsed = PaymentParser.parseRawText(packageName, raw, now);
+        if (parsed == null || parsed.amountCents <= 0) {
+            // 预览页切换付款方式后若仅刷新了“付款方式：XX银行”片段（未包含金额），更新已有新鲜上下文的账户
+            if (!fromResult
+                    && ClassificationRules.hasExplicitPaymentMethodField(raw)
+                    && !"未确认账户".equals(account)) {
+                long prevSeen = prefs.getLong(platform + ".seen", 0L);
+                long prevAmt = prefs.getLong(platform + ".amount", 0L);
+                if (prevAmt > 0 && now - prevSeen >= 0 && now - prevSeen <= PREVIEW_WALLET_MAX_AGE_MS) {
+                    prefs.edit()
+                            .putLong(platform + ".seen", now)
+                            .putString(platform + ".account", account)
+                            .putBoolean(platform + ".explicit_wallet", explicitWallet)
+                            .putBoolean(platform + ".from_result", false)
+                            .putBoolean(platform + ".switched", false)
+                            .apply();
+                }
+            }
+            return;
+        }
+
+        // 若当前为支付结果页/通知且本身未带账户，保留同金额刚缓存的明确银行卡信息（但绝不继承被切换作废的零钱预览）
+        String prevAccount = prefs.getString(platform + ".account", "");
+        long prevSeen = prefs.getLong(platform + ".seen", 0L);
+        long prevAmount = prefs.getLong(platform + ".amount", 0L);
+        boolean prevSwitched = prefs.getBoolean(platform + ".switched", false);
+        boolean prevExplicitWallet = prefs.getBoolean(platform + ".explicit_wallet", false);
+        boolean sameFreshPayment = prevSeen > 0 && now - prevSeen >= 0 && now - prevSeen <= MAX_AGE_MS
+                && prevAmount == parsed.amountCents;
+
+        String effectiveAccount = account;
+        boolean effectiveExplicitWallet = explicitWallet;
+        boolean effectiveFromResult = fromResult;
+        boolean effectiveSwitched = prevSwitched && !"未确认账户".equals(account) ? false : prevSwitched;
+
+        if ("未确认账户".equals(account)) {
+            if (sameFreshPayment && ClassificationRules.isBankAccountName(prevAccount)) {
+                effectiveAccount = prevAccount;
+                effectiveExplicitWallet = false;
+            } else if (fromResult && sameFreshPayment
+                    && RecentPaymentGate.isWalletAccountForPlatform(prevAccount, platform)
+                    && !prevSwitched && prevExplicitWallet
+                    && now - prevSeen <= PREVIEW_WALLET_MAX_AGE_MS) {
+                // 结果页本身没有写零钱，仅来自预览页的零钱保持 from_result=false 标记为试探态
+                effectiveAccount = prevAccount;
+                effectiveExplicitWallet = true;
+                effectiveFromResult = false;
+            }
+        } else {
+            effectiveSwitched = false;
+        }
+
+        String merchant = safe(parsed.merchant);
+        if (!SmartPurposePredictor.hasExplicitMerchant(merchant, platform) && sameFreshPayment) {
+            String prevMerchant = prefs.getString(platform + ".merchant", "");
+            if (SmartPurposePredictor.hasExplicitMerchant(prevMerchant, platform)) {
+                merchant = prevMerchant;
+            }
+        }
+
+        prefs.edit()
                 .putLong(platform + ".seen", now)
                 .putLong(platform + ".amount", parsed.amountCents)
-                .putString(platform + ".account", account)
-                .putString(platform + ".merchant", safe(parsed.merchant))
+                .putString(platform + ".account", effectiveAccount)
+                .putString(platform + ".merchant", merchant)
                 .putString(platform + ".type", safe(parsed.type))
                 .putString(platform + ".raw", raw)
+                .putBoolean(platform + ".from_result", effectiveFromResult)
+                .putBoolean(platform + ".explicit_wallet", effectiveExplicitWallet)
+                .putBoolean(platform + ".switched", effectiveSwitched)
                 .apply();
     }
 
-    static ParsedPayment enrichBankPayment(Context context, ParsedPayment payment) {
+    static synchronized ParsedPayment enrichBankPayment(Context context, ParsedPayment payment) {
         if (payment == null) return null;
         SharedPreferences prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
         if (!isBankSource(payment)) {
             String platform = platform(payment.sourcePackage);
             if (platform.isEmpty()) return payment;
-            if (matches(prefs, platform, payment, false)) merge(prefs, platform, payment);
+            enrichWalletFromCachedContext(context, prefs, platform, payment);
             enrichFromEarlierBank(context, platform, payment);
             return payment;
         }
+
+        String bankAccount = resolveBankAccount(context, payment);
         String selected = "";
         for (String platform : new String[]{"微信", "支付宝"}) {
-            if (!matches(prefs, platform, payment, true)) continue;
+            if (!matchesBankToWalletContext(prefs, platform, payment, bankAccount)) continue;
             if (!selected.isEmpty()) return payment; // Ambiguous same-amount contexts: keep bank evidence intact.
             selected = platform;
         }
         if (!selected.isEmpty()) {
-            merge(prefs, selected, payment);
+            mergeWalletIntoBank(prefs, selected, payment);
             // A cached purchase can enrich only one bank movement, never a second equal-sized debit.
             prefs.edit().remove(selected + ".seen").apply();
         }
         return payment;
     }
 
+    private static void enrichWalletFromCachedContext(Context context, SharedPreferences prefs,
+                                                      String platform, ParsedPayment payment) {
+        long now = System.currentTimeMillis();
+        long seen = prefs.getLong(platform + ".seen", 0L);
+        long age = now - seen;
+        if (seen <= 0 || age < 0 || age > MAX_AGE_MS) return;
+        String cachedType = prefs.getString(platform + ".type", "");
+        if (!RecentPaymentGate.isCompatibleCrossSourceType(payment.type, cachedType)) return;
+        long cachedAmount = prefs.getLong(platform + ".amount", 0L);
+        if (cachedAmount <= 0 || (payment.amountCents > 0 && cachedAmount != payment.amountCents)) return;
+        if (payment.occurredAt > 0 && Math.abs(payment.occurredAt - seen) > MAX_AGE_MS) return;
+
+        String cachedAccount = prefs.getString(platform + ".account", "");
+        String cachedMerchant = prefs.getString(platform + ".merchant", "");
+        boolean cachedFromResult = prefs.getBoolean(platform + ".from_result", false);
+        boolean cachedExplicitWallet = prefs.getBoolean(platform + ".explicit_wallet", false);
+        boolean cachedSwitched = prefs.getBoolean(platform + ".switched", false);
+
+        if (SmartPurposePredictor.hasExplicitMerchant(payment.merchant, payment.sourceApp)
+                && SmartPurposePredictor.hasExplicitMerchant(cachedMerchant, platform)
+                && !TransactionStore.normalizeMerchantKey(payment.merchant, "")
+                .equals(TransactionStore.normalizeMerchantKey(cachedMerchant, ""))) {
+            return;
+        }
+
+        String ownAccount;
+        try (TransactionStore store = new TransactionStore(context)) {
+            ownAccount = store.inferAccount(payment.rawText, payment.sourceApp);
+        }
+        if (SmartPurposePredictor.hasExplicitMerchant(cachedMerchant, platform)
+                && !SmartPurposePredictor.hasExplicitMerchant(payment.merchant, payment.sourceApp)) {
+            payment.merchant = cachedMerchant;
+        }
+
+        if (!"未确认账户".equals(ownAccount)) {
+            return;
+        }
+
+        if (ClassificationRules.isBankAccountName(cachedAccount)) {
+            payment.inferredAccountHint = cachedAccount;
+            payment.previewWalletAccount = null;
+        } else if (RecentPaymentGate.isWalletAccountForPlatform(cachedAccount, platform)) {
+            if (cachedFromResult && cachedExplicitWallet) {
+                payment.inferredAccountHint = cachedAccount;
+            } else if (!cachedSwitched && cachedExplicitWallet && age <= PREVIEW_WALLET_MAX_AGE_MS) {
+                // 仅来自支付前确认页的零钱预览，不直接写入 rawText，交由延迟确认与银行实扣校正
+                payment.previewWalletAccount = cachedAccount;
+            }
+        }
+    }
+
     private static void enrichFromEarlierBank(Context context, String platform, ParsedPayment payment) {
         if (payment.amountCents <= 0) return;
         Transaction candidate = null;
         try (TransactionStore store = new TransactionStore(context)) {
-            if (!"未确认账户".equals(store.inferAccount(payment.rawText, payment.sourceApp))) return;
+            String ownAccount = store.inferAccount(payment.rawText, payment.sourceApp);
+            // 明确收据已证明是钱包余额或已明确具体银行卡时，不再从历史银行记录猜账户
+            if (ClassificationRules.isBankAccountName(ownAccount)) return;
+            if (RecentPaymentGate.isWalletAccountForPlatform(ownAccount, platform)
+                    && ClassificationRules.hasExplicitWalletProof(payment.rawText, ownAccount)) {
+                return;
+            }
+            if (!safe(payment.inferredAccountHint).isEmpty()
+                    && ClassificationRules.isBankAccountName(payment.inferredAccountHint)) {
+                return;
+            }
+            boolean strictPlatformRequired = RecentPaymentGate.isWalletAccountForPlatform(ownAccount, platform)
+                    || !safe(payment.previewWalletAccount).isEmpty();
+
             for (Transaction prior : store.recent(120)) {
-                if (!safe(prior.sourceApp).endsWith("银行") || prior.amountCents != payment.amountCents
-                        || !safe(prior.type).equals(payment.type)
+                if (!RecentPaymentGate.isBankTransaction(prior.sourceApp, prior.accountName)
+                        || prior.amountCents != payment.amountCents
+                        || !RecentPaymentGate.isCompatibleCrossSourceType(prior.type, payment.type)
                         || Math.abs(prior.occurredAt - payment.occurredAt) > MAX_AGE_MS
-                        || RecentPaymentGate.hasSource(context, prior.id, payment)) continue;
+                        || RecentPaymentGate.hasPlatformSource(context, prior.id, platform)) {
+                    continue;
+                }
                 String bankRaw = safe(prior.rawText);
-                boolean providerMatches = "微信".equals(platform) ? containsAny(bankRaw, "微信", "财付通")
-                        : containsAny(bankRaw, "支付宝", "蚂蚁");
-                if (!providerMatches || safe(prior.accountName).isEmpty()) continue;
+                if (RecentPaymentGate.bankIsOfflinePhysicalCard(bankRaw)) continue;
+                if (RecentPaymentGate.bankMentionsOtherPlatform(bankRaw, platform)) continue;
+                boolean explicitPlatform = RecentPaymentGate.bankMentionsPlatform(bankRaw, platform);
+                boolean onlineFallback = !strictPlatformRequired
+                        && Math.abs(prior.occurredAt - payment.occurredAt) <= ONLINE_BANK_FALLBACK_WINDOW_MS
+                        && RecentPaymentGate.bankMentionsOnlineChannel(bankRaw)
+                        && !RecentPaymentGate.hasAnyWalletSource(context, prior.id);
+                if (!explicitPlatform && !onlineFallback) continue;
+                if (safe(prior.accountName).isEmpty() || "未确认账户".equals(prior.accountName)) continue;
                 if (SmartPurposePredictor.hasExplicitMerchant(prior.merchant, prior.sourceApp)
                         && SmartPurposePredictor.hasExplicitMerchant(payment.merchant, payment.sourceApp)
                         && !TransactionStore.normalizeMerchantKey(prior.merchant, "").equals(
-                                TransactionStore.normalizeMerchantKey(payment.merchant, ""))) continue;
+                                TransactionStore.normalizeMerchantKey(payment.merchant, ""))) {
+                    continue;
+                }
                 if (candidate != null) return;
                 candidate = prior;
             }
         }
-        if (candidate != null) payment.rawText = safe(payment.rawText) + " " + candidate.accountName + " " + safe(candidate.rawText);
+        if (candidate != null) {
+            payment.inferredAccountHint = candidate.accountName;
+            payment.previewWalletAccount = null;
+        }
     }
 
-    private static boolean matches(SharedPreferences prefs, String platform, ParsedPayment payment, boolean bank) {
+    private static boolean matchesBankToWalletContext(SharedPreferences prefs, String platform,
+                                                      ParsedPayment payment, String bankAccount) {
         long now = System.currentTimeMillis();
-        long age = now - prefs.getLong(platform + ".seen", 0);
-        if (age < 0 || age > MAX_AGE_MS) return false;
-        if (!safe(payment.type).equals(prefs.getString(platform + ".type", ""))) return false;
-        long amount = prefs.getLong(platform + ".amount", 0);
+        long seen = prefs.getLong(platform + ".seen", 0L);
+        long age = now - seen;
+        if (seen <= 0 || age < 0 || age > MAX_AGE_MS) return false;
+        String cachedType = prefs.getString(platform + ".type", "");
+        if (!RecentPaymentGate.isCompatibleCrossSourceType(payment.type, cachedType)) return false;
+        long amount = prefs.getLong(platform + ".amount", 0L);
         if (amount <= 0 || (payment.amountCents > 0 && amount != payment.amountCents)) return false;
-        if (payment.occurredAt > 0 && Math.abs(payment.occurredAt - (now - age)) > MAX_AGE_MS) return false;
-        String account = prefs.getString(platform + ".account", "");
+        if (payment.occurredAt > 0 && Math.abs(payment.occurredAt - seen) > MAX_AGE_MS) return false;
+
         String raw = safe(payment.rawText);
+        if (RecentPaymentGate.bankIsOfflinePhysicalCard(raw)) return false;
+        if (RecentPaymentGate.bankMentionsOtherPlatform(raw, platform)) return false;
+
+        String cachedAccount = prefs.getString(platform + ".account", "");
         String cachedMerchant = prefs.getString(platform + ".merchant", "");
-        if (bank) {
-            if (!account.equals(payment.sourceApp)) return false;
-            if (payment.amountCents <= 0) {
-                String cached = prefs.getString(platform + ".raw", "");
-                boolean provider = "微信".equals(platform) ? containsAny(raw, "微信", "财付通")
-                        : containsAny(raw, "支付宝", "蚂蚁");
-                if (!provider || age > 10000L || !containsAny(cached, "支付成功", "付款成功", "交易成功")) return false;
-            }
-            if ("微信".equals(platform) && containsAny(raw, "支付宝", "蚂蚁")) return false;
-            if ("支付宝".equals(platform) && containsAny(raw, "微信", "财付通")) return false;
+        String cachedRaw = prefs.getString(platform + ".raw", "");
+        boolean cachedFromResult = prefs.getBoolean(platform + ".from_result", false);
+        boolean cachedExplicitWallet = prefs.getBoolean(platform + ".explicit_wallet", false);
+
+        if (SmartPurposePredictor.hasExplicitMerchant(payment.merchant, payment.sourceApp)
+                && SmartPurposePredictor.hasExplicitMerchant(cachedMerchant, platform)
+                && !TransactionStore.normalizeMerchantKey(payment.merchant, "")
+                .equals(TransactionStore.normalizeMerchantKey(cachedMerchant, ""))) {
+            return false;
+        }
+
+        boolean explicitPlatform = RecentPaymentGate.bankMentionsPlatform(raw, platform);
+        boolean onlineChannel = RecentPaymentGate.bankMentionsOnlineChannel(raw);
+        boolean sameBank = !bankAccount.isEmpty() && bankAccount.equals(cachedAccount);
+        boolean otherBank = ClassificationRules.isBankAccountName(cachedAccount) && !sameBank;
+        if (otherBank) return false;
+
+        // 明确来自钱包收据的纯零钱/余额支付，绝不与银行卡扣款互串
+        if (RecentPaymentGate.isWalletAccountForPlatform(cachedAccount, platform)
+                && cachedFromResult && cachedExplicitWallet) {
+            return false;
+        }
+
+        // 银行隐藏金额通知（amountCents == 0）
+        if (payment.amountCents <= 0) {
+            boolean resultScreen = cachedFromResult || containsAny(cachedRaw, "支付成功", "付款成功", "交易成功");
+            if (age > ZERO_AMOUNT_BANK_WINDOW_MS || !resultScreen) return false;
+            if (sameBank) return true;
+            return "未确认账户".equals(cachedAccount) && explicitPlatform;
+        }
+
+        if (sameBank) {
             return true;
         }
-        String known = ClassificationRules.inferAccount(raw, payment.sourceApp);
-        if (!"未确认账户".equals(known) && !known.equals(account)) return false;
-        // Do not borrow context from a different merchant or a generic bank-card attempt.
-        if (SmartPurposePredictor.hasExplicitMerchant(payment.merchant, payment.sourceApp)
-                && !cachedMerchant.isEmpty() && !cachedMerchant.equals(payment.merchant)) return false;
-        return containsAny(raw, "支付成功", "付款成功", "交易成功", "到账", "退款")
-                && (!cachedMerchant.isEmpty() && cachedMerchant.equals(payment.merchant)
-                    || prefs.getString(platform + ".raw", "").equals(raw));
+        if ("未确认账户".equals(cachedAccount)) {
+            return explicitPlatform
+                    || (age <= ONLINE_BANK_FALLBACK_WINDOW_MS && cachedFromResult && onlineChannel);
+        }
+        // 仅在预览态猜成钱包余额、而银行端明确携带“财付通/微信”或“支付宝/蚂蚁”时，以银行实扣为准
+        return RecentPaymentGate.isWalletAccountForPlatform(cachedAccount, platform)
+                && !cachedFromResult
+                && explicitPlatform;
     }
 
-    private static void merge(SharedPreferences prefs, String platform, ParsedPayment payment) {
-        if (payment.amountCents <= 0) payment.amountCents = prefs.getLong(platform + ".amount", 0);
+    private static void mergeWalletIntoBank(SharedPreferences prefs, String platform, ParsedPayment payment) {
+        if (payment.amountCents <= 0) {
+            payment.amountCents = prefs.getLong(platform + ".amount", 0L);
+        }
         String merchant = prefs.getString(platform + ".merchant", "");
-        if (!merchant.isEmpty() && !SmartPurposePredictor.hasExplicitMerchant(payment.merchant, payment.sourceApp)) {
+        if (SmartPurposePredictor.hasExplicitMerchant(merchant, platform)
+                && !SmartPurposePredictor.hasExplicitMerchant(payment.merchant, payment.sourceApp)) {
             payment.merchant = merchant;
         }
-        String raw = prefs.getString(platform + ".raw", "");
-        if (!raw.isEmpty() && !safe(payment.rawText).contains(raw)) payment.rawText = safe(payment.rawText) + " " + raw;
+    }
+
+    private static String resolveBankAccount(Context context, ParsedPayment payment) {
+        try (TransactionStore store = new TransactionStore(context)) {
+            String inferred = store.inferAccount(payment.rawText, payment.sourceApp);
+            if (!"未确认账户".equals(inferred)) return inferred;
+        } catch (RuntimeException ignored) {
+        }
+        return safe(payment.sourceApp);
     }
 
     static boolean isBankSource(ParsedPayment payment) {
-        String source = payment == null ? "" : safe(payment.sourceApp);
-        return source.endsWith("银行") || containsAny(source, "银行动账");
+        if (payment == null) return false;
+        String source = safe(payment.sourceApp);
+        if (RecentPaymentGate.isWalletPlatform(source) || "长安通互联互通卡".equals(source) || "京东金融".equals(source)) {
+            return false;
+        }
+        return source.endsWith("银行")
+                || containsAny(source, "银行动账")
+                || (PaymentParser.isSmsPackage(payment.sourcePackage)
+                    && (source.equals(payment.sourcePackage) || ClassificationRules.isBankAccountName(source)));
     }
 
     static boolean looksLikeWechatBankPayment(String raw) {
@@ -138,14 +351,17 @@ final class PaymentContextStore {
 
     static boolean isExplicitWechatWalletPayment(ParsedPayment payment) {
         return payment != null && "微信".equals(payment.sourceApp)
-                && "微信零钱".equals(ClassificationRules.inferAccount(payment.rawText, payment.sourceApp));
+                && ClassificationRules.hasExplicitWalletProof(payment.rawText, "微信零钱");
     }
 
-    static boolean hasRecentWechatWalletPaymentContext(Context context, ParsedPayment payment) {
+    static synchronized boolean hasRecentWechatWalletPaymentContext(Context context, ParsedPayment payment) {
         if (payment == null) return false;
         SharedPreferences prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
-        return matches(prefs, "微信", payment, false)
-                && "微信零钱".equals(prefs.getString("微信.account", ""));
+        long seen = prefs.getLong("微信.seen", 0L);
+        long age = System.currentTimeMillis() - seen;
+        return seen > 0 && age >= 0 && age <= MAX_AGE_MS
+                && "微信零钱".equals(prefs.getString("微信.account", ""))
+                && prefs.getBoolean("微信.explicit_wallet", false);
     }
 
     private static String platform(String pkg) {

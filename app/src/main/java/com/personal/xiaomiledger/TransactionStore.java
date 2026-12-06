@@ -680,14 +680,17 @@ final class TransactionStore extends SQLiteOpenHelper {
         if (!"未确认账户".equals(account)) {
             return account;
         }
-        String text = ((rawText == null ? "" : rawText) + " " + (sourceApp == null ? "" : sourceApp)).toLowerCase(Locale.CHINA);
+        String methodField = ClassificationRules.extractPaymentMethodText(rawText);
+        String scanText = !methodField.isEmpty()
+                ? methodField.toLowerCase(Locale.CHINA)
+                : (ClassificationRules.stripAccountNoise(rawText) + " " + (sourceApp == null ? "" : sourceApp)).toLowerCase(Locale.CHINA);
         String bestMatch = null;
         for (Account candidate : accounts()) {
             String name = candidate.name == null ? "" : candidate.name.trim();
             if (name.length() == 0 || isDerivedInvestmentAccount(name)) {
                 continue;
             }
-            if (text.contains(name.toLowerCase(Locale.CHINA))) {
+            if (scanText.contains(name.toLowerCase(Locale.CHINA))) {
                 if (bestMatch == null || name.length() > bestMatch.length()) {
                     bestMatch = name;
                 }
@@ -2414,6 +2417,134 @@ final class TransactionStore extends SQLiteOpenHelper {
                     new String[]{String.valueOf(match.id)});
         }
         return match.id;
+    }
+
+    /**
+     * 按明确账单 ID 执行跨源融合；支持在银行卡实扣校正时原子迁移账户（回退原账户余额并扣减真实银行卡），
+     * 以及将银行端识别为普通入账的同笔钱包退款升级为 refund。
+     */
+    boolean fuseTransactionById(long targetId, Transaction incoming, boolean migrateAccount, boolean upgradeToRefund) {
+        if (targetId <= 0 || incoming == null || incoming.amountCents <= 0) {
+            return false;
+        }
+        SQLiteDatabase db = getWritableDatabase();
+        db.beginTransaction();
+        try {
+            Transaction old = transactionById(db, targetId);
+            if (old == null || old.confirmStatus == Transaction.CONFIRM_IGNORED
+                    || old.amountCents != incoming.amountCents
+                    || "transfer".equals(old.type) || "adjustment".equals(old.type)) {
+                return false;
+            }
+            boolean canMigrate = migrateAccount
+                    && incoming.accountName != null
+                    && incoming.accountName.trim().length() > 0
+                    && !"未确认账户".equals(incoming.accountName)
+                    && !incoming.accountName.equals(old.accountName)
+                    && !isDerivedInvestmentAccount(old.accountName)
+                    && !isDerivedInvestmentAccount(incoming.accountName);
+
+            Transaction updated = copyTransaction(old);
+            ContentValues values = new ContentValues();
+            boolean changed = false;
+
+            if (canMigrate) {
+                updated.accountName = incoming.accountName.trim();
+                values.put("account_name", updated.accountName);
+                if (incoming.sourceApp != null && !incoming.sourceApp.trim().isEmpty()) {
+                    updated.sourceApp = incoming.sourceApp.trim();
+                    values.put("source_app", updated.sourceApp);
+                }
+                changed = true;
+            }
+
+            if (upgradeToRefund && "income".equals(old.type)) {
+                updated.type = "refund";
+                values.put("type", "refund");
+                if (updated.category == null || updated.category.isEmpty() || "其它".equals(updated.category)) {
+                    updated.category = "退款";
+                    values.put("category", "退款");
+                }
+                changed = true;
+            }
+
+            String incomingMerchant = incoming.merchant == null ? "" : incoming.merchant.trim();
+            String oldMerchant = old.merchant == null ? "" : old.merchant.trim();
+            boolean oldExplicit = SmartPurposePredictor.hasExplicitMerchant(oldMerchant, old.sourceApp);
+            boolean newExplicit = SmartPurposePredictor.hasExplicitMerchant(incomingMerchant, incoming.sourceApp);
+            if (newExplicit && (!oldExplicit || incomingMerchant.length() > oldMerchant.length())) {
+                updated.merchant = incomingMerchant;
+                values.put("merchant", incomingMerchant);
+                changed = true;
+            } else if (!oldExplicit && !incomingMerchant.isEmpty()
+                    && incomingMerchant.length() > oldMerchant.length()
+                    && !incomingMerchant.equals(updated.accountName)) {
+                updated.merchant = incomingMerchant;
+                values.put("merchant", incomingMerchant);
+                changed = true;
+            }
+
+            String oldNote = old.note == null ? "" : old.note.trim();
+            String mergedNote = appendText(old.note, incoming.note);
+            if (!mergedNote.equals(oldNote)) {
+                updated.note = mergedNote;
+                values.put("note", mergedNote);
+                changed = true;
+            }
+
+            String oldRaw = old.rawText == null ? "" : old.rawText.trim();
+            String mergedRaw = appendText(old.rawText, incoming.rawText);
+            if (!mergedRaw.equals(oldRaw)) {
+                updated.rawText = mergedRaw;
+                values.put("raw_text", mergedRaw);
+                changed = true;
+            }
+
+            if (changed) {
+                if (canMigrate) {
+                    applyTransactionToAccount(db, old, -1);
+                }
+                values.put("updated_at", System.currentTimeMillis());
+                int rows = db.update("transactions", values, "id=? AND confirm_status<>2",
+                        new String[]{String.valueOf(targetId)});
+                if (rows <= 0) {
+                    return false;
+                }
+                if (canMigrate) {
+                    applyTransactionToAccount(db, updated, 1);
+                }
+            }
+            db.setTransactionSuccessful();
+            return true;
+        } finally {
+            db.endTransaction();
+        }
+    }
+
+    private static Transaction copyTransaction(Transaction src) {
+        Transaction copy = new Transaction();
+        copy.id = src.id;
+        copy.type = src.type;
+        copy.amountCents = src.amountCents;
+        copy.sourceApp = src.sourceApp;
+        copy.accountName = src.accountName;
+        copy.targetAccountName = src.targetAccountName;
+        copy.category = src.category;
+        copy.merchant = src.merchant;
+        copy.note = src.note;
+        copy.tags = src.tags;
+        copy.rawText = src.rawText;
+        copy.notificationKey = src.notificationKey;
+        copy.bookId = src.bookId;
+        copy.reimbursement = src.reimbursement;
+        copy.refundOriginalId = src.refundOriginalId;
+        copy.occurredAt = src.occurredAt;
+        copy.createdAt = src.createdAt;
+        copy.updatedAt = src.updatedAt;
+        copy.confirmStatus = src.confirmStatus;
+        copy.confirmTag = src.confirmTag;
+        copy.confirmedAt = src.confirmedAt;
+        return copy;
     }
 
     List<SmartHabit> querySmartHabits(String merchantKey, int timeSlot, int amountBucket) {

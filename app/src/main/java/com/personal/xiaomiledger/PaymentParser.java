@@ -465,7 +465,7 @@ final class PaymentParser {
                 || "com.cgbchina.xpt".equals(packageName);
     }
 
-    private static boolean isSmsPackage(String packageName) {
+    static boolean isSmsPackage(String packageName) {
         if (packageName == null || packageName.isEmpty()) return false;
         return "com.android.mms".equals(packageName)
                 || "com.miui.mms".equals(packageName)
@@ -926,21 +926,8 @@ final class PaymentParser {
             case "com.jd.jrapp":
                 return isGoldTradeNotice(raw) ? "浙商银行" : "京东金融";
             default:
-                if (containsAny(raw, "中国银行", "中行")) return "中国银行";
-                if (containsAny(raw, "交通银行", "交行")) return "交通银行";
-                if (containsAny(raw, "招商银行", "招行")) return "招商银行";
-                if (containsAny(raw, "浙商银行")) return "浙商银行";
-                if (containsAny(raw, "工商银行", "工行")) return "工商银行";
-                if (containsAny(raw, "农业银行", "农行")) return "农业银行";
-                if (containsAny(raw, "建设银行", "建行")) return "建设银行";
-                if (containsAny(raw, "邮储银行", "邮政储蓄")) return "邮储银行";
-                if (containsAny(raw, "中信银行")) return "中信银行";
-                if (containsAny(raw, "浦发银行")) return "浦发银行";
-                if (containsAny(raw, "平安银行")) return "平安银行";
-                if (containsAny(raw, "兴业银行")) return "兴业银行";
-                if (containsAny(raw, "民生银行")) return "民生银行";
-                if (containsAny(raw, "光大银行")) return "光大银行";
-                if (containsAny(raw, "广发银行")) return "广发银行";
+                String matchedBank = ClassificationRules.matchBankInText(raw);
+                if (matchedBank != null) return matchedBank;
                 if (isGoldTradeNotice(raw)) {
                     return "浙商银行";
                 }

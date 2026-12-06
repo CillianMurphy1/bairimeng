@@ -65,7 +65,7 @@ public class PaymentAccessibilityService extends AccessibilityService {
             if (pkg.equals(lastResultPackage)) lastResultIdentity = "";
             if (!raw.equals(lastContextRaw)) {
                 lastContextRaw = raw;
-                PaymentContextStore.rememberIfUseful(this, pkg, raw, now);
+                PaymentContextStore.rememberIfUseful(this, pkg, raw, now, false);
             }
             return;
         }
@@ -73,7 +73,7 @@ public class PaymentAccessibilityService extends AccessibilityService {
         ParsedPayment payment = PaymentParser.parseRawText(pkg, raw, now);
         if (payment == null) return;
         payment = PaymentContextStore.enrichBankPayment(this, payment);
-        PaymentContextStore.rememberIfUseful(this, pkg, payment.rawText, now);
+        PaymentContextStore.rememberIfUseful(this, pkg, payment.rawText, now, true);
         String identity = pkg + "|" + payment.type + "|" + payment.amountCents;
         String order = orderReference(raw);
         boolean sameDelivery = pkg.equals(lastResultPackage) && identity.equals(lastResultIdentity)
@@ -89,7 +89,17 @@ public class PaymentAccessibilityService extends AccessibilityService {
         lastResultPackage = pkg;
         lastResultRaw = payment.rawText;
         try (TransactionStore store = new TransactionStore(this)) {
-            if (AutoSaveManager.tryAutoSave(this, store, payment)) return;
+            if (AutoSaveManager.tryAutoSave(this, store, payment, false)) return;
+            if (AutoSaveManager.shouldDeferWalletPayment(store, payment)) {
+                boolean isPrimary = RecentPaymentGate.registerPendingWalletReminder(this, payment);
+                if (isPrimary) {
+                    final ParsedPayment deferred = payment;
+                    mainHandler.postDelayed(() -> AutoSaveManager.finishDeferredWalletPayment(
+                            getApplicationContext(), deferred, "金额或账户待补全"),
+                            RecentPaymentGate.WALLET_DEFER_MS);
+                }
+                return;
+            }
             if (RecentPaymentGate.wasReminded(this, payment)) return;
             RecentPaymentGate.markReminded(this, payment);
             store.logAutoRecord("recognized", payment.sourceApp, payment.rawText,

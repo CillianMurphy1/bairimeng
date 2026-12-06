@@ -1,8 +1,49 @@
 package com.personal.xiaomiledger;
 
+import java.util.LinkedHashSet;
 import java.util.Locale;
+import java.util.Set;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 final class ClassificationRules {
+    private static final String[][] BANK_ALIASES = {
+            {"招商银行", "招商银行", "招行"},
+            {"中国银行", "中国银行", "中行"},
+            {"交通银行", "交通银行", "交行"},
+            {"浙商银行", "浙商银行", "浙商"},
+            {"工商银行", "工商银行", "工行"},
+            {"农业银行", "农业银行", "农行"},
+            {"建设银行", "建设银行", "建行"},
+            {"邮储银行", "邮储银行", "邮政储蓄", "邮储"},
+            {"中信银行", "中信银行", "中信储蓄卡", "中信信用卡", "中信借记卡"},
+            {"浦发银行", "浦发银行", "浦发储蓄卡", "浦发信用卡", "浦发借记卡"},
+            {"平安银行", "平安银行", "平安储蓄卡", "平安信用卡", "平安借记卡"},
+            {"兴业银行", "兴业银行", "兴业储蓄卡", "兴业信用卡", "兴业借记卡"},
+            {"民生银行", "民生银行", "民生储蓄卡", "民生信用卡", "民生借记卡"},
+            {"光大银行", "光大银行", "光大储蓄卡", "光大信用卡", "光大借记卡"},
+            {"广发银行", "广发银行", "广发储蓄卡", "广发信用卡", "广发借记卡"},
+            {"华夏银行", "华夏银行", "华夏储蓄卡", "华夏信用卡", "华夏借记卡"},
+            {"北京银行", "北京银行"},
+            {"上海银行", "上海银行"},
+            {"宁波银行", "宁波银行"},
+            {"杭州银行", "杭州银行"},
+            {"江苏银行", "江苏银行"}
+    };
+
+    private static final Pattern PAYMENT_METHOD_FIELD = Pattern.compile(
+            "(?:支付方式|付款方式|扣款方式|支付账户|扣款账户|付款账户|支付渠道|退回至|退回账户|退款去向)[:：\\s]+([^\\n]{1,48})");
+    private static final Pattern PAYMENT_METHOD_STOP = Pattern.compile(
+            "(?:收款方|商户名称|商户|商家|店铺|商品|交易时间|支付时间|付款时间|交易单号|商户单号|订单号|当前状态|账单分类|"
+                    + "完成|查看订单|查看详情|实付|支付金额|付款金额|优惠|零钱通收益|体验零钱通|开通零钱通|开启零钱通|余额宝收益|立减|满减|¥|￥)");
+    private static final Pattern ACCOUNT_NOISE_PATTERN = Pattern.compile(
+            "(?:微信零钱(?:余额)?不足|零钱(?:余额)?不足|支付宝余额不足|余额不足|"
+                    + "(?:开通|开启|体验|转入|了解|升级|使用)?零钱通(?:收益|体验金|年化|享|立减|优惠|活动|红包|七日年化)[^\\s，,。；;]{0,16}|"
+                    + "(?:开通|开启|体验|了解)零钱通|"
+                    + "(?:开通|开启|体验|转入|了解)?余额宝(?:收益|体验金|年化|享|立减|优惠|活动|红包)[^\\s，,。；;]{0,16}|"
+                    + "(?:开通|开启|体验|了解)余额宝|"
+                    + "(?:绑定|开通|使用|新办)?(?:[\\u4e00-\\u9fa5]{2,6}银行|招行|中行|交行|工行|农行|建行)(?:储蓄卡|借记卡|信用卡|银行卡|卡)?(?:支付|付款)?(?:立减|满减|随机减|最高减|优惠|享)[^\\s，,。；;]{0,12})");
+
     private ClassificationRules() {
     }
 
@@ -99,36 +140,228 @@ final class ClassificationRules {
     static String inferAccount(String rawText, String sourceApp) {
         // 银行/交通卡 App 的来源账户优先于正文里可能出现的对手方银行名（例如“中行转往招行”）
         String src = normalize(sourceApp);
-        if (containsAny(src, "招商银行", "招行", "cmb")) return "招商银行";
-        if (containsAny(src, "中国银行", "中行", "boc")) return "中国银行";
-        if (containsAny(src, "交通银行", "交行")) return "交通银行";
-        if (containsAny(src, "浙商银行", "浙商", "czbank")) return "浙商银行";
-        if (containsAny(src, "工商银行", "工行")) return "工商银行";
-        if (containsAny(src, "农业银行", "农行")) return "农业银行";
-        if (containsAny(src, "建设银行", "建行")) return "建设银行";
-        if (containsAny(src, "邮储银行", "邮政储蓄")) return "邮储银行";
-        if (containsAny(src, "中信银行")) return "中信银行";
-        if (containsAny(src, "浦发银行")) return "浦发银行";
-        if (containsAny(src, "平安银行")) return "平安银行";
-        if (containsAny(src, "兴业银行")) return "兴业银行";
-        if (containsAny(src, "民生银行")) return "民生银行";
-        if (containsAny(src, "光大银行")) return "光大银行";
-        if (containsAny(src, "广发银行")) return "广发银行";
+        String srcBank = matchBankFromSource(src);
+        if (srcBank != null) return srcBank;
         if (containsAny(src, "长安通互联互通卡", "长安通", "互联互通卡")) return "长安通互联互通卡";
 
-        String text = normalize((rawText == null ? "" : rawText) + " " + (sourceApp == null ? "" : sourceApp));
-        if (containsAny(text, "招商银行", "招行", "cmb")) return "招商银行";
-        if (containsAny(text, "中国银行", "中行", "boc")) return "中国银行";
-        if (containsAny(text, "交通银行", "交行")) return "交通银行";
-        if (containsAny(text, "浙商银行", "浙商", "czbank")) return "浙商银行";
-        if (containsAny(text, "长安通互联互通卡", "长安通", "互联互通卡")) return "长安通互联互通卡";
-        if (containsAny(text, "银行", "银行卡", "储蓄卡", "信用卡", "借记卡")) return "未确认账户";
-        if (containsAny(text, "微信零钱", "零钱通", "零钱支付", "退回零钱", "存入零钱")
-                || text.matches(".*(?:支付方式|付款方式)[:：\\s]*零钱.*")) return "微信零钱";
-        if (containsAny(text, "支付宝余额", "余额宝", "余额支付", "退回余额")
-                || (containsAny(text, "支付宝") && text.matches(".*(?:支付方式|付款方式)[:：\\s]*余额.*"))) return "支付宝余额";
-        if (containsAny(text, "京东金融", "京东")) return "京东金融";
+        String raw = rawText == null ? "" : rawText;
+        String methodField = extractPaymentMethodText(raw);
+        if (!methodField.isEmpty()) {
+            String fromMethod = inferAccountFromFragment(normalize(methodField), src, true);
+            if (fromMethod != null) {
+                return fromMethod;
+            }
+        }
+
+        String cleanedRaw = normalize(stripAccountNoise(raw));
+        String combined = cleanedRaw + (src.isEmpty() ? "" : (" " + src));
+        String fromCleaned = inferAccountFromFragment(combined, src, false);
+        if (fromCleaned != null) {
+            return fromCleaned;
+        }
         return "未确认账户";
+    }
+
+    private static String inferAccountFromFragment(String text, String normalizedSource, boolean explicitMethodField) {
+        if (text == null || text.isEmpty()) return null;
+        String bank = matchBankInText(text);
+        if (bank != null) return bank;
+        if (containsAny(text, "长安通互联互通卡", "长安通", "互联互通卡")) return "长安通互联互通卡";
+        boolean walletSource = containsAny(normalizedSource, "微信", "支付宝");
+        if (containsAny(text, "银行", "银行卡", "储蓄卡", "信用卡", "借记卡")
+                || ((explicitMethodField || walletSource) && containsAny(text, "尾号", "卡("))) {
+            return "未确认账户";
+        }
+        if (explicitMethodField) {
+            if (containsAny(text, "微信零钱", "零钱通", "零钱")) {
+                return "微信零钱";
+            }
+            if (containsAny(text, "支付宝余额", "余额宝", "余额")) {
+                return "支付宝余额";
+            }
+        } else {
+            if (containsAny(text,
+                    "微信零钱", "零钱支付", "零钱付款", "零钱扣款", "使用零钱", "从零钱",
+                    "零钱通支付", "零钱通付款", "零钱通扣款", "使用零钱通", "从零钱通",
+                    "退回零钱", "退回零钱通", "存入零钱", "已存入零钱", "资金已存入零钱",
+                    "到账零钱", "收款到零钱", "零钱入账", "零钱提现", "零钱充值", "转入零钱")) {
+                return "微信零钱";
+            }
+            if (containsAny(text,
+                    "支付宝余额", "余额宝支付", "余额宝付款", "余额宝扣款", "使用余额宝",
+                    "余额支付", "余额付款", "余额扣款", "退回余额", "退回余额宝",
+                    "转入余额", "转入余额宝", "余额宝转出", "余额提现", "余额宝提现")) {
+                return "支付宝余额";
+            }
+        }
+        if (containsAny(text, "京东金融", "京东")) return "京东金融";
+        return null;
+    }
+
+    static String extractPaymentMethodText(String rawText) {
+        if (rawText == null || rawText.isEmpty()) return "";
+        Matcher m = PAYMENT_METHOD_FIELD.matcher(rawText);
+        if (!m.find()) return "";
+        String slice = m.group(1);
+        if (slice == null) return "";
+        slice = PAYMENT_METHOD_STOP.split(slice, 2)[0].trim();
+        slice = stripAccountNoise(slice).trim();
+        if (slice.isEmpty()) return "";
+        // 只保留付款方式本身（允许“银行名 + 储蓄卡/信用卡/尾号(1234)”这种单空格续接），切断后面无关的页面文案
+        String[] parts = slice.split("\\s+");
+        StringBuilder out = new StringBuilder(parts[0]);
+        for (int i = 1; i < parts.length; i++) {
+            String next = parts[i];
+            boolean walletContinuation = ("微信".equals(parts[0]) && (next.startsWith("零钱")))
+                    || ("支付宝".equals(parts[0]) && (next.startsWith("余额")));
+            if (walletContinuation || next.matches("^(?:储蓄卡|借记卡|信用卡|银行卡|尾号|\\(?\\d{4}\\)?|（\\d{4}）).*")) {
+                out.append(' ').append(next);
+            } else {
+                break;
+            }
+        }
+        return out.toString().replaceAll("[：:，,。\\s]+$", "").trim();
+    }
+
+    static boolean hasExplicitPaymentMethodField(String rawText) {
+        return !extractPaymentMethodText(rawText).isEmpty();
+    }
+
+    static String stripAccountNoise(String rawText) {
+        if (rawText == null || rawText.isEmpty()) return "";
+        return ACCOUNT_NOISE_PATTERN.matcher(rawText).replaceAll(" ");
+    }
+
+    /**
+     * 判断文本是否明确证明扣款/入账账户就是钱包余额（微信零钱 / 支付宝余额），
+     * 排除仅靠无明确凭证或广告文案误触发的情况。
+     */
+    static boolean hasExplicitWalletProof(String rawText, String walletAccount) {
+        if (rawText == null || rawText.isEmpty() || walletAccount == null || walletAccount.isEmpty()) {
+            return false;
+        }
+        String method = normalize(extractPaymentMethodText(rawText));
+        if (!method.isEmpty()) {
+            if (matchBankInText(method) != null
+                    || containsAny(method, "银行", "银行卡", "储蓄卡", "信用卡", "借记卡", "尾号")) {
+                return false;
+            }
+            if ("微信零钱".equals(walletAccount)) {
+                return containsAny(method, "微信零钱", "零钱通", "零钱");
+            }
+            if ("支付宝余额".equals(walletAccount)) {
+                return containsAny(method, "支付宝余额", "余额宝", "余额");
+            }
+            return false;
+        }
+        String cleaned = normalize(stripAccountNoise(rawText));
+        if (matchBankInText(cleaned) != null
+                || containsAny(cleaned, "银行", "银行卡", "储蓄卡", "信用卡", "借记卡", "尾号")) {
+            return false;
+        }
+        if ("微信零钱".equals(walletAccount)) {
+            return containsAny(cleaned,
+                    "微信零钱", "零钱支付", "零钱付款", "零钱扣款", "使用零钱", "从零钱",
+                    "零钱通支付", "零钱通付款", "零钱通扣款", "使用零钱通",
+                    "退回零钱", "退回零钱通", "存入零钱", "已存入零钱", "资金已存入零钱", "到账零钱");
+        }
+        if ("支付宝余额".equals(walletAccount)) {
+            return containsAny(cleaned,
+                    "支付宝余额", "余额宝支付", "余额宝付款", "余额宝扣款", "使用余额宝",
+                    "余额支付", "余额付款", "余额扣款", "退回余额", "退回余额宝");
+        }
+        return false;
+    }
+
+    /**
+     * 判断文本是否处于“选择/更换支付方式”弹窗页面（此时屏幕上同时列出零钱与多张银行卡，绝不可缓存为已选账户）。
+     */
+    static boolean isPaymentMethodPickerScreen(String rawText) {
+        if (rawText == null || rawText.isEmpty()) return false;
+        String text = normalize(rawText);
+        if (containsAny(text,
+                "选择支付方式", "选择付款方式", "选择优先支付方式", "优先使用此支付方式",
+                "更换支付方式", "更改支付方式", "添加银行卡付款", "使用新卡付款", "使用其他方式付款")) {
+            return true;
+        }
+        Set<String> mentioned = new LinkedHashSet<>();
+        String cleaned = normalize(stripAccountNoise(rawText));
+        for (String[] row : BANK_ALIASES) {
+            for (int i = 1; i < row.length; i++) {
+                if (cleaned.contains(row[i].toLowerCase(Locale.CHINA))) {
+                    mentioned.add(row[0]);
+                    break;
+                }
+            }
+        }
+        if (containsAny(cleaned, "零钱(", "零钱（", "零钱通(", "零钱通（", "微信零钱", "零钱(剩余", "零钱（剩余")) {
+            mentioned.add("微信零钱");
+        }
+        if (containsAny(cleaned, "支付宝余额", "余额宝(", "余额宝（")) {
+            mentioned.add("支付宝余额");
+        }
+        return mentioned.size() >= 2 && !hasExplicitPaymentMethodField(rawText);
+    }
+
+    static boolean isBankAccountName(String accountName) {
+        if (accountName == null || accountName.trim().isEmpty()) return false;
+        String trimmed = accountName.trim();
+        if (trimmed.endsWith("银行")) return true;
+        for (String[] row : BANK_ALIASES) {
+            if (row[0].equals(trimmed)) return true;
+        }
+        return false;
+    }
+
+    /**
+     * 判断原文是否提及指定银行账户（支持“招行”<->“招商银行”、“中行”<->“中国银行”等简称匹配）。
+     */
+    static boolean mentionsBankAccount(String rawText, String bankAccount) {
+        if (rawText == null || rawText.isEmpty() || bankAccount == null || bankAccount.isEmpty()) {
+            return false;
+        }
+        String text = normalize(stripAccountNoise(rawText));
+        if (text.contains(normalize(bankAccount))) return true;
+        for (String[] row : BANK_ALIASES) {
+            if (row[0].equals(bankAccount)) {
+                for (int i = 1; i < row.length; i++) {
+                    if (text.contains(row[i].toLowerCase(Locale.CHINA))) {
+                        return true;
+                    }
+                }
+                return false;
+            }
+        }
+        return false;
+    }
+
+    static String matchBankInText(String rawText) {
+        if (rawText == null || rawText.isEmpty()) return null;
+        String text = normalize(rawText);
+        // 先匹配银行全称，避免简称在混合文本中抢跑
+        for (String[] row : BANK_ALIASES) {
+            if (text.contains(row[0].toLowerCase(Locale.CHINA))) {
+                return row[0];
+            }
+        }
+        for (String[] row : BANK_ALIASES) {
+            for (int i = 2; i < row.length; i++) {
+                if (text.contains(row[i].toLowerCase(Locale.CHINA))) {
+                    return row[0];
+                }
+            }
+        }
+        return null;
+    }
+
+    private static String matchBankFromSource(String src) {
+        if (src == null || src.isEmpty()) return null;
+        if (containsAny(src, "cmb")) return "招商银行";
+        if (containsAny(src, "boc")) return "中国银行";
+        if (containsAny(src, "czbank")) return "浙商银行";
+        if (containsAny(src, "icbc")) return "工商银行";
+        if (containsAny(src, "bankcomm")) return "交通银行";
+        return matchBankInText(src);
     }
 
     private static String normalize(String value) {

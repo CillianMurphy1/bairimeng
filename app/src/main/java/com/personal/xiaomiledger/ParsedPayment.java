@@ -9,4 +9,8 @@ final class ParsedPayment {
     String rawText;
     String notificationKey;
     long occurredAt;
+    /** Transient hint inferred from PaymentContextStore or earlier matched bank record. */
+    String inferredAccountHint;
+    /** Transient wallet account ("微信零钱"/"支付宝余额") inferred ONLY from pre-payment preview screen. */
+    String previewWalletAccount;
 }

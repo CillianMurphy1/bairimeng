@@ -30,6 +30,16 @@ final class AutoSaveManager {
 
     /** Serialize both capture sources through insertion and fusion, before any presentation. */
     static synchronized boolean tryAutoSave(Context context, TransactionStore store, ParsedPayment payment) {
+        return tryAutoSave(context, store, payment, false);
+    }
+
+    /**
+     * 核心自动记账入口（全局串行）：
+     * @param allowPreviewWallet 为 false 时（实时首次到达），仅来自支付前预览页的“微信零钱/支付宝余额”暂不立刻落库，
+     *                           留出短暂宽限期等待银行卡实扣通知；宽限期结束后以 true 重试，若仍无银行扣款则正常落入钱包余额。
+     */
+    static synchronized boolean tryAutoSave(Context context, TransactionStore store,
+                                            ParsedPayment payment, boolean allowPreviewWallet) {
         if (payment == null) return false;
         if (store.hasNotificationKey(payment.notificationKey) || RecentPaymentGate.wasHandled(context, payment)) {
             enrichExistingDelivery(context, store, payment);
@@ -38,8 +48,37 @@ final class AutoSaveManager {
         payment = PaymentContextStore.enrichBankPayment(context, payment);
         if (payment.amountCents <= 0) return false;
         String category = ClassificationRules.inferCategory(payment.rawText, payment.sourceApp, payment.merchant, payment.type);
-        String account = store.inferAccount(payment.rawText, payment.sourceApp);
-        if (account == null || account.isEmpty() || "未确认账户".equals(account)) return false;
+        String inferred = store.inferAccount(payment.rawText, payment.sourceApp);
+        boolean usedPreviewWallet = false;
+        String account = inferred;
+        if (account == null || account.isEmpty() || "未确认账户".equals(account)) {
+            if (payment.inferredAccountHint != null
+                    && !payment.inferredAccountHint.isEmpty()
+                    && !"未确认账户".equals(payment.inferredAccountHint)) {
+                account = payment.inferredAccountHint;
+            } else if (allowPreviewWallet
+                    && payment.previewWalletAccount != null
+                    && !payment.previewWalletAccount.isEmpty()) {
+                account = payment.previewWalletAccount;
+                usedPreviewWallet = true;
+            }
+        }
+        if (account == null || account.isEmpty() || "未确认账户".equals(account)) {
+            // 即使当前钱包通知/无障碍本身没带扣款账户，也要先检查是否能直接融合到已入账的同钱包或银行卡账单，
+            // 彻底避免弹出多余的“微信待确认”通知。
+            if (RecentPaymentGate.isWalletSource(payment)) {
+                RecentPaymentGate.FusionMatch unconfirmedMatch =
+                        RecentPaymentGate.findUnconfirmedWalletFusionMatch(context, store, payment);
+                if (unconfirmedMatch != null) {
+                    Transaction incomingStub = buildTransaction(payment, unconfirmedMatch.prior.accountName, category);
+                    if (applyFusionMatch(context, store, unconfirmedMatch, incomingStub, payment)) {
+                        RecentPaymentGate.markPendingWalletReminderConsumed(context, payment.notificationKey);
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
 
         int goldStatus = tryHandleGoldTradeNotification(context, store, payment, account);
         if (goldStatus == GOLD_HANDLED) {
@@ -92,56 +131,24 @@ final class AutoSaveManager {
             }
         }
 
-        Transaction tx = new Transaction();
-        tx.type = payment.type;
-        tx.amountCents = payment.amountCents;
-        tx.sourceApp = payment.sourceApp;
-        tx.accountName = account;
-        tx.category = category;
-        tx.merchant = payment.merchant == null ? "" : payment.merchant;
-        tx.note = payment.rawText;
-        tx.rawText = payment.rawText;
-        tx.notificationKey = payment.notificationKey;
-        tx.occurredAt = payment.occurredAt > 0 ? payment.occurredAt : System.currentTimeMillis();
-        tx.createdAt = System.currentTimeMillis();
-
-        Transaction prior = RecentPaymentGate.findFusionCandidate(context, store, tx, payment);
-        if (prior != null) {
-            long observedAt = tx.occurredAt;
-            // Pin the store's amount/account search to the row already checked against source evidence.
-            tx.occurredAt = prior.occurredAt;
-            long enrichedId = store.enrichRecentTransaction(tx, 1L);
-            tx.occurredAt = observedAt;
-            if (enrichedId > 0) {
-                RecentPaymentGate.rememberTransactionSource(context, enrichedId, payment);
-                RecentPaymentGate.shouldSkipAndRemember(context, payment);
-                Transaction enriched = store.transactionById(enrichedId);
-                // 若补全出了明确商户且原账单仍待确认，检查是否已达高置信直接自动确认
-                if (enriched != null && enriched.confirmStatus == Transaction.CONFIRM_PENDING
-                        && isAutoSaveEnabled(context)) {
-                    ParsedPayment mergedPayment = toParsedPayment(enriched, payment.sourcePackage);
-                    String mergedCat = ClassificationRules.inferCategory(
-                            enriched.rawText, enriched.sourceApp, enriched.merchant, enriched.type);
-                    SmartPurposePredictor.PurposeSuggestion high = SmartPurposePredictor.highConfidenceSuggestion(
-                            context, store, mergedPayment, mergedCat);
-                    if (high != null && store.confirmTransaction(enriched.id, high.category, high.tag, null, false)) {
-                        NotificationHelper.cancelSmartConfirm(context, enriched);
-                        PaymentAccessibilityService.dismissSmartConfirm(enriched.id);
-                        enriched = store.transactionById(enriched.id);
-                        refreshWidgets(context);
-                        store.logAutoRecord("saved", payment.sourceApp, payment.rawText,
-                                "跨来源补全并自动归类：" + high.category + " / " + high.tag,
-                                payment.amountCents, enrichedId, account, "");
-                        if (enriched != null) NotificationHelper.showAutoSaved(context, enriched);
-                        return true;
-                    }
-                }
-                refreshWidgets(context);
-                if (enriched != null && enriched.confirmStatus == Transaction.CONFIRM_PENDING) presentPending(context, store, enriched);
-                store.logAutoRecord("saved", payment.sourceApp, payment.rawText, "跨来源补全已有账单",
-                        payment.amountCents, enrichedId, account, "");
-                return true;
+        boolean isBankMovement = PaymentContextStore.isBankSource(payment)
+                || (!RecentPaymentGate.isWalletSource(payment) && ClassificationRules.isBankAccountName(account));
+        if (isBankMovement && !SmartPurposePredictor.hasExplicitMerchant(payment.merchant, payment.sourceApp)) {
+            String pendingMerchant = RecentPaymentGate.peekMatchingPendingWalletMerchant(context, payment);
+            if (!pendingMerchant.isEmpty()) {
+                payment.merchant = pendingMerchant;
+                category = ClassificationRules.inferCategory(payment.rawText, payment.sourceApp, payment.merchant, payment.type);
             }
+        }
+
+        Transaction tx = buildTransaction(payment, account, category);
+
+        RecentPaymentGate.FusionMatch fusion = RecentPaymentGate.findFusionMatch(context, store, tx, payment);
+        if (fusion != null && applyFusionMatch(context, store, fusion, tx, payment)) {
+            if (RecentPaymentGate.isWalletSource(payment)) {
+                RecentPaymentGate.markPendingWalletReminderConsumed(context, payment.notificationKey);
+            }
+            return true;
         }
 
         // 智能退款原单关联
@@ -188,7 +195,16 @@ final class AutoSaveManager {
         if (id <= 0) return store.hasNotificationKey(payment.notificationKey);
         tx.id = id;
         RecentPaymentGate.shouldSkipAndRemember(context, payment);
-        RecentPaymentGate.rememberTransactionSource(context, id, payment);
+        RecentPaymentGate.rememberTransactionSource(context, id, payment, account);
+        if (usedPreviewWallet) {
+            RecentPaymentGate.markTentativeWallet(context, id);
+        }
+        if (RecentPaymentGate.isWalletSource(payment)) {
+            RecentPaymentGate.markPendingWalletReminderConsumed(context, payment.notificationKey);
+        }
+        if (isBankMovement) {
+            RecentPaymentGate.consumeMatchingPendingWalletReminders(context, tx, payment);
+        }
         refreshWidgets(context);
 
         String extraHint = refundHint;
@@ -213,6 +229,156 @@ final class AutoSaveManager {
         return true;
     }
 
+    /**
+     * 判断当前未立即落库的钱包事件是否应先走短暂延迟宽限（等待可能紧随其后的银行卡扣款通知）。
+     */
+    static boolean shouldDeferWalletPayment(TransactionStore store, ParsedPayment payment) {
+        if (payment == null || payment.amountCents <= 0 || !RecentPaymentGate.isWalletSource(payment)) {
+            return false;
+        }
+        String own = store.inferAccount(payment.rawText, payment.sourceApp);
+        if (!"未确认账户".equals(own)) {
+            return false;
+        }
+        return payment.inferredAccountHint == null
+                || payment.inferredAccountHint.isEmpty()
+                || "未确认账户".equals(payment.inferredAccountHint);
+    }
+
+    /**
+     * 钱包宽限期结束后的统一收尾逻辑：
+     * 1. 若宽限期内已被银行实扣通知核销，则静默结束；
+     * 2. 否则重新尝试入账（此时允许来自支付前确认页的零钱预览落库，且标记为试探态供慢速银行短信后续校正）；
+     * 3. 若仍无法确定账户，才发出单条待确认提醒（并保留可被迟到银行短信自动撤回的能力）。
+     */
+    static synchronized void finishDeferredWalletPayment(Context context, ParsedPayment payment, String recognizedLogMsg) {
+        if (context == null || payment == null) return;
+        if (RecentPaymentGate.isPendingWalletReminderConsumed(context, payment.notificationKey)) {
+            return;
+        }
+        if (!SmartPurposePredictor.hasExplicitMerchant(payment.merchant, payment.sourceApp)) {
+            String updatedMerchant = RecentPaymentGate.getPendingWalletReminderMerchant(context, payment.notificationKey);
+            if (SmartPurposePredictor.hasExplicitMerchant(updatedMerchant, payment.sourceApp)) {
+                payment.merchant = updatedMerchant;
+            }
+        }
+        try (TransactionStore store = new TransactionStore(context)) {
+            if (tryAutoSave(context, store, payment, true)) {
+                RecentPaymentGate.markPendingWalletReminderConsumed(context, payment.notificationKey);
+                return;
+            }
+            if (RecentPaymentGate.isPendingWalletReminderConsumed(context, payment.notificationKey)) {
+                return;
+            }
+            if (RecentPaymentGate.wasReminded(context, payment)) {
+                return;
+            }
+            RecentPaymentGate.markReminded(context, payment);
+            RecentPaymentGate.markPendingWalletReminderShown(context, payment.notificationKey);
+            String inferredAccount = store.inferAccount(payment.rawText, payment.sourceApp);
+            store.logAutoRecord("recognized", payment.sourceApp, payment.rawText,
+                    recognizedLogMsg, payment.amountCents, 0L,
+                    "未确认账户".equals(inferredAccount) ? "" : inferredAccount,
+                    payment.notificationKey == null ? "" : payment.notificationKey);
+            NotificationHelper.showPending(context, payment);
+        } catch (RuntimeException ignored) {
+        }
+    }
+
+    private static Transaction buildTransaction(ParsedPayment payment, String account, String category) {
+        Transaction tx = new Transaction();
+        tx.type = payment.type;
+        tx.amountCents = payment.amountCents;
+        tx.sourceApp = payment.sourceApp;
+        tx.accountName = account;
+        tx.category = category;
+        tx.merchant = payment.merchant == null ? "" : payment.merchant;
+        tx.note = payment.rawText;
+        tx.rawText = payment.rawText;
+        tx.notificationKey = payment.notificationKey;
+        tx.occurredAt = payment.occurredAt > 0 ? payment.occurredAt : System.currentTimeMillis();
+        tx.createdAt = System.currentTimeMillis();
+        return tx;
+    }
+
+    private static boolean applyFusionMatch(Context context, TransactionStore store,
+                                            RecentPaymentGate.FusionMatch fusion,
+                                            Transaction incoming, ParsedPayment payment) {
+        Transaction prior = fusion.prior;
+        String oldAccount = prior.accountName == null ? "" : prior.accountName;
+        String oldMerchant = prior.merchant == null ? "" : prior.merchant;
+        boolean ok = store.fuseTransactionById(
+                prior.id, incoming, fusion.migrateAccountToIncoming, fusion.upgradeIncomeToRefund);
+        if (!ok) return false;
+
+        Transaction enriched = store.transactionById(prior.id);
+        String finalAccount = enriched != null ? enriched.accountName : incoming.accountName;
+        RecentPaymentGate.rememberTransactionSource(context, prior.id, payment, finalAccount);
+        RecentPaymentGate.shouldSkipAndRemember(context, payment);
+        if (fusion.migrateAccountToIncoming) {
+            RecentPaymentGate.clearTentativeWallet(context, prior.id);
+        }
+        if (enriched != null && PaymentContextStore.isBankSource(payment)) {
+            String extraMerchant = RecentPaymentGate.consumeMatchingPendingWalletReminders(context, enriched, payment);
+            if (!extraMerchant.isEmpty()
+                    && !SmartPurposePredictor.hasExplicitMerchant(enriched.merchant, enriched.sourceApp)) {
+                Transaction patch = new Transaction();
+                patch.amountCents = enriched.amountCents;
+                patch.merchant = extraMerchant;
+                patch.sourceApp = enriched.sourceApp;
+                patch.accountName = enriched.accountName;
+                store.fuseTransactionById(enriched.id, patch, false, false);
+                enriched = store.transactionById(enriched.id);
+            }
+        }
+
+        // 若补全出了明确商户且原账单仍待确认，检查是否已达高置信直接自动确认
+        if (enriched != null && enriched.confirmStatus == Transaction.CONFIRM_PENDING
+                && isAutoSaveEnabled(context)) {
+            ParsedPayment mergedPayment = toParsedPayment(enriched, payment.sourcePackage);
+            String mergedCat = ClassificationRules.inferCategory(
+                    enriched.rawText, enriched.sourceApp, enriched.merchant, enriched.type);
+            SmartPurposePredictor.PurposeSuggestion high = SmartPurposePredictor.highConfidenceSuggestion(
+                    context, store, mergedPayment, mergedCat);
+            if (high != null && store.confirmTransaction(enriched.id, high.category, high.tag, null, false)) {
+                NotificationHelper.cancelSmartConfirm(context, enriched);
+                PaymentAccessibilityService.dismissSmartConfirm(enriched.id);
+                enriched = store.transactionById(enriched.id);
+                refreshWidgets(context);
+                String msg = fusion.migrateAccountToIncoming
+                        ? ("银行实扣校正账户（" + oldAccount + " -> " + finalAccount + "）并自动归类：" + high.category + " / " + high.tag)
+                        : ("跨来源补全并自动归类：" + high.category + " / " + high.tag);
+                store.logAutoRecord("saved", payment.sourceApp, payment.rawText,
+                        msg, payment.amountCents, prior.id, finalAccount, "");
+                if (enriched != null) {
+                    NotificationHelper.showAutoSaved(context, enriched,
+                            fusion.migrateAccountToIncoming ? "已自动校正扣款账户" : null);
+                }
+                return true;
+            }
+        }
+
+        refreshWidgets(context);
+        boolean merchantImproved = enriched != null
+                && SmartPurposePredictor.hasExplicitMerchant(enriched.merchant, enriched.sourceApp)
+                && !enriched.merchant.equals(oldMerchant);
+        if (enriched != null) {
+            if (enriched.confirmStatus == Transaction.CONFIRM_PENDING) {
+                if (fusion.migrateAccountToIncoming || merchantImproved) {
+                    presentPending(context, store, enriched);
+                }
+            } else if (fusion.migrateAccountToIncoming) {
+                NotificationHelper.showAutoSaved(context, enriched, "已自动校正扣款账户");
+            }
+        }
+        String logMsg = fusion.migrateAccountToIncoming
+                ? ("银行实扣校正账户：" + oldAccount + " -> " + finalAccount + "，未重复扣款")
+                : "跨来源补全已有账单，未重复入账";
+        store.logAutoRecord("saved", payment.sourceApp, payment.rawText, logMsg,
+                payment.amountCents, prior.id, finalAccount, "");
+        return true;
+    }
+
     private static void finalizePairedTransfer(Context context, TransactionStore store,
                                                Transaction transfer, ParsedPayment payment, String logPrefix) {
         if (transfer.confirmStatus == Transaction.CONFIRM_PENDING) {
@@ -222,7 +388,7 @@ final class AutoSaveManager {
             PaymentAccessibilityService.dismissSmartConfirm(transfer.id);
         }
         RecentPaymentGate.shouldSkipAndRemember(context, payment);
-        RecentPaymentGate.rememberTransactionSource(context, transfer.id, payment);
+        RecentPaymentGate.rememberTransactionSource(context, transfer.id, payment, transfer.accountName);
         refreshWidgets(context);
         store.logAutoRecord("saved", payment.sourceApp, payment.rawText,
                 logPrefix + "：" + transfer.accountName + " -> " + transfer.targetAccountName,
@@ -280,7 +446,7 @@ final class AutoSaveManager {
         if (id <= 0) return store.hasNotificationKey(payment.notificationKey);
         tx.id = id;
         RecentPaymentGate.shouldSkipAndRemember(context, payment);
-        RecentPaymentGate.rememberTransactionSource(context, id, payment);
+        RecentPaymentGate.rememberTransactionSource(context, id, payment, fromAccount);
         refreshWidgets(context);
         store.logAutoRecord("saved", payment.sourceApp, raw,
                 "自动识别内部提现：" + fromAccount + " -> " + toAccount,
@@ -290,23 +456,7 @@ final class AutoSaveManager {
     }
 
     private static String extractMentionedBank(String raw) {
-        if (raw == null) return null;
-        if (containsAny(raw, "中国银行", "中行")) return "中国银行";
-        if (containsAny(raw, "交通银行", "交行")) return "交通银行";
-        if (containsAny(raw, "招商银行", "招行")) return "招商银行";
-        if (containsAny(raw, "浙商银行")) return "浙商银行";
-        if (containsAny(raw, "工商银行", "工行")) return "工商银行";
-        if (containsAny(raw, "农业银行", "农行")) return "农业银行";
-        if (containsAny(raw, "建设银行", "建行")) return "建设银行";
-        if (containsAny(raw, "邮储银行", "邮政储蓄")) return "邮储银行";
-        if (containsAny(raw, "中信银行")) return "中信银行";
-        if (containsAny(raw, "浦发银行")) return "浦发银行";
-        if (containsAny(raw, "平安银行")) return "平安银行";
-        if (containsAny(raw, "兴业银行")) return "兴业银行";
-        if (containsAny(raw, "民生银行")) return "民生银行";
-        if (containsAny(raw, "光大银行")) return "光大银行";
-        if (containsAny(raw, "广发银行")) return "广发银行";
-        return null;
+        return ClassificationRules.matchBankInText(raw);
     }
 
     private static void checkBudgetAlerts(Context context, TransactionStore store, Transaction tx) {
@@ -453,7 +603,7 @@ final class AutoSaveManager {
 
         RecentPaymentGate.shouldSkipAndRemember(context, payment);
         if (res.transactionId > 0) {
-            RecentPaymentGate.rememberTransactionSource(context, res.transactionId, payment);
+            RecentPaymentGate.rememberTransactionSource(context, res.transactionId, payment, bankAccount);
         }
         refreshWidgets(context);
 
