@@ -8,8 +8,8 @@ final class PaymentContextStore {
     private static final String PREFS = "payment_context_v2";
     private static final long MAX_AGE_MS = 180000L;
     private static final long PREVIEW_WALLET_MAX_AGE_MS = 30000L;
-    private static final long ZERO_AMOUNT_BANK_WINDOW_MS = 15000L;
-    private static final long ONLINE_BANK_FALLBACK_WINDOW_MS = 25000L;
+    private static final long ZERO_AMOUNT_BANK_WINDOW_MS = 30000L;
+    private static final long SHORT_SAME_AMOUNT_BANK_WINDOW_MS = 30000L;
 
     private PaymentContextStore() {}
 
@@ -226,11 +226,10 @@ final class PaymentContextStore {
                 if (RecentPaymentGate.bankIsOfflinePhysicalCard(bankRaw)) continue;
                 if (RecentPaymentGate.bankMentionsOtherPlatform(bankRaw, platform)) continue;
                 boolean explicitPlatform = RecentPaymentGate.bankMentionsPlatform(bankRaw, platform);
-                boolean onlineFallback = !strictPlatformRequired
-                        && Math.abs(prior.occurredAt - payment.occurredAt) <= ONLINE_BANK_FALLBACK_WINDOW_MS
-                        && RecentPaymentGate.bankMentionsOnlineChannel(bankRaw)
+                boolean shortSameAmountFallback = !strictPlatformRequired
+                        && Math.abs(prior.occurredAt - payment.occurredAt) <= SHORT_SAME_AMOUNT_BANK_WINDOW_MS
                         && !RecentPaymentGate.hasAnyWalletSource(context, prior.id);
-                if (!explicitPlatform && !onlineFallback) continue;
+                if (!explicitPlatform && !shortSameAmountFallback) continue;
                 if (safe(prior.accountName).isEmpty() || "未确认账户".equals(prior.accountName)) continue;
                 if (SmartPurposePredictor.hasExplicitMerchant(prior.merchant, prior.sourceApp)
                         && SmartPurposePredictor.hasExplicitMerchant(payment.merchant, payment.sourceApp)
@@ -255,7 +254,11 @@ final class PaymentContextStore {
         long age = now - seen;
         if (seen <= 0 || age < 0 || age > MAX_AGE_MS) return false;
         String cachedType = prefs.getString(platform + ".type", "");
-        if (!RecentPaymentGate.isCompatibleCrossSourceType(payment.type, cachedType)) return false;
+        boolean zeroAmountGenericBank = payment.amountCents <= 0 && isGenericDirectionBankNotice(payment.rawText);
+        boolean typeCompatible = zeroAmountGenericBank
+                ? ("expense".equals(cachedType) || "refund".equals(cachedType))
+                : RecentPaymentGate.isCompatibleCrossSourceType(payment.type, cachedType);
+        if (!typeCompatible) return false;
         long amount = prefs.getLong(platform + ".amount", 0L);
         if (amount <= 0 || (payment.amountCents > 0 && amount != payment.amountCents)) return false;
         if (payment.occurredAt > 0 && Math.abs(payment.occurredAt - seen) > MAX_AGE_MS) return false;
@@ -278,7 +281,6 @@ final class PaymentContextStore {
         }
 
         boolean explicitPlatform = RecentPaymentGate.bankMentionsPlatform(raw, platform);
-        boolean onlineChannel = RecentPaymentGate.bankMentionsOnlineChannel(raw);
         boolean sameBank = !bankAccount.isEmpty() && bankAccount.equals(cachedAccount);
         boolean otherBank = ClassificationRules.isBankAccountName(cachedAccount) && !sameBank;
         if (otherBank) return false;
@@ -289,12 +291,14 @@ final class PaymentContextStore {
             return false;
         }
 
-        // 银行隐藏金额通知（amountCents == 0）
+        // 银行隐藏金额通知（如中国银行“您有1条消息 借记卡动账提醒”，无金额且无“微信/财付通”字样）：
+        // 在 30 秒内可直接配对同一笔未标明付款方式的微信/支付宝已支付通知，借用其金额与方向！
         if (payment.amountCents <= 0) {
-            boolean resultScreen = cachedFromResult || containsAny(cachedRaw, "支付成功", "付款成功", "交易成功");
+            boolean resultScreen = cachedFromResult
+                    || containsAny(cachedRaw, "支付成功", "付款成功", "交易成功", "已支付", "退款到账", "已退款");
             if (age > ZERO_AMOUNT_BANK_WINDOW_MS || !resultScreen) return false;
-            if (sameBank) return true;
-            return "未确认账户".equals(cachedAccount) && explicitPlatform;
+            return sameBank || "未确认账户".equals(cachedAccount)
+                    || (RecentPaymentGate.isWalletAccountForPlatform(cachedAccount, platform) && !cachedFromResult);
         }
 
         if (sameBank) {
@@ -302,23 +306,34 @@ final class PaymentContextStore {
         }
         if ("未确认账户".equals(cachedAccount)) {
             return explicitPlatform
-                    || (age <= ONLINE_BANK_FALLBACK_WINDOW_MS && cachedFromResult && onlineChannel);
+                    || (age <= SHORT_SAME_AMOUNT_BANK_WINDOW_MS && cachedFromResult);
         }
-        // 仅在预览态猜成钱包余额、而银行端明确携带“财付通/微信”或“支付宝/蚂蚁”时，以银行实扣为准
+        // 仅在预览态猜成钱包余额、而银行端明确携带渠道或 30 秒内同金额实扣到达时，以银行实扣为准
         return RecentPaymentGate.isWalletAccountForPlatform(cachedAccount, platform)
                 && !cachedFromResult
-                && explicitPlatform;
+                && (explicitPlatform || age <= SHORT_SAME_AMOUNT_BANK_WINDOW_MS);
     }
 
     private static void mergeWalletIntoBank(SharedPreferences prefs, String platform, ParsedPayment payment) {
         if (payment.amountCents <= 0) {
             payment.amountCents = prefs.getLong(platform + ".amount", 0L);
+            String cachedType = prefs.getString(platform + ".type", "");
+            if (isGenericDirectionBankNotice(payment.rawText)
+                    && ("expense".equals(cachedType) || "refund".equals(cachedType))) {
+                payment.type = cachedType;
+            }
         }
         String merchant = prefs.getString(platform + ".merchant", "");
         if (SmartPurposePredictor.hasExplicitMerchant(merchant, platform)
                 && !SmartPurposePredictor.hasExplicitMerchant(payment.merchant, payment.sourceApp)) {
             payment.merchant = merchant;
         }
+    }
+
+    static boolean isGenericDirectionBankNotice(String raw) {
+        String text = safe(raw).replace("借记卡", "");
+        return !containsAny(text, "支出", "消费", "扣款", "付款", "转出", "取现", "借记",
+                "入账", "到账", "收入", "转入", "收款", "贷记", "来账", "退款");
     }
 
     private static String resolveBankAccount(Context context, ParsedPayment payment) {

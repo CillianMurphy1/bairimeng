@@ -20,13 +20,17 @@ final class RecentPaymentGate {
     private static final String KEY_REMINDED_ORDERED = "reminded_ordered";
     private static final String KEY_TENTATIVE_WALLETS = "tentative_wallets";
     private static final String KEY_PENDING_REMINDERS = "pending_wallet_reminders";
+    private static final String KEY_PENDING_ZERO_BANKS = "pending_zero_banks";
     private static final int MAX_KEYS = 240;
     private static final int MAX_REMINDERS = 60;
     static final long CROSS_SOURCE_FUSION_WINDOW_MS = 180000L;
     static final long BANK_APP_SMS_FUSION_WINDOW_MS = 120000L;
     static final long SAME_APP_CAPTURE_WINDOW_MS = 15000L;
-    static final long ONLINE_CHANNEL_FALLBACK_WINDOW_MS = 25000L;
-    static final long WALLET_DEFER_MS = 3500L;
+    static final long SHORT_SAME_AMOUNT_BANK_WINDOW_MS = 30000L;
+    static final long ZERO_AMOUNT_BANK_PAIR_WINDOW_MS = 30000L;
+    static final long LATE_ZERO_AMOUNT_BANK_MIGRATE_WINDOW_MS = 60000L;
+    static final long WALLET_DEFER_MS = 5000L;
+    static final long ZERO_AMOUNT_BANK_DEFER_MS = 5000L;
     private static final long REMINDER_RETENTION_MS = 300000L;
     private static final Pattern ORDER_REF_PATTERN = Pattern.compile("(?:交易单号|订单号|商户单号)[:：\\s]*([a-zA-Z0-9-]{4,})");
 
@@ -51,6 +55,18 @@ final class RecentPaymentGate {
         long createdAt;
         String merchant;
         String capture; // "access" or "notify"
+        boolean shown;
+        boolean consumed;
+    }
+
+    static final class PendingZeroBank {
+        String key;
+        String bankAccount;
+        String bankChannel;
+        String type;
+        String rawText;
+        long occurredAt;
+        long createdAt;
         boolean shown;
         boolean consumed;
     }
@@ -110,6 +126,15 @@ final class RecentPaymentGate {
             editor.putLong("tx:" + payment.notificationKey, id);
         }
         editor.apply();
+    }
+
+    static synchronized void rememberRawChannel(Context context, long id, String channelKey) {
+        if (id <= 0 || safe(channelKey).isEmpty()) return;
+        SharedPreferences prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        LinkedHashSet<String> sources = readOrderedSet(prefs, KEY_SOURCES_ORDERED, "sources");
+        sources.add(id + "|" + channelKey);
+        trim(sources);
+        prefs.edit().putString(KEY_SOURCES_ORDERED, encodeOrderedSet(sources)).remove("sources").apply();
     }
 
     static synchronized void markTentativeWallet(Context context, long txId) {
@@ -209,10 +234,9 @@ final class RecentPaymentGate {
                 if (bankIsOfflinePhysicalCard(bankRaw)) continue;
                 if (bankMentionsOtherPlatform(bankRaw, platform)) continue;
                 boolean explicitPlatform = bankMentionsPlatform(bankRaw, platform);
-                boolean onlineFallback = gap <= ONLINE_CHANNEL_FALLBACK_WINDOW_MS
-                        && bankMentionsOnlineChannel(bankRaw)
+                boolean shortSameAmount = gap <= SHORT_SAME_AMOUNT_BANK_WINDOW_MS
                         && !hasAnyWalletSourceInSet(sources, prior.id);
-                if (explicitPlatform || onlineFallback) {
+                if (explicitPlatform || shortSameAmount) {
                     boolean upgradeRefund = "income".equals(prior.type) && "refund".equals(payment.type);
                     return new FusionMatch(prior, false, upgradeRefund);
                 }
@@ -266,24 +290,25 @@ final class RecentPaymentGate {
                 return new FusionMatch(prior, false, upgradeRefund);
             }
 
-            // A2：自愈校正 —— 微信先以试探态/弱证据记到了“微信零钱”，银行随后带着明确的“财付通/微信”实扣到达
+            // A2：自愈校正 —— 微信先以试探态/默认零钱落库，银行随后带着明确“财付通/微信”或 30 秒内同金额非刷卡实扣到达
+            boolean bankPlatformLinked = bankExplicitPlatform || gap <= SHORT_SAME_AMOUNT_BANK_WINDOW_MS;
             if (oldIsWallet && newIsBank
                     && isWalletAccountForPlatform(walletAccount, walletSource)
-                    && bankExplicitPlatform
+                    && bankPlatformLinked
                     && !hasAnyBankSourceInSet(sources, prior.id)) {
                 boolean explicitProof = ClassificationRules.hasExplicitWalletProof(walletRaw, walletAccount);
-                if (priorTentativeWallet || !explicitProof) {
+                if (!explicitProof && (priorTentativeWallet || bankExplicitPlatform || gap <= SHORT_SAME_AMOUNT_BANK_WINDOW_MS)) {
                     return new FusionMatch(prior, true, upgradeRefund);
                 }
                 return null;
             }
 
-            // A3：反向防双扣 —— 银行先带着“财付通/微信”入账，钱包随后以非明确余额证据到达
+            // A3：反向防双扣 —— 银行先入账，钱包随后以非明确余额证据到达
             if (oldIsBank && newIsWallet
                     && isWalletAccountForPlatform(walletAccount, walletSource)
-                    && bankExplicitPlatform) {
+                    && bankPlatformLinked) {
                 boolean incomingExplicitProof = ClassificationRules.hasExplicitWalletProof(walletRaw, walletAccount);
-                if (!safe(payment.previewWalletAccount).isEmpty() || !incomingExplicitProof) {
+                if (!incomingExplicitProof) {
                     return new FusionMatch(prior, false, upgradeRefund);
                 }
                 return null;
@@ -521,7 +546,164 @@ final class RecentPaymentGate {
             return false;
         }
         return bankMentionsPlatform(bankRaw, item.platform)
-                || (gap <= ONLINE_CHANNEL_FALLBACK_WINDOW_MS && bankMentionsOnlineChannel(bankRaw));
+                || gap <= SHORT_SAME_AMOUNT_BANK_WINDOW_MS;
+    }
+
+    static synchronized boolean hasMatchingUnconsumedPendingWalletReminder(Context context, ParsedPayment bankPayment) {
+        if (bankPayment == null || bankPayment.amountCents <= 0) return false;
+        long now = System.currentTimeMillis();
+        long occurredAt = bankPayment.occurredAt > 0 ? bankPayment.occurredAt : now;
+        SharedPreferences prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        for (PendingReminder item : pruneReminders(readReminders(prefs), now)) {
+            if (item.consumed || item.amountCents != bankPayment.amountCents) continue;
+            if (!isCompatibleCrossSourceType(bankPayment.type, item.type)) continue;
+            long gap = Math.abs(item.occurredAt - occurredAt);
+            if (gap > CROSS_SOURCE_FUSION_WINDOW_MS) continue;
+            if (bankMatchesWalletReminder(bankPayment, item, gap)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * 登记 0 金额银行隐藏动账提醒（如中国银行“您有1条消息 借记卡动账提醒”），
+     * 短暂等待 5 秒看是否紧随微信/支付宝已支付通知，避免银行先到时立刻弹出“金额待填写”。
+     */
+    static synchronized boolean registerPendingZeroAmountBank(Context context, ParsedPayment bankPayment, String bankAccount) {
+        if (bankPayment == null || safe(bankPayment.notificationKey).isEmpty()
+                || safe(bankAccount).isEmpty() || "未确认账户".equals(bankAccount)) {
+            return false;
+        }
+        long now = System.currentTimeMillis();
+        long occurredAt = bankPayment.occurredAt > 0 ? bankPayment.occurredAt : now;
+        SharedPreferences prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        List<PendingZeroBank> list = pruneZeroBanks(readZeroBanks(prefs), now);
+        for (PendingZeroBank item : list) {
+            if (item.key.equals(bankPayment.notificationKey)) {
+                return false;
+            }
+        }
+        for (PendingZeroBank item : list) {
+            if (!item.consumed && bankAccount.equals(item.bankAccount)
+                    && Math.abs(item.occurredAt - occurredAt) <= 5000L) {
+                return false;
+            }
+        }
+        PendingZeroBank entry = new PendingZeroBank();
+        entry.key = bankPayment.notificationKey;
+        entry.bankAccount = bankAccount;
+        entry.bankChannel = channel(bankPayment, bankAccount);
+        entry.type = safe(bankPayment.type);
+        entry.rawText = safe(bankPayment.rawText);
+        entry.occurredAt = occurredAt;
+        entry.createdAt = now;
+        entry.shown = false;
+        entry.consumed = false;
+        list.add(entry);
+        writeZeroBanks(prefs, list);
+        return true;
+    }
+
+    static synchronized boolean isPendingZeroAmountBankConsumed(Context context, String notificationKey) {
+        if (safe(notificationKey).isEmpty()) return false;
+        SharedPreferences prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        for (PendingZeroBank item : readZeroBanks(prefs)) {
+            if (notificationKey.equals(item.key)) {
+                return item.consumed;
+            }
+        }
+        return false;
+    }
+
+    static synchronized void markPendingZeroAmountBankShown(Context context, String notificationKey) {
+        if (safe(notificationKey).isEmpty()) return;
+        SharedPreferences prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        List<PendingZeroBank> list = pruneZeroBanks(readZeroBanks(prefs), System.currentTimeMillis());
+        boolean changed = false;
+        for (PendingZeroBank item : list) {
+            if (notificationKey.equals(item.key)) {
+                item.shown = true;
+                changed = true;
+            }
+        }
+        if (changed) writeZeroBanks(prefs, list);
+    }
+
+    /**
+     * 当微信/支付宝已支付通知到达时，检查最近 30 秒内是否有先到的 0 金额银行动账提醒（如中行“借记卡动账提醒”）；
+     * 若命中则核销该银行待填金额弹窗，把这笔消费直接记入对应银行卡！
+     */
+    static synchronized PendingZeroBank consumeMatchingPendingZeroAmountBank(Context context, ParsedPayment walletPayment) {
+        if (walletPayment == null || walletPayment.amountCents <= 0 || !isWalletSource(walletPayment)) return null;
+        if (!("expense".equals(walletPayment.type) || "refund".equals(walletPayment.type))) return null;
+        String platform = walletPlatformOf(walletPayment);
+        if (platform.isEmpty()) return null;
+        long now = System.currentTimeMillis();
+        long occurredAt = walletPayment.occurredAt > 0 ? walletPayment.occurredAt : now;
+        SharedPreferences prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        List<PendingZeroBank> list = pruneZeroBanks(readZeroBanks(prefs), now);
+        PendingZeroBank best = null;
+        long bestGap = Long.MAX_VALUE;
+        for (PendingZeroBank item : list) {
+            if (item.consumed || safe(item.bankAccount).isEmpty()) continue;
+            long gap = Math.abs(item.occurredAt - occurredAt);
+            if (gap > ZERO_AMOUNT_BANK_PAIR_WINDOW_MS) continue;
+            if (bankIsOfflinePhysicalCard(item.rawText) || bankMentionsOtherPlatform(item.rawText, platform)) continue;
+            boolean generic = PaymentContextStore.isGenericDirectionBankNotice(item.rawText);
+            if (!generic && !isCompatibleCrossSourceType(item.type, walletPayment.type)) continue;
+            if (gap < bestGap) {
+                bestGap = gap;
+                best = item;
+            }
+        }
+        if (best != null) {
+            best.consumed = true;
+            writeZeroBanks(prefs, list);
+            NotificationHelper.cancelPending(context, best.key);
+        }
+        return best;
+    }
+
+    /**
+     * 当 0 金额银行推送迟到（超过 5 秒宽限期，微信已经按默认零钱记成试探账单）时，
+     * 在 60 秒内定位该笔尚未绑定银行的试探零钱账单，以便原子迁移为真实银行卡扣款。
+     */
+    static synchronized Transaction findTentativeWalletForZeroAmountBank(Context context, TransactionStore store,
+                                                                         ParsedPayment bankPayment, String bankAccount) {
+        if (bankPayment == null || store == null || safe(bankAccount).isEmpty() || "未确认账户".equals(bankAccount)) {
+            return null;
+        }
+        String bankRaw = safe(bankPayment.rawText);
+        if (bankIsOfflinePhysicalCard(bankRaw)) return null;
+        long now = System.currentTimeMillis();
+        long occurredAt = bankPayment.occurredAt > 0 ? bankPayment.occurredAt : now;
+        SharedPreferences prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        LinkedHashSet<String> sources = readOrderedSet(prefs, KEY_SOURCES_ORDERED, "sources");
+        LinkedHashSet<String> tentativeWallets = readOrderedSet(prefs, KEY_TENTATIVE_WALLETS, null);
+        boolean generic = PaymentContextStore.isGenericDirectionBankNotice(bankRaw);
+
+        Transaction best = null;
+        long bestGap = Long.MAX_VALUE;
+        for (Transaction prior : store.recent(40)) {
+            if (!isWalletPlatform(prior.sourceApp)) continue;
+            if (!isWalletAccountForPlatform(prior.accountName, prior.sourceApp)) continue;
+            if (!tentativeWallets.contains(String.valueOf(prior.id))) continue;
+            if (hasAnyBankSourceInSet(sources, prior.id)) continue;
+            if (ClassificationRules.hasExplicitWalletProof(prior.rawText, prior.accountName)) continue;
+            if (bankMentionsOtherPlatform(bankRaw, prior.sourceApp)) continue;
+            boolean typeOk = generic
+                    ? ("expense".equals(prior.type) || "refund".equals(prior.type))
+                    : isCompatibleCrossSourceType(prior.type, bankPayment.type);
+            if (!typeOk) continue;
+            long gap = Math.abs(prior.occurredAt - occurredAt);
+            if (gap > LATE_ZERO_AMOUNT_BANK_MIGRATE_WINDOW_MS) continue;
+            if (gap < bestGap) {
+                bestGap = gap;
+                best = prior;
+            }
+        }
+        return best;
     }
 
     private static boolean hasConflictingOrderOrMerchant(String oldRaw, String oldMerchant, String oldSource,
@@ -749,6 +931,64 @@ final class RecentPaymentGate {
             }
         }
         prefs.edit().putString(KEY_PENDING_REMINDERS, array.toString()).apply();
+    }
+
+    private static List<PendingZeroBank> readZeroBanks(SharedPreferences prefs) {
+        List<PendingZeroBank> result = new ArrayList<>();
+        String json = prefs.getString(KEY_PENDING_ZERO_BANKS, null);
+        if (json == null || json.isEmpty()) return result;
+        try {
+            JSONArray array = new JSONArray(json);
+            for (int i = 0; i < array.length(); i++) {
+                JSONObject o = array.optJSONObject(i);
+                if (o == null) continue;
+                PendingZeroBank item = new PendingZeroBank();
+                item.key = o.optString("k", "");
+                item.bankAccount = o.optString("b", "");
+                item.bankChannel = o.optString("ch", "");
+                item.type = o.optString("t", "");
+                item.rawText = o.optString("r", "");
+                item.occurredAt = o.optLong("o", 0L);
+                item.createdAt = o.optLong("c", 0L);
+                item.shown = o.optBoolean("s", false);
+                item.consumed = o.optBoolean("x", false);
+                if (!item.key.isEmpty()) result.add(item);
+            }
+        } catch (Exception ignored) {
+        }
+        return result;
+    }
+
+    private static List<PendingZeroBank> pruneZeroBanks(List<PendingZeroBank> items, long now) {
+        List<PendingZeroBank> kept = new ArrayList<>();
+        for (PendingZeroBank item : items) {
+            if (now - item.createdAt <= REMINDER_RETENTION_MS) {
+                kept.add(item);
+            }
+        }
+        while (kept.size() > MAX_REMINDERS) kept.remove(0);
+        return kept;
+    }
+
+    private static void writeZeroBanks(SharedPreferences prefs, List<PendingZeroBank> items) {
+        JSONArray array = new JSONArray();
+        for (PendingZeroBank item : items) {
+            try {
+                JSONObject o = new JSONObject();
+                o.put("k", item.key);
+                o.put("b", item.bankAccount);
+                o.put("ch", item.bankChannel);
+                o.put("t", item.type);
+                o.put("r", item.rawText);
+                o.put("o", item.occurredAt);
+                o.put("c", item.createdAt);
+                o.put("s", item.shown);
+                o.put("x", item.consumed);
+                array.put(o);
+            } catch (Exception ignored) {
+            }
+        }
+        prefs.edit().putString(KEY_PENDING_ZERO_BANKS, array.toString()).apply();
     }
 
     private static LinkedHashSet<String> readOrderedSet(SharedPreferences prefs, String jsonKey, String legacySetKey) {

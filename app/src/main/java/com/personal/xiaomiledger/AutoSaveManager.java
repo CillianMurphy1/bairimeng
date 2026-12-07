@@ -46,21 +46,73 @@ final class AutoSaveManager {
             return true;
         }
         payment = PaymentContextStore.enrichBankPayment(context, payment);
-        if (payment.amountCents <= 0) return false;
-        String category = ClassificationRules.inferCategory(payment.rawText, payment.sourceApp, payment.merchant, payment.type);
         String inferred = store.inferAccount(payment.rawText, payment.sourceApp);
-        boolean usedPreviewWallet = false;
+        // 银行隐藏金额推送（如中行“您有1条消息 借记卡动账提醒”，amountCents==0）迟到时，
+        // 若最近 60 秒内已有未绑定银行的试探零钱账单，自动补全金额并原子迁移至真实银行卡！
+        if (payment.amountCents <= 0) {
+            if (PaymentContextStore.isBankSource(payment)
+                    && inferred != null && !inferred.isEmpty() && !"未确认账户".equals(inferred)) {
+                Transaction tentative = RecentPaymentGate.findTentativeWalletForZeroAmountBank(
+                        context, store, payment, inferred);
+                if (tentative != null) {
+                    payment.amountCents = tentative.amountCents;
+                    if (PaymentContextStore.isGenericDirectionBankNotice(payment.rawText)) {
+                        payment.type = tentative.type;
+                    }
+                    String migrateCategory = ClassificationRules.inferCategory(
+                            payment.rawText, payment.sourceApp, payment.merchant, payment.type);
+                    Transaction incomingMigrate = buildTransaction(payment, inferred, migrateCategory);
+                    RecentPaymentGate.FusionMatch lateMatch = new RecentPaymentGate.FusionMatch(tentative, true, false);
+                    if (applyFusionMatch(context, store, lateMatch, incomingMigrate, payment)) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+        String category = ClassificationRules.inferCategory(payment.rawText, payment.sourceApp, payment.merchant, payment.type);
+        boolean usedTentativeWallet = false;
         String account = inferred;
         if (account == null || account.isEmpty() || "未确认账户".equals(account)) {
             if (payment.inferredAccountHint != null
                     && !payment.inferredAccountHint.isEmpty()
                     && !"未确认账户".equals(payment.inferredAccountHint)) {
                 account = payment.inferredAccountHint;
-            } else if (allowPreviewWallet
-                    && payment.previewWalletAccount != null
-                    && !payment.previewWalletAccount.isEmpty()) {
+            }
+        }
+        // 钱包通知（如“微信支付 已支付¥16.00”）到达时，先检查是否有先到的 0 金额银行动账提醒（如中行“借记卡动账提醒”）
+        if (RecentPaymentGate.isWalletSource(payment)
+                && (account == null || account.isEmpty() || "未确认账户".equals(account))) {
+            RecentPaymentGate.PendingZeroBank pairedBank =
+                    RecentPaymentGate.consumeMatchingPendingZeroAmountBank(context, payment);
+            if (pairedBank != null && pairedBank.bankAccount != null && !pairedBank.bankAccount.isEmpty()) {
+                account = pairedBank.bankAccount;
+                payment.inferredAccountHint = pairedBank.bankAccount;
+                payment.previewWalletAccount = null;
+                payment.pairedBankChannel = pairedBank.bankChannel;
+                if (pairedBank.rawText != null && !pairedBank.rawText.isEmpty()
+                        && (payment.rawText == null || !payment.rawText.contains(pairedBank.rawText))) {
+                    payment.rawText = (payment.rawText == null ? "" : payment.rawText + " ") + pairedBank.rawText;
+                }
+            }
+        }
+        // 宽限期（5秒）结束仍无银行动账通知：
+        // 微信通知本身不会写“微信零钱”（只显示“微信支付 已支付¥XX”），此时默认归入“微信零钱”（支付宝归入“支付宝余额”），
+        // 并标记为试探态，若后续 60~180 秒内仍有迟到的银行动账/短信到达，会自动原子回退零钱并迁移至银行卡！
+        if ((account == null || account.isEmpty() || "未确认账户".equals(account))
+                && allowPreviewWallet && RecentPaymentGate.isWalletSource(payment)) {
+            if (payment.previewWalletAccount != null && !payment.previewWalletAccount.isEmpty()) {
                 account = payment.previewWalletAccount;
-                usedPreviewWallet = true;
+                usedTentativeWallet = true;
+            } else {
+                String platform = RecentPaymentGate.walletPlatformOf(payment);
+                if ("微信".equals(platform)) {
+                    account = "微信零钱";
+                    usedTentativeWallet = true;
+                } else if ("支付宝".equals(platform)) {
+                    account = "支付宝余额";
+                    usedTentativeWallet = true;
+                }
             }
         }
         if (account == null || account.isEmpty() || "未确认账户".equals(account)) {
@@ -143,7 +195,13 @@ final class AutoSaveManager {
 
         Transaction tx = buildTransaction(payment, account, category);
 
+        boolean bankHasFreshPendingWallet = isBankMovement
+                && RecentPaymentGate.hasMatchingUnconsumedPendingWalletReminder(context, payment);
         RecentPaymentGate.FusionMatch fusion = RecentPaymentGate.findFusionMatch(context, store, tx, payment);
+        // 若刚有一笔未落库的同金额钱包提醒正等待配对，切勿把银行实扣误迁去覆盖更早那笔已落库的旧零钱账单
+        if (fusion != null && fusion.migrateAccountToIncoming && bankHasFreshPendingWallet) {
+            fusion = null;
+        }
         if (fusion != null && applyFusionMatch(context, store, fusion, tx, payment)) {
             if (RecentPaymentGate.isWalletSource(payment)) {
                 RecentPaymentGate.markPendingWalletReminderConsumed(context, payment.notificationKey);
@@ -196,7 +254,10 @@ final class AutoSaveManager {
         tx.id = id;
         RecentPaymentGate.shouldSkipAndRemember(context, payment);
         RecentPaymentGate.rememberTransactionSource(context, id, payment, account);
-        if (usedPreviewWallet) {
+        if (payment.pairedBankChannel != null && !payment.pairedBankChannel.isEmpty()) {
+            RecentPaymentGate.rememberRawChannel(context, id, payment.pairedBankChannel);
+        }
+        if (usedTentativeWallet) {
             RecentPaymentGate.markTentativeWallet(context, id);
         }
         if (RecentPaymentGate.isWalletSource(payment)) {
@@ -278,6 +339,45 @@ final class AutoSaveManager {
             String inferredAccount = store.inferAccount(payment.rawText, payment.sourceApp);
             store.logAutoRecord("recognized", payment.sourceApp, payment.rawText,
                     recognizedLogMsg, payment.amountCents, 0L,
+                    "未确认账户".equals(inferredAccount) ? "" : inferredAccount,
+                    payment.notificationKey == null ? "" : payment.notificationKey);
+            NotificationHelper.showPending(context, payment);
+        } catch (RuntimeException ignored) {
+        }
+    }
+
+    /**
+     * 判断是否为无金额的银行隐私动账推送（如中国银行“您有1条消息 借记卡动账提醒”），
+     * 需要延迟 5 秒等待可能紧随其后的微信/支付宝已支付通知来补全金额，避免立刻弹出“金额待填写”。
+     */
+    static boolean shouldDeferZeroAmountBank(TransactionStore store, ParsedPayment payment) {
+        if (payment == null || payment.amountCents > 0 || !PaymentContextStore.isBankSource(payment)) {
+            return false;
+        }
+        String bankAccount = store.inferAccount(payment.rawText, payment.sourceApp);
+        return bankAccount != null && !bankAccount.isEmpty() && !"未确认账户".equals(bankAccount);
+    }
+
+    static synchronized void finishDeferredZeroAmountBank(Context context, ParsedPayment payment) {
+        if (context == null || payment == null) return;
+        if (RecentPaymentGate.isPendingZeroAmountBankConsumed(context, payment.notificationKey)) {
+            return;
+        }
+        try (TransactionStore store = new TransactionStore(context)) {
+            if (tryAutoSave(context, store, payment, true)) {
+                return;
+            }
+            if (RecentPaymentGate.isPendingZeroAmountBankConsumed(context, payment.notificationKey)) {
+                return;
+            }
+            if (RecentPaymentGate.wasReminded(context, payment)) {
+                return;
+            }
+            RecentPaymentGate.markReminded(context, payment);
+            RecentPaymentGate.markPendingZeroAmountBankShown(context, payment.notificationKey);
+            String inferredAccount = store.inferAccount(payment.rawText, payment.sourceApp);
+            store.logAutoRecord("recognized", payment.sourceApp, payment.rawText,
+                    "金额或账户待补全，已发出提醒", payment.amountCents, 0L,
                     "未确认账户".equals(inferredAccount) ? "" : inferredAccount,
                     payment.notificationKey == null ? "" : payment.notificationKey);
             NotificationHelper.showPending(context, payment);

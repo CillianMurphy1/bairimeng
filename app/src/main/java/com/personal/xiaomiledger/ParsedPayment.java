@@ -13,4 +13,6 @@ final class ParsedPayment {
     String inferredAccountHint;
     /** Transient wallet account ("微信零钱"/"支付宝余额") inferred ONLY from pre-payment preview screen. */
     String previewWalletAccount;
+    /** Transient paired bank channel key when a wallet payment consumes a pending 0-amount bank alert. */
+    String pairedBankChannel;
 }
