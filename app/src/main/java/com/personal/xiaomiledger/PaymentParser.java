@@ -111,7 +111,7 @@ final class PaymentParser {
     private static final Pattern AMOUNT_PATTERN = Pattern.compile(
             "(?:人民币|RMB|CNY|￥|¥)?\\s*([0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\\.([0-9]{1,2}))?(?![0-9,.])\\s*元?");
     private static final Pattern LABELED_AMOUNT_PATTERN = Pattern.compile(
-            "(?:实付|实付款|支付金额|付款金额|订单金额|合计|共计|扣款金额|消费金额|交易金额|支出金额|入账金额|到账金额|退款金额)[:：\\s]*(?:人民币|RMB|CNY|￥|¥)?\\s*([0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\\.([0-9]{1,2}))?(?![0-9,.])\\s*元?");
+            "(?:实付|实付款|支付金额|付款金额|订单金额|合计|共计|扣款金额|消费金额|交易金额|支出金额|入账金额|到账金额|退款金额|转入金额|转出金额|提现金额|充值金额|转入成功|成功转入|转出成功|转出申请已提交|提现成功|提现申请已提交)[:：\\s]*(?:人民币|RMB|CNY|￥|¥)?\\s*([0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\\.([0-9]{1,2}))?(?![0-9,.])\\s*元?");
     private static final Pattern BANK_AMOUNT_PATTERN = Pattern.compile(
             "(?:消费|支出|扣款|付款|支付|转出|取现|缴费|借记|入账|到账|转入|收款|收到|存入|贷记|来账|退款|充值|增加|金额|买入|买金|购金|购买|卖金|卖出|赎回|打款|资金)[^0-9￥¥]{0,24}(?:人民币|RMB|CNY|￥|¥)?\\s*([0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\\.([0-9]{1,2}))?(?![0-9,.])\\s*元?");
     private static final Pattern GOLD_AMOUNT_PATTERN = Pattern.compile(
@@ -389,10 +389,13 @@ final class PaymentParser {
         if (isExplicitRefundNotice(raw)) {
             return "refund";
         }
-        if (containsAny(raw, "到账", "入账", "收到转账", "转账已收款", "已收款", "转入", "收入", "收款到账", "红包已到账")) {
+        if (containsAny(raw, "转出", "提现") && !containsAny(raw, "转入成功", "成功转入", "转入余额宝", "余额宝转入")) {
+            return "expense";
+        }
+        if (containsAny(raw, "到账", "入账", "收到转账", "转账已收款", "已收款", "转入", "收入", "收款到账", "红包已到账", "存入成功", "充值成功")) {
             return "income";
         }
-        if (containsAny(raw, "支付", "付款", "消费", "扣款", "支出", "已付", "交易成功", "扫码", "动账提醒", "车费已扣", "已自动扣款")) {
+        if (containsAny(raw, "支付", "付款", "消费", "扣款", "支出", "已付", "交易成功", "扫码", "动账提醒", "车费已扣", "已自动扣款", "转出", "提现")) {
             return "expense";
         }
         return null;
@@ -659,6 +662,10 @@ final class PaymentParser {
                 && containsAny(raw, "领取", "点击", "链接", "http", "回复", "退订", "用券", "可享", "参与", "规则", "到期")) {
             return true;
         }
+        if (containsAny(raw, "体验金", "提现券", "收益攻略", "最高可买入")
+                && !containsAny(raw, "转入成功", "成功转入", "已转入余额宝", "转出成功", "提现成功", "支付成功", "付款成功")) {
+            return true;
+        }
         return containsAny(raw, "充值30元到账35元", "充30元到账35元", "充值可享", "充值优惠", "用券充值");
     }
 
@@ -689,10 +696,18 @@ final class PaymentParser {
 
     private static Long findLabeledAmount(String raw) {
         Matcher matcher = LABELED_AMOUNT_PATTERN.matcher(raw);
-        if (!matcher.find()) {
-            return null;
+        while (matcher.find()) {
+            int numStart = matcher.start(1);
+            int numEnd = matcher.end(2) >= 0 ? matcher.end(2) : matcher.end(1);
+            if (isInvalidAmountContext(raw, numStart, numEnd)) {
+                continue;
+            }
+            Long cents = centsFromGroups(matcher.group(1), matcher.group(2));
+            if (cents != null) {
+                return cents;
+            }
         }
-        return centsFromGroups(matcher.group(1), matcher.group(2));
+        return null;
     }
 
     static Long findGoldAmount(String raw) {
@@ -773,7 +788,7 @@ final class PaymentParser {
     }
 
     private static final Pattern INVALID_AMOUNT_PREFIX = Pattern.compile(
-            "(?:尾号|卡号|账号|账户号|订单号|交易单号|商户单号|流水号|单号|编号|余额|剩余|可用|限额|额度|授信|第)[:：\\s*为约共达近有]*(?:(?:人民币|RMB|CNY|￥|¥)\\s*)?$");
+            "(?:尾号|卡号|账号|账户号|订单号|交易单号|商户单号|流水号|单号|编号|(?<!转入|退回|存入|到账)余额|剩余|可用|限额|额度|授信|第)[:：\\s*为约共达近有]*(?:(?:人民币|RMB|CNY|￥|¥)\\s*)?$");
 
     private static boolean isInvalidAmountContext(String raw, int numStart, int numEnd) {
         String before = raw.substring(Math.max(0, numStart - 16), numStart);
@@ -955,7 +970,8 @@ final class PaymentParser {
     static boolean looksPaymentRelated(String rawText) {
         if (rawText == null || rawText.isEmpty()) return false;
         return containsAny(rawText, "支付", "付款", "消费", "扣款", "入账", "到账", "收款",
-                "退款", "退回", "转账", "动账", "账户变动", "银行卡", "借记卡", "买金", "卖金", "积存金", "长安通");
+                "退款", "退回", "转账", "转入", "转出", "提现", "充值", "余额宝",
+                "动账", "账户变动", "银行卡", "借记卡", "买金", "卖金", "积存金", "长安通");
     }
 
     static String sourceNameForPackage(String packageName) {

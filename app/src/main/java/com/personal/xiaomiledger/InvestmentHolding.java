@@ -17,7 +17,21 @@ final class InvestmentHolding {
         return Math.round(quantity * avgCost * 100.0);
     }
 
+    boolean isYuebao() {
+        return "yuebao".equals(assetType);
+    }
+
+    long estimatedDailyYieldCents(long principalCents) {
+        if (principalCents <= 0 || !Double.isFinite(lastPrice) || lastPrice <= 0) {
+            return 0L;
+        }
+        return Math.round((principalCents / 10000.0) * lastPrice);
+    }
+
     long grossValueCents() {
+        if (isYuebao()) {
+            return Math.round(quantity * 100.0);
+        }
         return Math.round(quantity * lastPrice * 100.0);
     }
 

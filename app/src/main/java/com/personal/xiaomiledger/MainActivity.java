@@ -632,12 +632,14 @@ public class MainActivity extends Activity {
         long totalProfit = store.totalInvestmentProfitCents(null);
         long fundVal = store.totalInvestmentValueCents("fund");
         long goldVal = store.totalInvestmentValueCents("gold");
+        InvestmentHolding yuebao = store.yuebaoHolding();
+        long alipayVal = store.accountBalanceCents(TransactionStore.ALIPAY_BALANCE_ACCOUNT);
 
         LinearLayout card = Ui.card(this);
         card.setOnClickListener(v -> startActivity(new Intent(this, InvestmentActivity.class)));
 
         LinearLayout header = Ui.row(this);
-        header.addView(Ui.text(this, "🪙 基金与黄金持仓", 16, Ui.INK, Typeface.BOLD),
+        header.addView(Ui.text(this, "🪙 基金、黄金与余额宝", 16, Ui.INK, Typeface.BOLD),
                 new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
         TextView enter = Ui.text(this, "管理 / 接口 ›", 12, Ui.ACCENT, Typeface.BOLD);
         enter.setBackground(Ui.bg(this, Ui.ACCENT_SOFT, 999));
@@ -655,6 +657,15 @@ public class MainActivity extends Activity {
                 hideValues ? "基金 **** · 黄金交易池 ****"
                         : ("基金 ¥" + PaymentParser.formatMoney(fundVal) + " · 黄金交易池 ¥" + PaymentParser.formatMoney(goldVal)),
                 11, Ui.MUTED, Typeface.NORMAL));
+        if (yuebao != null) {
+            left.addView(Ui.spacer(this, 2));
+            long estDaily = yuebao.estimatedDailyYieldCents(alipayVal);
+            String ybLine = hideValues
+                    ? String.format(Locale.CHINA, "余额宝 **** · 7日年化 %.4f%%", yuebao.dailyChangePct)
+                    : String.format(Locale.CHINA, "余额宝 ¥%s · 7日年化 %.4f%% · 日收约 ¥%s",
+                            PaymentParser.formatMoney(alipayVal), yuebao.dailyChangePct, PaymentParser.formatMoney(estDaily));
+            left.addView(Ui.text(this, ybLine, 11, Ui.ACCENT_DARK, Typeface.NORMAL));
+        }
         row.addView(left, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
 
         boolean positive = totalProfit >= 0;
@@ -711,10 +722,20 @@ public class MainActivity extends Activity {
         icon.setBackground(Ui.bg(this, accountColor(account.name), 12));
         row.addView(icon, new LinearLayout.LayoutParams(Ui.dp(this, 38), Ui.dp(this, 38)));
 
-        TextView name = Ui.text(this, account.name, 15, Ui.INK, Typeface.BOLD);
+        LinearLayout nameBox = new LinearLayout(this);
+        nameBox.setOrientation(LinearLayout.VERTICAL);
+        nameBox.addView(Ui.text(this, account.name, 15, Ui.INK, Typeface.BOLD));
+        if (TransactionStore.ALIPAY_BALANCE_ACCOUNT.equals(account.name)) {
+            InvestmentHolding yuebao = store.yuebaoHolding();
+            if (yuebao != null) {
+                nameBox.addView(Ui.text(this,
+                        String.format(Locale.CHINA, "余额宝 · %s · 年化 %.4f%%", yuebao.name, yuebao.dailyChangePct),
+                        11, Ui.MUTED, Typeface.NORMAL));
+            }
+        }
         LinearLayout.LayoutParams nameLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1);
         nameLp.setMargins(Ui.dp(this, 12), 0, 0, 0);
-        row.addView(name, nameLp);
+        row.addView(nameBox, nameLp);
 
         boolean hidden = PrefsManager.isAccountBalanceHidden(this, account.name);
         String balanceText = hidden ? "****" : TransactionStore.formatMoneySigned(account.balanceCents);

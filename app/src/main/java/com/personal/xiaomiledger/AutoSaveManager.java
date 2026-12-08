@@ -48,10 +48,46 @@ final class AutoSaveManager {
         payment = PaymentContextStore.enrichBankPayment(context, payment);
         String inferred = store.inferAccount(payment.rawText, payment.sourceApp);
         // 银行隐藏金额推送（如中行“您有1条消息 借记卡动账提醒”，amountCents==0）迟到时，
-        // 若最近 60 秒内已有未绑定银行的试探零钱账单，自动补全金额并原子迁移至真实银行卡！
+        // 1) 若最近 60 秒内已有涉及该银行的内部转账（如中国银行 -> 支付宝余额），静默融合，避免弹出“金额待填写”；
+        // 2) 若最近 60 秒内已有未写明扣款卡的余额宝/零钱转入，原子升级为「银行卡 -> 钱包」内部转账；
+        // 3) 若最近 60 秒内已有未绑定银行的试探零钱消费账单，自动补全金额并原子迁移至真实银行卡！
         if (payment.amountCents <= 0) {
             if (PaymentContextStore.isBankSource(payment)
                     && inferred != null && !inferred.isEmpty() && !"未确认账户".equals(inferred)) {
+                Transaction recentTransfer = RecentPaymentGate.findRecentTransferForZeroAmountBank(
+                        context, store, payment, inferred);
+                if (recentTransfer != null) {
+                    RecentPaymentGate.shouldSkipAndRemember(context, payment);
+                    RecentPaymentGate.rememberTransactionSource(context, recentTransfer.id, payment, inferred);
+                    store.logAutoRecord("duplicate", payment.sourceApp, payment.rawText,
+                            "已融合同笔银行内部转账动账提醒：" + recentTransfer.accountName + " -> " + recentTransfer.targetAccountName,
+                            recentTransfer.amountCents, recentTransfer.id, inferred, "");
+                    return true;
+                }
+                Transaction topUp = RecentPaymentGate.findRecentWalletTopUpForZeroAmountBank(
+                        context, store, payment, inferred);
+                Transaction withdraw = RecentPaymentGate.findRecentWalletWithdrawForZeroAmountBank(
+                        context, store, payment, inferred);
+                // 若无方向 0 金额银行提醒同时匹配到近期余额宝转入与转出，存在跨方向歧义，绝不盲配，交由用户确认
+                if (topUp != null && withdraw == null) {
+                    Transaction upgraded = store.upgradeIncomeToTransferFromBank(topUp.id, inferred, payment.rawText);
+                    if (upgraded != null) {
+                        NotificationHelper.cancelSmartConfirm(context, topUp);
+                        PaymentAccessibilityService.dismissSmartConfirm(topUp.id);
+                        finalizePairedTransfer(context, store, upgraded, payment, "余额宝转入自动补全扣款银行");
+                        return true;
+                    }
+                } else if (withdraw != null && topUp == null) {
+                    Transaction upgraded = store.upgradeExpenseToTransferToBank(withdraw.id, inferred, payment.rawText);
+                    if (upgraded != null) {
+                        NotificationHelper.cancelSmartConfirm(context, withdraw);
+                        PaymentAccessibilityService.dismissSmartConfirm(withdraw.id);
+                        finalizePairedTransfer(context, store, upgraded, payment, "余额宝转出自动补全收款银行");
+                        return true;
+                    }
+                } else if (topUp != null) {
+                    return false;
+                }
                 Transaction tentative = RecentPaymentGate.findTentativeWalletForZeroAmountBank(
                         context, store, payment, inferred);
                 if (tentative != null) {
@@ -73,6 +109,27 @@ final class AutoSaveManager {
         String category = ClassificationRules.inferCategory(payment.rawText, payment.sourceApp, payment.merchant, payment.type);
         boolean usedTentativeWallet = false;
         String account = inferred;
+        // 仅当每晚自动更新与余额宝自动计息均已开启且已配置余额宝基金时，忽略支付宝偶发的纯“余额宝收益到账”推送（排除转入成功页自带的“预计XX日收益到账”提示）
+        if (InvestmentQuoteClient.isAutoSyncEnabled(context)
+                && InvestmentQuoteClient.isYuebaoAutoAccrualEnabled(context)
+                && store.yuebaoHolding() != null
+                && "income".equals(payment.type)
+                && payment.rawText != null
+                && payment.rawText.contains("余额宝")
+                && containsAny(payment.rawText, "收益到账", "昨日收益", "收益已发放", "收益入账")
+                && !containsAny(payment.rawText, "转入", "转出", "提现", "充值", "付款方式", "开始计算收益", "预计")) {
+            RecentPaymentGate.shouldSkipAndRemember(context, payment);
+            store.logAutoRecord("duplicate", payment.sourceApp, payment.rawText,
+                    "已开启余额宝按基金自动计息，跳过通知重复入账", payment.amountCents, 0L,
+                    TransactionStore.ALIPAY_BALANCE_ACCOUNT, "");
+            return true;
+        }
+
+        // 单条通知/结果页明确体现钱包提现到银行卡或银行卡转入余额宝/零钱（不要求 account 先确认）
+        if (tryHandleSingleNoticeTransfer(context, store, payment, account)) {
+            return true;
+        }
+
         if (account == null || account.isEmpty() || "未确认账户".equals(account)) {
             if (payment.inferredAccountHint != null
                     && !payment.inferredAccountHint.isEmpty()
@@ -115,6 +172,27 @@ final class AutoSaveManager {
                 }
             }
         }
+        // 仅当每晚自动更新与余额宝自动计息均已开启且已配置余额宝基金时，忽略支付宝偶发的纯“余额宝收益到账”推送（排除转入成功页自带的“预计XX日收益到账”提示）
+        if (InvestmentQuoteClient.isAutoSyncEnabled(context)
+                && InvestmentQuoteClient.isYuebaoAutoAccrualEnabled(context)
+                && store.yuebaoHolding() != null
+                && "income".equals(payment.type)
+                && payment.rawText != null
+                && payment.rawText.contains("余额宝")
+                && containsAny(payment.rawText, "收益到账", "昨日收益", "收益已发放", "收益入账")
+                && !containsAny(payment.rawText, "转入", "转出", "提现", "充值", "付款方式", "开始计算收益", "预计")) {
+            RecentPaymentGate.shouldSkipAndRemember(context, payment);
+            store.logAutoRecord("duplicate", payment.sourceApp, payment.rawText,
+                    "已开启余额宝按基金自动计息，跳过通知重复入账", payment.amountCents, 0L,
+                    TransactionStore.ALIPAY_BALANCE_ACCOUNT, "");
+            return true;
+        }
+
+        // 单条通知/结果页明确体现钱包提现到银行卡或银行卡转入余额宝/零钱（不要求 account 先确认）
+        if (tryHandleSingleNoticeTransfer(context, store, payment, account)) {
+            return true;
+        }
+
         if (account == null || account.isEmpty() || "未确认账户".equals(account)) {
             // 即使当前钱包通知/无障碍本身没带扣款账户，也要先检查是否能直接融合到已入账的同钱包或银行卡账单，
             // 彻底避免弹出多余的“微信待确认”通知。
@@ -145,11 +223,6 @@ final class AutoSaveManager {
             return true;
         }
 
-        // 单条通知明确体现钱包提现到银行卡（如“微信零钱提现到招商银行”）
-        if (tryHandleSingleNoticeTransfer(context, store, payment, account)) {
-            return true;
-        }
-
         // 正向跨账户转账/充值配对：入账晚于转出到达
         boolean walletOrTransit = "长安通互联互通卡".equals(account)
                 || "微信零钱".equals(account)
@@ -157,10 +230,12 @@ final class AutoSaveManager {
         if ("income".equals(payment.type)
                 && (PaymentContextStore.isBankSource(payment) || walletOrTransit)
                 && containsAny(payment.rawText, "转账", "跨行", "增加", "充值", "转入", "提现", "入账", "到账")) {
-            Transaction existingTransfer = store.findAndEnrichRecentTransferTo(
-                    account, payment.amountCents, payment.occurredAt, payment.rawText);
+            Transaction existingTransfer = findUnboundTransferForBankOrWallet(
+                    context, store, account, false, payment);
             if (existingTransfer != null) {
+                store.enrichTransferRawText(existingTransfer.id, payment.rawText);
                 RecentPaymentGate.shouldSkipAndRemember(context, payment);
+                RecentPaymentGate.rememberTransactionSource(context, existingTransfer.id, payment, account);
                 store.logAutoRecord("duplicate", payment.sourceApp, payment.rawText,
                         "已合并同笔内部转账：" + existingTransfer.accountName + " -> " + existingTransfer.targetAccountName,
                         payment.amountCents, existingTransfer.id, account, "");
@@ -173,9 +248,20 @@ final class AutoSaveManager {
             }
         }
 
-        // 反向跨账户转账/充值配对：银行扣款晚于转入方通知到达
+        // 反向跨账户转账/充值配对：银行扣款晚于转入方通知到达（先检查是否已存在该银行转出的内部转账，避免重复扣款！）
         if ("expense".equals(payment.type)
                 && (PaymentContextStore.isBankSource(payment) || account.endsWith("银行"))) {
+            Transaction existingOutTransfer = findUnboundTransferForBankOrWallet(
+                    context, store, account, true, payment);
+            if (existingOutTransfer != null) {
+                store.enrichTransferRawText(existingOutTransfer.id, payment.rawText);
+                RecentPaymentGate.shouldSkipAndRemember(context, payment);
+                RecentPaymentGate.rememberTransactionSource(context, existingOutTransfer.id, payment, account);
+                store.logAutoRecord("duplicate", payment.sourceApp, payment.rawText,
+                        "已合并同笔内部转账银行转出通知：" + existingOutTransfer.accountName + " -> " + existingOutTransfer.targetAccountName,
+                        payment.amountCents, existingOutTransfer.id, account, "");
+                return true;
+            }
             Transaction transfer = store.completeRecentBankTransferFrom(account, payment);
             if (transfer != null) {
                 finalizePairedTransfer(context, store, transfer, payment, "跨账户转账反向配对");
@@ -499,33 +585,143 @@ final class AutoSaveManager {
     private static boolean tryHandleSingleNoticeTransfer(Context context, TransactionStore store,
                                                          ParsedPayment payment, String inferredAccount) {
         String raw = payment.rawText == null ? "" : payment.rawText;
-        if (containsAny(raw, "失败", "未成功", "撤销", "已取消", "退回", "处理中", "审核中")
-                || !containsAny(raw, "提现", "转出到", "转入到", "提现到", "提现至")) {
+        if (containsAny(raw, "失败", "未成功", "撤销", "已取消", "退回", "处理中", "审核中", "预约",
+                "信用卡还款", "还信用卡", "花呗还款", "借呗还款", "网商贷还款")) {
             return false;
         }
+        String platform = RecentPaymentGate.walletPlatformOf(payment);
+        long occurredAt = payment.occurredAt > 0 ? payment.occurredAt : System.currentTimeMillis();
+
+        boolean isWithdraw = containsAny(raw,
+                "提现", "转出到", "转出至", "余额宝转出", "零钱转出", "提现到", "提现至",
+                "转出申请已提交", "提现申请已提交", "已提交转出申请")
+                || (containsAny(raw, "转出成功", "成功转出")
+                && (containsAny(raw, "余额宝", "零钱", "银行", "到账") || !platform.isEmpty()));
+        boolean isYuebaoTopUp = !isWithdraw && (containsAny(raw,
+                "转入余额宝", "余额宝转入", "存入余额宝", "余额宝存入", "充值余额宝", "余额宝充值",
+                "已转入余额宝", "余额宝转入成功")
+                || ("支付宝".equals(platform)
+                && containsAny(raw, "转入成功", "成功转入", "已转入", "存入成功", "充值成功")
+                && (raw.contains("余额宝")
+                || containsAny(raw, "开始计算收益", "计算收益", "收益到账", "付款方式", "资金来源")
+                || extractMentionedBank(raw) != null)));
+        boolean isWechatTopUp = !isWithdraw && containsAny(raw, "零钱充值", "充值零钱", "转入零钱", "零钱通转入", "转入零钱通")
+                && !containsAny(raw, "红包", "转账收款", "收到转账");
+
+        if (!isYuebaoTopUp && !isWechatTopUp && !isWithdraw) {
+            return false;
+        }
+
         String fromAccount = null;
         String toAccount = null;
-        if (containsAny(raw, "零钱提现", "微信零钱") && containsAny(raw, "提现")) {
-            fromAccount = "微信零钱";
-            toAccount = extractMentionedBank(raw);
-        } else if (containsAny(raw, "支付宝提现", "余额宝提现", "余额提现", "余额宝转出")) {
-            fromAccount = "支付宝余额";
-            toAccount = extractMentionedBank(raw);
+        String tag = "转账";
+        RecentPaymentGate.PendingZeroBank consumedZeroBank = null;
+
+        if (isYuebaoTopUp && !isWithdraw) {
+            toAccount = TransactionStore.ALIPAY_BALANCE_ACCOUNT;
+            tag = "转入余额宝";
+            fromAccount = resolveBankForTransfer(raw, payment, inferredAccount);
+            if (fromAccount == null) {
+                // 支付宝余额 -> 余额宝（同账户内流转）不重复记收入或转账
+                String methodField = ClassificationRules.extractPaymentMethodText(raw);
+                if (containsAny(methodField, "支付宝余额", "账户余额")
+                        || containsAny(raw, "从支付宝余额转入", "余额自动转入余额宝", "支付宝余额转入余额宝")) {
+                    RecentPaymentGate.shouldSkipAndRemember(context, payment);
+                    store.logAutoRecord("duplicate", payment.sourceApp, raw,
+                            "支付宝余额转入余额宝（同账户内部流转，不重复增减余额）",
+                            payment.amountCents, 0L, TransactionStore.ALIPAY_BALANCE_ACCOUNT, "");
+                    return true;
+                }
+                consumedZeroBank = RecentPaymentGate.consumeAnyPendingZeroAmountBankForWalletTransfer(
+                        context, "支付宝", occurredAt, true);
+                if (consumedZeroBank != null) {
+                    fromAccount = consumedZeroBank.bankAccount;
+                }
+            }
+        } else if (isWechatTopUp && !isWithdraw) {
+            toAccount = "微信零钱";
+            tag = "零钱充值";
+            fromAccount = resolveBankForTransfer(raw, payment, inferredAccount);
+            if (fromAccount == null) {
+                consumedZeroBank = RecentPaymentGate.consumeAnyPendingZeroAmountBankForWalletTransfer(
+                        context, "微信", occurredAt, true);
+                if (consumedZeroBank != null) {
+                    fromAccount = consumedZeroBank.bankAccount;
+                }
+            }
+        } else if (isWithdraw) {
+            tag = "提现";
+            if (containsAny(raw, "零钱提现", "零钱转出", "微信零钱") && containsAny(raw, "提现", "转出")) {
+                fromAccount = "微信零钱";
+                toAccount = resolveBankForTransfer(raw, payment, inferredAccount);
+                if (toAccount == null) {
+                    consumedZeroBank = RecentPaymentGate.consumeAnyPendingZeroAmountBankForWalletTransfer(
+                            context, "微信", occurredAt, false);
+                    if (consumedZeroBank != null) toAccount = consumedZeroBank.bankAccount;
+                }
+            } else if (containsAny(raw, "支付宝提现", "余额宝提现", "余额提现", "余额宝转出", "从余额宝转出")
+                    || ("支付宝".equals(platform) && containsAny(raw,
+                    "转出成功", "成功转出", "提现成功", "转出申请已提交", "提现申请已提交", "已提交转出申请", "转出到", "转出至"))
+                    || (raw.contains("余额宝") && containsAny(raw, "转出成功", "成功转出", "提现成功"))) {
+                fromAccount = TransactionStore.ALIPAY_BALANCE_ACCOUNT;
+                toAccount = resolveBankForTransfer(raw, payment, inferredAccount);
+                if (toAccount == null) {
+                    String methodField = ClassificationRules.extractPaymentMethodText(raw);
+                    if (containsAny(raw, "转出到支付宝余额", "转出至支付宝余额", "转出到余额")
+                            || containsAny(methodField, "支付宝余额")) {
+                        RecentPaymentGate.shouldSkipAndRemember(context, payment);
+                        store.logAutoRecord("duplicate", payment.sourceApp, raw,
+                                "余额宝转出至支付宝余额（同账户内部流转，不重复增减余额）",
+                                payment.amountCents, 0L, TransactionStore.ALIPAY_BALANCE_ACCOUNT, "");
+                        return true;
+                    }
+                    consumedZeroBank = RecentPaymentGate.consumeAnyPendingZeroAmountBankForWalletTransfer(
+                            context, "支付宝", occurredAt, false);
+                    if (consumedZeroBank != null) toAccount = consumedZeroBank.bankAccount;
+                }
+            }
         }
+
         if (fromAccount == null || toAccount == null || fromAccount.equals(toAccount)) {
             return false;
         }
-        // 若另一端已先到达并写入 income，优先反向配对升级，不重复记一笔
-        Transaction paired = store.completeRecentBankTransferFrom(fromAccount, payment);
-        if (paired != null) {
-            finalizePairedTransfer(context, store, paired, payment, "提现转账自动配对");
-            return true;
+
+        // 若银行端（或另一端）已先落库，优先原子配对升级，绝不重复扣款或加账
+        if (isYuebaoTopUp || isWechatTopUp) {
+            Transaction paired = store.completeRecentBankTransferToWallet(fromAccount, toAccount, payment);
+            if (paired != null) {
+                finalizePairedTransfer(context, store, paired, payment, tag + "自动配对");
+                return true;
+            }
+        } else {
+            Transaction paired = store.completeRecentBankTransferFrom(fromAccount, payment);
+            if (paired != null) {
+                finalizePairedTransfer(context, store, paired, payment, "提现转账自动配对");
+                return true;
+            }
         }
-        Transaction existing = store.findAndEnrichRecentTransferTo(toAccount, payment.amountCents, payment.occurredAt, raw);
-        if (existing != null) {
+
+        // 仅在转出/转入账户完全一致、订单号不冲突且来源渠道尚未登记时合并（防止吞掉同额独立第二笔转账）
+        for (Transaction candidate : store.findRecentTransfers(toAccount, false, payment.amountCents, occurredAt)) {
+            if (!fromAccount.equals(candidate.accountName)) continue;
+            if (RecentPaymentGate.hasConflictingOrder(candidate.rawText, raw)) continue;
+            if (RecentPaymentGate.hasSource(context, candidate.id, payment)) continue;
+            store.enrichTransferRawText(candidate.id, raw);
             RecentPaymentGate.shouldSkipAndRemember(context, payment);
+            RecentPaymentGate.rememberTransactionSource(context, candidate.id, payment, fromAccount);
+            store.logAutoRecord("duplicate", payment.sourceApp, raw,
+                    "已合并同笔内部转账跨渠道记录：" + fromAccount + " -> " + toAccount,
+                    payment.amountCents, candidate.id, fromAccount, "");
             return true;
         }
+
+        // 核销同银行正在等待的 0 金额动账提醒（如中行“借记卡动账提醒”）
+        String bankLeg = ClassificationRules.isBankAccountName(fromAccount) ? fromAccount : toAccount;
+        if (consumedZeroBank == null && ClassificationRules.isBankAccountName(bankLeg)) {
+            consumedZeroBank = RecentPaymentGate.consumeMatchingPendingZeroAmountBankForBank(
+                    context, bankLeg, occurredAt);
+        }
+
         Transaction tx = new Transaction();
         tx.type = "transfer";
         tx.amountCents = payment.amountCents;
@@ -533,13 +729,13 @@ final class AutoSaveManager {
         tx.accountName = fromAccount;
         tx.targetAccountName = toAccount;
         tx.category = "转账";
-        tx.confirmTag = "提现";
-        tx.tags = "提现";
+        tx.confirmTag = tag;
+        tx.tags = tag;
         tx.merchant = toAccount;
         tx.note = raw;
         tx.rawText = raw;
         tx.notificationKey = payment.notificationKey;
-        tx.occurredAt = payment.occurredAt > 0 ? payment.occurredAt : System.currentTimeMillis();
+        tx.occurredAt = occurredAt;
         tx.createdAt = System.currentTimeMillis();
         tx.confirmStatus = Transaction.CONFIRM_CONFIRMED;
         long id = store.insert(tx);
@@ -547,16 +743,71 @@ final class AutoSaveManager {
         tx.id = id;
         RecentPaymentGate.shouldSkipAndRemember(context, payment);
         RecentPaymentGate.rememberTransactionSource(context, id, payment, fromAccount);
+        if (consumedZeroBank != null && consumedZeroBank.bankChannel != null && !consumedZeroBank.bankChannel.isEmpty()) {
+            RecentPaymentGate.rememberRawChannel(context, id, consumedZeroBank.bankChannel);
+        }
         refreshWidgets(context);
         store.logAutoRecord("saved", payment.sourceApp, raw,
-                "自动识别内部提现：" + fromAccount + " -> " + toAccount,
+                "自动识别内部转账（" + tag + "）：" + fromAccount + " -> " + toAccount,
                 payment.amountCents, id, fromAccount, "");
         NotificationHelper.showAutoSaved(context, tx);
         return true;
     }
 
+    private static String resolveBankForTransfer(String raw, ParsedPayment payment, String inferredAccount) {
+        String bank = extractMentionedBank(raw);
+        if (bank != null) return bank;
+        if (ClassificationRules.isBankAccountName(payment.inferredAccountHint)) return payment.inferredAccountHint;
+        if (ClassificationRules.isBankAccountName(inferredAccount)) return inferredAccount;
+        // 兼容用户在账户列表中手动添加的非 21 家主流银行（排除钱包/未确认账户）
+        if (inferredAccount != null && !inferredAccount.isEmpty()
+                && !"未确认账户".equals(inferredAccount)
+                && !"微信零钱".equals(inferredAccount)
+                && !TransactionStore.ALIPAY_BALANCE_ACCOUNT.equals(inferredAccount)
+                && !"长安通互联互通卡".equals(inferredAccount)
+                && !TransactionStore.isDerivedInvestmentAccount(inferredAccount)) {
+            return inferredAccount;
+        }
+        return null;
+    }
+
+    /**
+     * 为晚到的银行或钱包通知匹配最近 5 分钟内同账户同方向且尚未绑定该端渠道的内部转账，
+     * 防止「支付宝转入余额宝成功」先建内部转账后，晚到 2 秒的银行扣款通知再记一笔重复支出。
+     */
+    private static Transaction findUnboundTransferForBankOrWallet(Context context, TransactionStore store,
+                                                                  String account, boolean asSource,
+                                                                  ParsedPayment payment) {
+        if (payment == null || account == null || account.isEmpty() || payment.amountCents <= 0) return null;
+        String raw = payment.rawText == null ? "" : payment.rawText;
+        boolean incomingIsBank = PaymentContextStore.isBankSource(payment)
+                || ClassificationRules.isBankAccountName(account);
+        if (incomingIsBank && RecentPaymentGate.bankIsOfflinePhysicalCard(raw)) {
+            return null;
+        }
+        long occurredAt = payment.occurredAt > 0 ? payment.occurredAt : System.currentTimeMillis();
+        for (Transaction candidate : store.findRecentTransfers(account, asSource, payment.amountCents, occurredAt)) {
+            if (RecentPaymentGate.hasConflictingOrder(candidate.rawText, raw)) continue;
+            if (RecentPaymentGate.hasSource(context, candidate.id, payment)) continue;
+            if (incomingIsBank && RecentPaymentGate.hasAnyBankSource(context, candidate.id)) continue;
+            String peer = asSource ? candidate.targetAccountName : candidate.accountName;
+            if (incomingIsBank) {
+                if (TransactionStore.ALIPAY_BALANCE_ACCOUNT.equals(peer)
+                        && RecentPaymentGate.bankMentionsOtherPlatform(raw, "支付宝")) {
+                    continue;
+                }
+                if ("微信零钱".equals(peer)
+                        && RecentPaymentGate.bankMentionsOtherPlatform(raw, "微信")) {
+                    continue;
+                }
+            }
+            return candidate;
+        }
+        return null;
+    }
+
     private static String extractMentionedBank(String raw) {
-        return ClassificationRules.matchBankInText(raw);
+        return ClassificationRules.extractBankForTransfer(raw);
     }
 
     private static void checkBudgetAlerts(Context context, TransactionStore store, Transaction tx) {

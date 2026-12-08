@@ -285,10 +285,21 @@ public class PaymentAccessibilityService extends AccessibilityService {
     }
 
     private boolean looksLikePaymentResult(String pkg, String raw) {
-        boolean result = containsAny(raw, "支付成功", "付款成功", "交易成功", "已支付", "扣款成功",
+        if (containsAny(raw, "松开刷新", "扫一扫", "收付款", "基金详情", "收益明细", "资金明细", "余额宝体验金")) {
+            return false;
+        }
+        boolean paymentDone = containsAny(raw, "支付成功", "付款成功", "交易成功", "已支付", "扣款成功",
                 "收款到账", "到账成功", "转账成功", "你已收款", "已收款", "资金已存入零钱");
-        return result && (containsAny(raw, "¥", "￥", "元", "人民币", "RMB", "CNY")
-                || "com.taobao.taobao".equals(pkg)) && !containsAny(raw, "验证码", "登录", "密码", "银行卡号");
+        boolean transferDone = containsAny(raw, "转入成功", "成功转入", "已转入余额宝", "余额宝转入成功",
+                "转出成功", "成功转出", "已转出", "转出申请已提交", "提现申请已提交", "已提交转出申请",
+                "提现成功", "充值成功", "存入成功");
+        if (!paymentDone && !transferDone) {
+            return false;
+        }
+        boolean hasCurrencyOrAmount = containsAny(raw, "¥", "￥", "元", "人民币", "RMB", "CNY")
+                || "com.taobao.taobao".equals(pkg)
+                || (transferDone && raw.matches(".*\\d+(?:\\.\\d{1,2})?.*"));
+        return hasCurrencyOrAmount && !containsAny(raw, "验证码", "登录", "密码", "银行卡号");
     }
 
     private boolean containsAny(String raw, String... words) {

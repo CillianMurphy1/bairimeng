@@ -24,10 +24,13 @@ import java.util.concurrent.atomic.AtomicLong;
 
 final class TransactionStore extends SQLiteOpenHelper {
     private static final String DB_NAME = "personal_ledger.db";
-    private static final int DB_VERSION = 11;
+    private static final int DB_VERSION = 12;
     private static final String TOTAL_BUDGET_CATEGORY = "\u603b\u9884\u7b97";
     static final String INVESTMENT_FUND_ACCOUNT = "京东基金";
     static final String INVESTMENT_GOLD_ACCOUNT = "黄金交易池";
+    static final String ALIPAY_BALANCE_ACCOUNT = "支付宝余额";
+    static final String DEFAULT_YUEBAO_CODE = "000687";
+    static final String DEFAULT_YUEBAO_NAME = "南方薪金宝货币市场基金";
     private static final String LEGACY_GOLD_ACCOUNT = "京东黄金";
     private static final String ZHESHANG_BANK_ACCOUNT = "浙商银行";
     private static final String DEFAULT_GOLD_SKU = "1961543816";
@@ -93,6 +96,25 @@ final class TransactionStore extends SQLiteOpenHelper {
         }
     }
 
+    static final class YuebaoSyncResult {
+        final boolean updated;
+        final int settledDays;
+        final long addedCents;
+        final boolean baselined;
+        final String latestDate;
+        final long lastTransactionId;
+
+        YuebaoSyncResult(boolean updated, int settledDays, long addedCents,
+                         boolean baselined, String latestDate, long lastTransactionId) {
+            this.updated = updated;
+            this.settledDays = settledDays;
+            this.addedCents = addedCents;
+            this.baselined = baselined;
+            this.latestDate = latestDate == null ? "" : latestDate;
+            this.lastTransactionId = lastTransactionId;
+        }
+    }
+
     TransactionStore(Context context) {
         super(context.getApplicationContext(), DB_NAME, null, DB_VERSION);
     }
@@ -106,6 +128,7 @@ final class TransactionStore extends SQLiteOpenHelper {
             seedDefaultAccounts(db);
             seedDefaultCategories(db);
             seedDefaultInvestments(db);
+            seedDefaultYuebao(db);
             db.setTransactionSuccessful();
         } finally {
             db.endTransaction();
@@ -202,6 +225,15 @@ final class TransactionStore extends SQLiteOpenHelper {
             db.beginTransaction();
             try {
                 createGoldLots(db);
+                db.setTransactionSuccessful();
+            } finally {
+                db.endTransaction();
+            }
+        }
+        if (oldVersion < 12) {
+            db.beginTransaction();
+            try {
+                seedDefaultYuebao(db);
                 db.setTransactionSuccessful();
             } finally {
                 db.endTransaction();
@@ -478,6 +510,24 @@ final class TransactionStore extends SQLiteOpenHelper {
         syncInvestmentAccountBalances(db);
     }
 
+    private void seedDefaultYuebao(SQLiteDatabase db) {
+        long count = 0;
+        try (Cursor cursor = db.rawQuery(
+                "SELECT COUNT(*) FROM investment_holdings WHERE asset_type='yuebao'", null)) {
+            if (cursor.moveToFirst()) {
+                count = cursor.getLong(0);
+            }
+        }
+        if (count > 0) {
+            return;
+        }
+        ensureAssetAccountExists(db, ALIPAY_BALANCE_ACCOUNT, 6);
+        long alipayCents = accountBalance(db, ALIPAY_BALANCE_ACCOUNT);
+        // 首次安装/升级时 price_date 留空，首次联网刷新自动对齐最新净值日为基准，绝不追溯重算已含收益
+        insertInvestmentSeed(db, "yuebao", DEFAULT_YUEBAO_CODE, DEFAULT_YUEBAO_NAME,
+                Math.max(0L, alipayCents) / 100.0, 1.0, 0.0, 0.2475, 0.9020, "");
+    }
+
     private void insertInvestmentSeed(SQLiteDatabase db, String assetType, String code, String name,
             double quantity, double avgCost, double feeRate, double lastPrice,
             double dailyChangePct, String priceDate) {
@@ -568,6 +618,108 @@ final class TransactionStore extends SQLiteOpenHelper {
             }
         }
         return null;
+    }
+
+    boolean isGoldTradeTransaction(long txId) {
+        if (txId <= 0) return false;
+        try (Cursor cursor = getReadableDatabase().query(
+                "gold_trades", new String[]{"id"}, "tx_id=?",
+                new String[]{String.valueOf(txId)}, null, null, null, "1")) {
+            return cursor.moveToFirst();
+        }
+    }
+
+    /**
+     * 将已有支出/收入账单原子转换为「内部转账（不计入本月收支）」：
+     * - syncTargetBalance = true：同时回滚原账单并按转账同步更新转出/转入双方余额；
+     * - syncTargetBalance = false：仅核对原账户差额，不重复增减对方账户（适用于用户已手动平账对方账户的场景）。
+     */
+    boolean updateTransactionToTransfer(long id, String fromAccount, String toAccount, long amountCents,
+                                        String sourceApp, String merchant, String note, boolean syncTargetBalance) {
+        if (id <= 0 || amountCents <= 0
+                || fromAccount == null || toAccount == null
+                || fromAccount.trim().isEmpty() || toAccount.trim().isEmpty()
+                || "未确认账户".equals(fromAccount) || "未确认账户".equals(toAccount)
+                || isDerivedInvestmentAccount(fromAccount) || isDerivedInvestmentAccount(toAccount)
+                || fromAccount.trim().equals(toAccount.trim())) {
+            return false;
+        }
+        String cleanFrom = fromAccount.trim();
+        String cleanTo = toAccount.trim();
+        SQLiteDatabase db = getWritableDatabase();
+        db.beginTransaction();
+        try {
+            Transaction old = transactionById(db, id);
+            if (old == null || old.confirmStatus == Transaction.CONFIRM_IGNORED
+                    || "adjustment".equals(old.type)) {
+                return false;
+            }
+            if (hasGoldTradeByTxId(db, id)) {
+                return false;
+            }
+            long now = System.currentTimeMillis();
+            Transaction updated = new Transaction();
+            updated.id = old.id;
+            updated.type = "transfer";
+            updated.amountCents = amountCents;
+            updated.sourceApp = (sourceApp == null || sourceApp.trim().isEmpty()) ? old.sourceApp : sourceApp.trim();
+            updated.accountName = cleanFrom;
+            updated.targetAccountName = cleanTo;
+            updated.category = "转账";
+            String tag = ALIPAY_BALANCE_ACCOUNT.equals(cleanTo)
+                    ? "转入余额宝"
+                    : (ALIPAY_BALANCE_ACCOUNT.equals(cleanFrom) ? "余额宝转出" : "转账");
+            updated.confirmTag = tag;
+            updated.tags = tag;
+            updated.merchant = (merchant == null || merchant.trim().isEmpty()) ? cleanTo : merchant.trim();
+            updated.note = note == null ? old.note : note;
+            updated.rawText = old.rawText;
+            updated.notificationKey = old.notificationKey;
+            updated.bookId = old.bookId;
+            updated.occurredAt = old.occurredAt;
+            updated.createdAt = old.createdAt;
+            updated.updatedAt = now;
+            updated.confirmStatus = Transaction.CONFIRM_CONFIRMED;
+            updated.confirmedAt = now;
+            normalizeTransaction(updated);
+
+            int rows = db.update("transactions", transactionValues(updated), "id=?",
+                    new String[]{String.valueOf(id)});
+            if (rows <= 0) {
+                return false;
+            }
+            if (syncTargetBalance) {
+                applyTransactionToAccount(db, old, -1);
+                applyTransactionToAccount(db, updated, 1);
+            } else if ("expense".equals(old.type)) {
+                applyTransactionToAccount(db, old, -1);
+                ensureAccount(db, cleanFrom);
+                db.execSQL("UPDATE accounts SET balance_cents=balance_cents-? WHERE name=?",
+                        new Object[]{amountCents, cleanFrom});
+            } else if ("income".equals(old.type) || "refund".equals(old.type)) {
+                applyTransactionToAccount(db, old, -1);
+                ensureAccount(db, cleanTo);
+                db.execSQL("UPDATE accounts SET balance_cents=balance_cents+? WHERE name=?",
+                        new Object[]{amountCents, cleanTo});
+            } else {
+                applyTransactionToAccount(db, old, -1);
+                applyTransactionToAccount(db, updated, 1);
+            }
+            if (involvesDerivedInvestmentAccount(old) || involvesDerivedInvestmentAccount(updated)) {
+                syncInvestmentAccountBalances(db);
+            }
+            db.setTransactionSuccessful();
+            return true;
+        } finally {
+            db.endTransaction();
+        }
+    }
+
+    private boolean hasGoldTradeByTxId(SQLiteDatabase db, long txId) {
+        try (Cursor cursor = db.query("gold_trades", new String[]{"id"}, "tx_id=?",
+                new String[]{String.valueOf(txId)}, null, null, null, "1")) {
+            return cursor.moveToFirst();
+        }
     }
 
     Transaction delete(long id) {
@@ -776,6 +928,7 @@ final class TransactionStore extends SQLiteOpenHelper {
                 || "微信零钱".equals(toAccount)
                 || "支付宝余额".equals(toAccount);
         Transaction candidate = null;
+        int matchCount = 0;
         try (Cursor cursor = getReadableDatabase().query(
                 "transactions", null,
                 "type='expense' AND amount_cents=? AND account_name<>? AND occurred_at>=? AND occurred_at<=? AND confirm_status<>2",
@@ -788,17 +941,34 @@ final class TransactionStore extends SQLiteOpenHelper {
                 null, null, "occurred_at DESC", "8")) {
             while (cursor.moveToNext()) {
                 Transaction tx = fromCursor(cursor);
-                if (!isKnownBankName(tx.accountName) && !isKnownBankName(tx.sourceApp)) {
+                boolean fromWallet = ALIPAY_BALANCE_ACCOUNT.equals(tx.accountName) || "微信零钱".equals(tx.accountName);
+                boolean fromBank = isKnownBankName(tx.accountName) || isKnownBankName(tx.sourceApp);
+                if (!fromBank && !fromWallet) {
                     continue;
                 }
                 String text = ((tx.rawText == null ? "" : tx.rawText) + " " + (tx.note == null ? "" : tx.note));
-                if (looksLikeInternalTransferOut(text, toAccount, walletOrTransit)) {
+                if (fromWallet) {
+                    if (!isKnownBankName(toAccount)) continue;
+                    String mentionedBank = ClassificationRules.matchBankInText(text);
+                    if (mentionedBank != null && !mentionedBank.equals(toAccount)) continue;
+                    boolean walletWithdrawToBank = containsAny(text, "提现", "转出", "余额宝转出", "零钱提现")
+                            && !containsAny(text, "商户", "外卖", "扫码", "超市");
+                    if (!walletWithdrawToBank) continue;
+                    if (toAccount.equals(mentionedBank)) {
+                        candidate = tx;
+                        matchCount = 1;
+                        break;
+                    }
                     candidate = tx;
+                    matchCount++;
+                } else if (looksLikeInternalTransferOut(text, toAccount, walletOrTransit)) {
+                    candidate = tx;
+                    matchCount = 1;
                     break;
                 }
             }
         }
-        if (candidate == null) {
+        if (candidate == null || matchCount != 1) {
             return null;
         }
         candidate.type = "transfer";
@@ -809,6 +979,125 @@ final class TransactionStore extends SQLiteOpenHelper {
         candidate.rawText = appendText(candidate.rawText, incomingPayment.rawText);
         candidate.updatedAt = System.currentTimeMillis();
         return update(candidate) ? candidate : null;
+    }
+
+    /**
+     * 当明确识别到「某银行卡 -> 钱包余额（如余额宝/微信零钱）」的转入通知时，
+     * 优先检查该银行卡最近 5 分钟内是否已记了一笔同金额支出，若命中则原子升级为内部转账（避免重复扣款）。
+     */
+    Transaction completeRecentBankTransferToWallet(String expectedFromBank, String toWallet, ParsedPayment incomingPayment) {
+        if (incomingPayment == null || expectedFromBank == null || expectedFromBank.isEmpty()
+                || toWallet == null || toWallet.isEmpty()
+                || expectedFromBank.equals(toWallet) || incomingPayment.amountCents <= 0) {
+            return null;
+        }
+        long occurredAt = incomingPayment.occurredAt > 0 ? incomingPayment.occurredAt : System.currentTimeMillis();
+        long windowStart = occurredAt - 300000L;
+        long windowEnd = occurredAt + 300000L;
+        boolean toAlipay = ALIPAY_BALANCE_ACCOUNT.equals(toWallet);
+        Transaction candidate = null;
+        try (Cursor cursor = getReadableDatabase().query(
+                "transactions", null,
+                "type='expense' AND amount_cents=? AND account_name=? AND occurred_at>=? AND occurred_at<=? AND confirm_status<>2",
+                new String[]{
+                        String.valueOf(incomingPayment.amountCents),
+                        expectedFromBank,
+                        String.valueOf(windowStart),
+                        String.valueOf(windowEnd)
+                },
+                null, null, "occurred_at DESC", "8")) {
+            while (cursor.moveToNext()) {
+                Transaction tx = fromCursor(cursor);
+                String text = ((tx.rawText == null ? "" : tx.rawText) + " " + (tx.note == null ? "" : tx.note));
+                if (RecentPaymentGate.bankIsOfflinePhysicalCard(text)) continue;
+                if (toAlipay && containsAny(text, "微信", "财付通")) continue;
+                if (!toAlipay && containsAny(text, "支付宝", "蚂蚁", "余额宝")) continue;
+                boolean matches = looksLikeInternalTransferOut(text, toWallet, true)
+                        || (toAlipay && containsAny(text, "支付宝", "蚂蚁", "快捷支付", "网联", "动账提醒", "账户变动"))
+                        || (!toAlipay && containsAny(text, "微信", "财付通", "快捷支付", "网联", "动账提醒", "账户变动"));
+                if (matches) {
+                    candidate = tx;
+                    break;
+                }
+            }
+        }
+        if (candidate == null) {
+            return null;
+        }
+        candidate.type = "transfer";
+        candidate.targetAccountName = toWallet;
+        candidate.category = "转账";
+        candidate.confirmTag = toAlipay ? "转入余额宝" : "零钱充值";
+        candidate.tags = candidate.confirmTag;
+        candidate.merchant = toWallet;
+        candidate.note = appendText(candidate.note, incomingPayment.rawText);
+        candidate.rawText = appendText(candidate.rawText, incomingPayment.rawText);
+        candidate.updatedAt = System.currentTimeMillis();
+        return update(candidate) ? candidate : null;
+    }
+
+    /**
+     * 将先落库的钱包转入 income（如「余额宝转入成功 ¥1000」，已入账至支付宝余额）
+     * 原子升级为「银行卡 -> 钱包」内部转账，仅补扣银行卡余额（不重复增加钱包余额）。
+     */
+    Transaction upgradeIncomeToTransferFromBank(long txId, String fromBank, String bankRawText) {
+        if (txId <= 0 || fromBank == null || fromBank.trim().isEmpty()
+                || "未确认账户".equals(fromBank) || isDerivedInvestmentAccount(fromBank)) {
+            return null;
+        }
+        Transaction existing = transactionById(txId);
+        if (existing == null || !"income".equals(existing.type) || existing.confirmStatus == Transaction.CONFIRM_IGNORED) {
+            return null;
+        }
+        String toWallet = existing.accountName == null ? "" : existing.accountName;
+        if (toWallet.isEmpty() || fromBank.equals(toWallet)) {
+            return null;
+        }
+        existing.type = "transfer";
+        existing.accountName = fromBank.trim();
+        existing.targetAccountName = toWallet;
+        existing.category = "转账";
+        existing.confirmTag = ALIPAY_BALANCE_ACCOUNT.equals(toWallet) ? "转入余额宝" : "零钱充值";
+        existing.tags = existing.confirmTag;
+        existing.merchant = toWallet;
+        existing.note = appendText(existing.note, bankRawText);
+        existing.rawText = appendText(existing.rawText, bankRawText);
+        existing.confirmStatus = Transaction.CONFIRM_CONFIRMED;
+        existing.confirmedAt = System.currentTimeMillis();
+        existing.updatedAt = existing.confirmedAt;
+        return update(existing) ? transactionById(txId) : null;
+    }
+
+    /**
+     * 将先落库的钱包转出/提现 expense（如「余额宝转出成功 ¥1000」，已从支付宝余额扣减）
+     * 原子升级为「钱包 -> 银行卡」内部转账，仅补加银行卡余额（不重复扣减钱包余额），并移出本月支出。
+     */
+    Transaction upgradeExpenseToTransferToBank(long txId, String toBank, String bankRawText) {
+        if (txId <= 0 || toBank == null || toBank.trim().isEmpty()
+                || "未确认账户".equals(toBank) || isDerivedInvestmentAccount(toBank)) {
+            return null;
+        }
+        Transaction existing = transactionById(txId);
+        if (existing == null || !"expense".equals(existing.type) || existing.confirmStatus == Transaction.CONFIRM_IGNORED) {
+            return null;
+        }
+        String fromWallet = existing.accountName == null ? "" : existing.accountName;
+        if (fromWallet.isEmpty() || toBank.equals(fromWallet)) {
+            return null;
+        }
+        existing.type = "transfer";
+        existing.accountName = fromWallet;
+        existing.targetAccountName = toBank.trim();
+        existing.category = "转账";
+        existing.confirmTag = ALIPAY_BALANCE_ACCOUNT.equals(fromWallet) ? "余额宝转出" : "提现";
+        existing.tags = existing.confirmTag;
+        existing.merchant = toBank.trim();
+        existing.note = appendText(existing.note, bankRawText);
+        existing.rawText = appendText(existing.rawText, bankRawText);
+        existing.confirmStatus = Transaction.CONFIRM_CONFIRMED;
+        existing.confirmedAt = System.currentTimeMillis();
+        existing.updatedAt = existing.confirmedAt;
+        return update(existing) ? transactionById(txId) : null;
     }
 
     /**
@@ -852,8 +1141,14 @@ final class TransactionStore extends SQLiteOpenHelper {
                     continue;
                 }
                 String inText = ((tx.rawText == null ? "" : tx.rawText) + " " + (tx.note == null ? "" : tx.note));
-                if (looksLikeInternalTransferOut(outText, toAccount, walletOrTransit)
-                        && looksLikeInternalTransferIn(inText, fromAccount, walletOrTransit)) {
+                boolean explicitWalletTopUpIn = ALIPAY_BALANCE_ACCOUNT.equals(toAccount)
+                        && containsAny(inText, "余额宝", "转入余额") && containsAny(inText, "转入", "存入", "充值")
+                        && !RecentPaymentGate.bankIsOfflinePhysicalCard(outText)
+                        && !containsAny(outText, "微信", "财付通")
+                        && containsAny(outText, "支付宝", "蚂蚁", "余额宝", "快捷支付", "网联", "转账", "转出", "扣款", "支出");
+                if ((looksLikeInternalTransferOut(outText, toAccount, walletOrTransit)
+                        && looksLikeInternalTransferIn(inText, fromAccount, walletOrTransit))
+                        || explicitWalletTopUpIn) {
                     candidate = tx;
                     break;
                 }
@@ -938,6 +1233,36 @@ final class TransactionStore extends SQLiteOpenHelper {
             }
         }
         return null;
+    }
+
+    List<Transaction> findRecentTransfers(String accountName, boolean asSource, long amountCents, long occurredAt) {
+        ArrayList<Transaction> results = new ArrayList<>();
+        if (accountName == null || accountName.isEmpty() || amountCents <= 0) return results;
+        long center = occurredAt > 0 ? occurredAt : System.currentTimeMillis();
+        String col = asSource ? "account_name" : "target_account";
+        try (Cursor cursor = getReadableDatabase().query(
+                "transactions", null,
+                "type='transfer' AND " + col + "=? AND amount_cents=? AND occurred_at>=? AND occurred_at<=? AND confirm_status<>2",
+                new String[]{
+                        accountName, String.valueOf(amountCents),
+                        String.valueOf(center - 300000L), String.valueOf(center + 300000L)
+                },
+                null, null, "occurred_at DESC", "8")) {
+            while (cursor.moveToNext()) {
+                results.add(fromCursor(cursor));
+            }
+        }
+        return results;
+    }
+
+    void enrichTransferRawText(long txId, String extraRaw) {
+        if (txId <= 0 || extraRaw == null || extraRaw.trim().isEmpty()) return;
+        Transaction existing = transactionById(txId);
+        if (existing == null || !"transfer".equals(existing.type)) return;
+        existing.note = appendText(existing.note, extraRaw);
+        existing.rawText = appendText(existing.rawText, extraRaw);
+        existing.updatedAt = System.currentTimeMillis();
+        update(existing);
     }
 
     boolean hasRecentSameAmountExpense(long excludeId, String accountName, long amountCents, long occurredAt, long windowMs) {
@@ -1226,6 +1551,253 @@ final class TransactionStore extends SQLiteOpenHelper {
         return investmentById(getReadableDatabase(), id);
     }
 
+    InvestmentHolding yuebaoHolding() {
+        List<InvestmentHolding> list = queryInvestments(getReadableDatabase(), "yuebao");
+        return list.isEmpty() ? null : list.get(0);
+    }
+
+    long accountBalanceCents(String accountName) {
+        if (accountName == null || accountName.trim().isEmpty()) {
+            return 0L;
+        }
+        return accountBalance(getReadableDatabase(), accountName.trim());
+    }
+
+    long totalYuebaoAutoYieldCents() {
+        try (Cursor cursor = getReadableDatabase().rawQuery(
+                "SELECT COALESCE(SUM(amount_cents), 0) FROM transactions "
+                        + "WHERE type='income' AND confirm_status<>2 AND notification_key LIKE 'yuebao:yield:%'",
+                null)) {
+            if (cursor.moveToFirst()) {
+                return cursor.getLong(0);
+            }
+        }
+        return 0L;
+    }
+
+    /**
+     * 按余额宝货币基金每日「每万份收益」原子结算收益并同步增加「支付宝余额」：
+     * - 首次无基准日期（price_date 为空）时仅对齐最新日期，不追溯补发历史收益，防止重复加账；
+     * - 后续每发布新一日的万份收益（FSRQ > price_date），按当时支付宝余额逐日复利结算；
+     * - 每笔收益使用确定性 notification_key（yuebao:yield:<code>:<date>），多次刷新严格幂等。
+     */
+    YuebaoSyncResult applyYuebaoYieldEntries(long holdingId, String expectedCode,
+                                             List<InvestmentQuoteClient.MoneyFundDay> days,
+                                             boolean creditAccount, long updatedAt) {
+        if (holdingId <= 0 || days == null || days.isEmpty()) {
+            return new YuebaoSyncResult(false, 0, 0L, false, "", 0L);
+        }
+        long now = updatedAt > 0 ? updatedAt : System.currentTimeMillis();
+        SQLiteDatabase db = getWritableDatabase();
+        db.beginTransaction();
+        try {
+            InvestmentHolding holding = investmentById(db, holdingId);
+            if (holding == null || !"yuebao".equals(holding.assetType)) {
+                return new YuebaoSyncResult(false, 0, 0L, false, "", 0L);
+            }
+            if (expectedCode != null && !expectedCode.trim().isEmpty()
+                    && !expectedCode.trim().equals(holding.code)) {
+                return new YuebaoSyncResult(false, 0, 0L, false, "", 0L);
+            }
+            ensureAssetAccountExists(db, ALIPAY_BALANCE_ACCOUNT, 6);
+            long balanceCents = accountBalance(db, ALIPAY_BALANCE_ACCOUNT);
+            InvestmentQuoteClient.MoneyFundDay latest = days.get(days.size() - 1);
+            String lastAppliedDate = holding.priceDate == null ? "" : holding.priceDate.trim();
+
+            if (lastAppliedDate.isEmpty()) {
+                ContentValues hv = new ContentValues();
+                hv.put("last_price", latest.tenThousandYield);
+                hv.put("daily_change_pct", latest.sevenDayAnnualizedPct);
+                hv.put("price_date", latest.priceDate);
+                hv.put("quantity", Math.max(0L, balanceCents) / 100.0);
+                hv.put("updated_at", now);
+                db.update("investment_holdings", hv, "id=?", new String[]{String.valueOf(holdingId)});
+                db.setTransactionSuccessful();
+                return new YuebaoSyncResult(true, 0, 0L, true, latest.priceDate, 0L);
+            }
+
+            List<InvestmentQuoteClient.MoneyFundDay> pendingDays = new ArrayList<>();
+            for (InvestmentQuoteClient.MoneyFundDay day : days) {
+                if (day == null || day.priceDate == null || day.priceDate.isEmpty()) continue;
+                if (day.priceDate.compareTo(lastAppliedDate) > 0) {
+                    pendingDays.add(day);
+                }
+            }
+            if (pendingDays.size() > 14) {
+                pendingDays = pendingDays.subList(pendingDays.size() - 14, pendingDays.size());
+            }
+
+            long totalAddedCents = 0L;
+            int settledDays = 0;
+            long lastTxId = 0L;
+            String newPriceDate = lastAppliedDate;
+
+            for (InvestmentQuoteClient.MoneyFundDay day : pendingDays) {
+                if (creditAccount && day.tenThousandYield > 0) {
+                    long dayPrincipalCents = historicalAccountBalanceAtEndOfDay(
+                            db, ALIPAY_BALANCE_ACCOUNT, day.priceDate, now, balanceCents);
+                    long yieldCents = dayPrincipalCents > 0
+                            ? Math.round((dayPrincipalCents / 10000.0) * day.tenThousandYield)
+                            : 0L;
+                    if (yieldCents > 0) {
+                        String key = "yuebao:yield:" + holding.code + ":" + day.priceDate;
+                        Transaction tx = new Transaction();
+                        tx.type = "income";
+                        tx.amountCents = yieldCents;
+                        tx.sourceApp = "余额宝";
+                        tx.accountName = ALIPAY_BALANCE_ACCOUNT;
+                        tx.category = "股票基金";
+                        tx.merchant = holding.name;
+                        tx.confirmTag = "余额宝收益";
+                        tx.tags = "余额宝收益";
+                        tx.note = String.format(Locale.CHINA,
+                                "余额宝每日收益自动刷新（%s · 万份收益 %.4f元 · 7日年化 %.4f%%）",
+                                day.priceDate, day.tenThousandYield, day.sevenDayAnnualizedPct);
+                        tx.rawText = tx.note;
+                        tx.notificationKey = key;
+                        tx.occurredAt = yuebaoYieldTimestamp(day.priceDate, now);
+                        tx.createdAt = now;
+                        tx.updatedAt = now;
+                        tx.confirmStatus = Transaction.CONFIRM_CONFIRMED;
+                        tx.confirmedAt = now;
+                        normalizeTransaction(tx);
+                        long inserted = db.insertWithOnConflict(
+                                "transactions", null, transactionValues(tx), SQLiteDatabase.CONFLICT_IGNORE);
+                        if (inserted > 0) {
+                            applyTransactionToAccount(db, tx);
+                            balanceCents += yieldCents;
+                            totalAddedCents += yieldCents;
+                            settledDays++;
+                            lastTxId = inserted;
+                        }
+                    }
+                }
+                if (day.priceDate.compareTo(newPriceDate) > 0) {
+                    newPriceDate = day.priceDate;
+                }
+            }
+
+            ContentValues hv = new ContentValues();
+            hv.put("last_price", latest.tenThousandYield);
+            hv.put("daily_change_pct", latest.sevenDayAnnualizedPct);
+            hv.put("price_date", newPriceDate);
+            hv.put("quantity", Math.max(0L, balanceCents) / 100.0);
+            hv.put("updated_at", now);
+            db.update("investment_holdings", hv, "id=?", new String[]{String.valueOf(holdingId)});
+            db.setTransactionSuccessful();
+            return new YuebaoSyncResult(true, settledDays, totalAddedCents, false, newPriceDate, lastTxId);
+        } finally {
+            db.endTransaction();
+        }
+    }
+
+    /**
+     * 通过倒推该收益日之后发生的账单变动，还原指定日期日终时「支付宝余额」的真实计息本金，
+     * 避免补算多日收益时因次日大额转入/消费/平账导致往日收益失真。
+     */
+    private long historicalAccountBalanceAtEndOfDay(SQLiteDatabase db, String accountName,
+                                                    String yyyyMmDd, long now, long currentBalanceCents) {
+        long cutoffMs = yuebaoEndOfDayTimestamp(yyyyMmDd);
+        if (cutoffMs <= 0 || cutoffMs >= now) {
+            return Math.max(0L, currentBalanceCents);
+        }
+        long laterDeltaCents = 0L;
+        try (Cursor cursor = db.query(
+                "transactions",
+                new String[]{"type", "amount_cents", "account_name", "target_account", "merchant", "note"},
+                "confirm_status<>2 AND occurred_at>? AND (account_name=? OR target_account=?)",
+                new String[]{String.valueOf(cutoffMs), accountName, accountName},
+                null, null, null)) {
+            while (cursor.moveToNext()) {
+                String type = cursor.getString(0);
+                long amount = cursor.getLong(1);
+                String acc = cursor.getString(2);
+                String target = cursor.getString(3);
+                String merchant = cursor.getString(4);
+                String note = cursor.getString(5);
+                if ("income".equals(type) || "refund".equals(type)) {
+                    if (accountName.equals(acc)) {
+                        laterDeltaCents += amount;
+                    }
+                } else if ("expense".equals(type)) {
+                    if (accountName.equals(acc)) {
+                        laterDeltaCents -= amount;
+                    }
+                } else if ("transfer".equals(type)) {
+                    String toAcc = (target != null && !target.isEmpty()) ? target : merchant;
+                    if (accountName.equals(acc) && !accountName.equals(toAcc)) {
+                        laterDeltaCents -= amount;
+                    }
+                    if (accountName.equals(toAcc) && !accountName.equals(acc)) {
+                        laterDeltaCents += amount;
+                    }
+                } else if ("adjustment".equals(type) && accountName.equals(acc)) {
+                    laterDeltaCents += parseAdjustmentSignedDelta(note);
+                }
+            }
+        }
+        return Math.max(0L, currentBalanceCents - laterDeltaCents);
+    }
+
+    static long parseAdjustmentSignedDelta(String note) {
+        if (note == null || note.isEmpty()) return 0L;
+        int arrow = note.indexOf("->");
+        if (arrow <= 0) return 0L;
+        String left = note.substring(0, arrow).replace("平账：", "").replace("平账:", "").trim();
+        String right = note.substring(arrow + 2).trim();
+        Long oldCents = parseSignedYuanToCents(left);
+        Long newCents = parseSignedYuanToCents(right);
+        if (oldCents == null || newCents == null) return 0L;
+        return newCents - oldCents;
+    }
+
+    private static Long parseSignedYuanToCents(String raw) {
+        if (raw == null) return null;
+        String s = raw.trim().replace(",", "");
+        if (s.isEmpty()) return null;
+        boolean neg = s.startsWith("-");
+        if (neg || s.startsWith("+")) s = s.substring(1).trim();
+        Long abs = parseYuanToCents(s);
+        if (abs == null) return null;
+        return neg ? -abs : abs;
+    }
+
+    private static long yuebaoEndOfDayTimestamp(String yyyyMmDd) {
+        if (yyyyMmDd != null && yyyyMmDd.matches("\\d{4}-\\d{2}-\\d{2}")) {
+            try {
+                Calendar cal = Calendar.getInstance();
+                cal.set(Calendar.YEAR, Integer.parseInt(yyyyMmDd.substring(0, 4)));
+                cal.set(Calendar.MONTH, Integer.parseInt(yyyyMmDd.substring(5, 7)) - 1);
+                cal.set(Calendar.DAY_OF_MONTH, Integer.parseInt(yyyyMmDd.substring(8, 10)));
+                cal.set(Calendar.HOUR_OF_DAY, 23);
+                cal.set(Calendar.MINUTE, 59);
+                cal.set(Calendar.SECOND, 59);
+                cal.set(Calendar.MILLISECOND, 999);
+                return cal.getTimeInMillis();
+            } catch (RuntimeException ignored) {
+            }
+        }
+        return 0L;
+    }
+
+    private static long yuebaoYieldTimestamp(String yyyyMmDd, long fallbackNow) {
+        if (yyyyMmDd != null && yyyyMmDd.matches("\\d{4}-\\d{2}-\\d{2}")) {
+            try {
+                Calendar cal = Calendar.getInstance();
+                cal.set(Calendar.YEAR, Integer.parseInt(yyyyMmDd.substring(0, 4)));
+                cal.set(Calendar.MONTH, Integer.parseInt(yyyyMmDd.substring(5, 7)) - 1);
+                cal.set(Calendar.DAY_OF_MONTH, Integer.parseInt(yyyyMmDd.substring(8, 10)));
+                cal.set(Calendar.HOUR_OF_DAY, 21);
+                cal.set(Calendar.MINUTE, 0);
+                cal.set(Calendar.SECOND, 0);
+                cal.set(Calendar.MILLISECOND, 0);
+                return Math.min(cal.getTimeInMillis(), fallbackNow);
+            } catch (RuntimeException ignored) {
+            }
+        }
+        return fallbackNow;
+    }
+
     long upsertInvestment(InvestmentHolding holding) {
         if (holding == null) {
             return -1;
@@ -1259,7 +1831,9 @@ final class TransactionStore extends SQLiteOpenHelper {
                 if (!newCode.equals(oldHolding.code)) {
                     values.put("price_date", "");
                     values.put("daily_change_pct", 0.0);
-                    if (holding.avgCost > 0) {
+                    if ("yuebao".equals(normalizeInvestmentType(holding.assetType))) {
+                        values.put("last_price", 0.0);
+                    } else if (holding.avgCost > 0) {
                         values.put("last_price", holding.avgCost);
                     }
                 }
@@ -2102,7 +2676,11 @@ final class TransactionStore extends SQLiteOpenHelper {
 
     long totalInvestmentValueCents(String assetType) {
         long total = 0;
-        for (InvestmentHolding holding : queryInvestments(getReadableDatabase(), normalizeInvestmentType(assetType))) {
+        String normalized = normalizeInvestmentType(assetType);
+        for (InvestmentHolding holding : queryInvestments(getReadableDatabase(), normalized)) {
+            if (normalized == null && holding.isYuebao()) {
+                continue;
+            }
             total += holding.grossValueCents();
         }
         return total;
@@ -2110,7 +2688,11 @@ final class TransactionStore extends SQLiteOpenHelper {
 
     long totalInvestmentProfitCents(String assetType) {
         long total = 0;
-        for (InvestmentHolding holding : queryInvestments(getReadableDatabase(), normalizeInvestmentType(assetType))) {
+        String normalized = normalizeInvestmentType(assetType);
+        for (InvestmentHolding holding : queryInvestments(getReadableDatabase(), normalized)) {
+            if (normalized == null && holding.isYuebao()) {
+                continue;
+            }
             total += holding.profitCents();
         }
         return total;

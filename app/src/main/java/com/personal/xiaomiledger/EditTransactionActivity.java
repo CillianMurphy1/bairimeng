@@ -10,7 +10,9 @@ import android.graphics.Typeface;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.text.Editable;
 import android.text.InputType;
+import android.text.TextWatcher;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
@@ -43,9 +45,16 @@ public class EditTransactionActivity extends Activity {
     private EditText merchantInput;
     private EditText noteInput;
     private Spinner typeSpinner;
+    private TextView accountLabel;
     private Spinner accountSpinner;
-    private Spinner categorySpinner;
+    private TextView targetAccountLabel;
+    private Spinner targetAccountSpinner;
+    private LinearLayout transferPreviewBar;
+    private TextView transferPreviewText;
+    private CheckBox syncTargetBalanceCheck;
     private CheckBox syncGoldPoolCheck;
+    private TextView categoryLabel;
+    private Spinner categorySpinner;
     private EditText sourceInput;
     private TransactionStore store;
     private Transaction editingTransaction;
@@ -56,6 +65,10 @@ public class EditTransactionActivity extends Activity {
     private String currentCategoryType = "expense";
     private String desiredCategory = "";
     private boolean goldCheckInitialized;
+    private boolean targetAutoPicked;
+    private boolean swappingAccounts;
+    private String lastFromAccount = "";
+    private String lastToAccount = "";
     private final Handler undoHandler = new Handler(Looper.getMainLooper());
     private Runnable undoRunnable;
 
@@ -165,16 +178,64 @@ public class EditTransactionActivity extends Activity {
 
         amountInput = editText("金额");
         amountInput.setInputType(InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_DECIMAL);
+        amountInput.addTextChangedListener(new TextWatcher() {
+            @Override
+            public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+
+            @Override
+            public void onTextChanged(CharSequence s, int start, int before, int count) {}
+
+            @Override
+            public void afterTextChanged(Editable s) {
+                updateTransferPreview();
+            }
+        });
         card.addView(label("金额"));
         card.addView(amountInput);
 
-        typeSpinner = spinner(new String[]{"支出", "收入"});
+        typeSpinner = spinner(new String[]{"支出", "收入", "内部转账（不计收支）"});
         card.addView(label("类型"));
         card.addView(typeSpinner);
 
         accountSpinner = spinner(store.cashAccountNames(true).toArray(new String[0]));
-        card.addView(label("扣款/入账账户"));
+        accountLabel = label("扣款/入账账户");
+        card.addView(accountLabel);
         card.addView(accountSpinner);
+
+        transferPreviewBar = Ui.row(this);
+        transferPreviewBar.setBackground(Ui.strokeBg(this, Ui.ACCENT_SOFT, 12, Ui.ACCENT));
+        transferPreviewBar.setPadding(Ui.dp(this, 12), Ui.dp(this, 10), Ui.dp(this, 10), Ui.dp(this, 10));
+        transferPreviewBar.setVisibility(View.GONE);
+        LinearLayout.LayoutParams previewBarLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        previewBarLp.setMargins(0, Ui.dp(this, 10), 0, 0);
+        transferPreviewText = Ui.text(this, "", 13, Ui.ACCENT_DARK, Typeface.BOLD);
+        transferPreviewBar.addView(transferPreviewText,
+                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        TextView swapBtn = Ui.text(this, "⇄ 互换方向", 12, Color.WHITE, Typeface.BOLD);
+        swapBtn.setBackground(Ui.bg(this, Ui.ACCENT, 999));
+        swapBtn.setPadding(Ui.dp(this, 10), Ui.dp(this, 6), Ui.dp(this, 10), Ui.dp(this, 6));
+        swapBtn.setOnClickListener(v -> swapTransferAccounts());
+        transferPreviewBar.addView(swapBtn);
+        card.addView(transferPreviewBar, previewBarLp);
+
+        targetAccountSpinner = spinner(store.cashAccountNames(false).toArray(new String[0]));
+        targetAccountLabel = label("转入账户（+增加余额）");
+        targetAccountLabel.setVisibility(View.GONE);
+        targetAccountSpinner.setVisibility(View.GONE);
+        card.addView(targetAccountLabel);
+        card.addView(targetAccountSpinner);
+
+        syncTargetBalanceCheck = new CheckBox(this);
+        syncTargetBalanceCheck.setText("同步增减对方账户余额（取消勾选仅改类型，不重复加减已平账账户）");
+        syncTargetBalanceCheck.setTextSize(12);
+        syncTargetBalanceCheck.setTextColor(Ui.INK_SUB);
+        syncTargetBalanceCheck.setChecked(true);
+        syncTargetBalanceCheck.setVisibility(View.GONE);
+        LinearLayout.LayoutParams targetCheckLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        targetCheckLp.setMargins(0, Ui.dp(this, 6), 0, 0);
+        card.addView(syncTargetBalanceCheck, targetCheckLp);
 
         syncGoldPoolCheck = new CheckBox(this);
         syncGoldPoolCheck.setText("联动更新「黄金交易池」（浙商买卖金自动按整克增减，不扣手续费）");
@@ -191,6 +252,57 @@ public class EditTransactionActivity extends Activity {
             @Override
             public void onItemSelected(AdapterView<?> parent, View view, int position, long id) {
                 updateGoldPoolCheckVisibility();
+                if (swappingAccounts) return;
+                String currentFrom = accountSpinner.getSelectedItem() == null
+                        ? "" : String.valueOf(accountSpinner.getSelectedItem());
+                if (isTransferSelected()) {
+                    String currentTo = targetAccountSpinner.getSelectedItem() == null
+                            ? "" : String.valueOf(targetAccountSpinner.getSelectedItem());
+                    if (!currentFrom.isEmpty() && currentFrom.equals(currentTo)) {
+                        if (!lastFromAccount.isEmpty() && !lastFromAccount.equals(currentFrom)
+                                && !"未确认账户".equals(lastFromAccount)) {
+                            swappingAccounts = true;
+                            selectSpinner(targetAccountSpinner, lastFromAccount);
+                            swappingAccounts = false;
+                        } else {
+                            pickDefaultTransferTarget();
+                        }
+                    } else if (!targetAutoPicked) {
+                        pickDefaultTransferTarget();
+                    }
+                }
+                lastFromAccount = currentFrom;
+                lastToAccount = targetAccountSpinner.getSelectedItem() == null
+                        ? "" : String.valueOf(targetAccountSpinner.getSelectedItem());
+                updateTransferPreview();
+            }
+
+            @Override
+            public void onNothingSelected(AdapterView<?> parent) {
+            }
+        });
+
+        targetAccountSpinner.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+            @Override
+            public void onItemSelected(AdapterView<?> parent, View view, int position, long id) {
+                if (swappingAccounts) return;
+                String currentTo = targetAccountSpinner.getSelectedItem() == null
+                        ? "" : String.valueOf(targetAccountSpinner.getSelectedItem());
+                if (isTransferSelected()) {
+                    String currentFrom = accountSpinner.getSelectedItem() == null
+                            ? "" : String.valueOf(accountSpinner.getSelectedItem());
+                    if (!currentTo.isEmpty() && currentTo.equals(currentFrom)
+                            && !lastToAccount.isEmpty() && !lastToAccount.equals(currentTo)) {
+                        swappingAccounts = true;
+                        selectSpinner(accountSpinner, lastToAccount);
+                        swappingAccounts = false;
+                        targetAutoPicked = true;
+                    }
+                }
+                lastFromAccount = accountSpinner.getSelectedItem() == null
+                        ? "" : String.valueOf(accountSpinner.getSelectedItem());
+                lastToAccount = currentTo;
+                updateTransferPreview();
             }
 
             @Override
@@ -199,14 +311,18 @@ public class EditTransactionActivity extends Activity {
         });
 
         categorySpinner = spinner(categoryValues("expense", ""));
-        card.addView(label("分类"));
+        categoryLabel = label("分类");
+        card.addView(categoryLabel);
         card.addView(categorySpinner);
         typeSpinner.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
             @Override
             public void onItemSelected(AdapterView<?> parent, android.view.View view, int position, long id) {
-                String targetType = position == 1 ? "income" : "expense";
-                if (!targetType.equals(currentCategoryType)) {
-                    setCategoryOptions(targetType, "");
+                updateTransferUiVisibility();
+                if (position == 0 || position == 1) {
+                    String targetType = position == 1 ? "income" : "expense";
+                    if (!targetType.equals(currentCategoryType)) {
+                        setCategoryOptions(targetType, "");
+                    }
                 }
             }
 
@@ -350,8 +466,152 @@ public class EditTransactionActivity extends Activity {
         selectSpinner(accountSpinner, account);
         syncGoldPoolCheck.setChecked(looksLikeGoldContext(rawText, sourceApp, merchant));
         goldCheckInitialized = true;
+        if ("transfer".equals(type)) {
+            typeSpinner.setSelection(2);
+        }
+        updateTransferUiVisibility();
         updateGoldPoolCheckVisibility();
         deleteButton.setVisibility(View.GONE);
+    }
+
+    private boolean isTransferSelected() {
+        return typeSpinner != null && typeSpinner.getSelectedItemPosition() == 2;
+    }
+
+    private void updateTransferUiVisibility() {
+        boolean transfer = isTransferSelected();
+        if (accountLabel != null) {
+            accountLabel.setText(transfer ? "转出账户（−扣减余额）" : "扣款/入账账户");
+        }
+        if (transferPreviewBar != null) {
+            transferPreviewBar.setVisibility(transfer ? View.VISIBLE : View.GONE);
+        }
+        if (targetAccountLabel != null) {
+            targetAccountLabel.setVisibility(transfer ? View.VISIBLE : View.GONE);
+        }
+        if (targetAccountSpinner != null) {
+            targetAccountSpinner.setVisibility(transfer ? View.VISIBLE : View.GONE);
+        }
+        if (categoryLabel != null) {
+            categoryLabel.setVisibility(transfer ? View.GONE : View.VISIBLE);
+        }
+        if (categorySpinner != null) {
+            categorySpinner.setVisibility(transfer ? View.GONE : View.VISIBLE);
+        }
+        if (syncTargetBalanceCheck != null) {
+            boolean convertingExisting = transfer
+                    && editingTransaction != null
+                    && !"transfer".equals(editingTransaction.type);
+            syncTargetBalanceCheck.setVisibility(convertingExisting ? View.VISIBLE : View.GONE);
+        }
+        if (transfer && !targetAutoPicked) {
+            pickDefaultTransferAccounts();
+        }
+        updateTransferPreview();
+        updateGoldPoolCheckVisibility();
+    }
+
+    private void swapTransferAccounts() {
+        if (accountSpinner == null || targetAccountSpinner == null) return;
+        if (!accountSpinner.isEnabled() || !targetAccountSpinner.isEnabled()) {
+            Toast.makeText(this, "黄金交易池关联账单不可互换账户", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        String from = accountSpinner.getSelectedItem() == null ? "" : String.valueOf(accountSpinner.getSelectedItem());
+        String to = targetAccountSpinner.getSelectedItem() == null ? "" : String.valueOf(targetAccountSpinner.getSelectedItem());
+        if (from.isEmpty() || to.isEmpty() || from.equals(to) || "未确认账户".equals(from)) {
+            return;
+        }
+        swappingAccounts = true;
+        try {
+            ensureSpinnerContains(accountSpinner, to);
+            ensureSpinnerContains(targetAccountSpinner, from);
+            selectSpinner(accountSpinner, to);
+            selectSpinner(targetAccountSpinner, from);
+            targetAutoPicked = true;
+            lastFromAccount = to;
+            lastToAccount = from;
+        } finally {
+            swappingAccounts = false;
+        }
+        updateTransferPreview();
+    }
+
+    private void updateTransferPreview() {
+        if (transferPreviewText == null || !isTransferSelected()) return;
+        String from = accountSpinner == null || accountSpinner.getSelectedItem() == null
+                ? "" : String.valueOf(accountSpinner.getSelectedItem());
+        String to = targetAccountSpinner == null || targetAccountSpinner.getSelectedItem() == null
+                ? "" : String.valueOf(targetAccountSpinner.getSelectedItem());
+        Long cents = amountInput == null ? null : parseAmount(amountInput.getText().toString());
+        String amtStr = (cents != null && cents > 0) ? ("¥" + PaymentParser.formatMoney(cents)) : "金额";
+        transferPreviewText.setText(from + " (−" + amtStr + ") → " + to + " (+" + amtStr + ")");
+    }
+
+    private void pickDefaultTransferAccounts() {
+        if (targetAccountSpinner == null || targetAccountSpinner.getCount() == 0) return;
+        // 若正在将「收入/退款」账单转为内部转账，原账户应默认作为「转入账户」，对方（默认支付宝余额/中国银行）作为「转出账户」
+        if (editingTransaction != null
+                && ("income".equals(editingTransaction.type) || "refund".equals(editingTransaction.type))
+                && editingTransaction.accountName != null && !editingTransaction.accountName.isEmpty()) {
+            swappingAccounts = true;
+            try {
+                String originalTo = editingTransaction.accountName;
+                ensureSpinnerContains(targetAccountSpinner, originalTo);
+                selectSpinner(targetAccountSpinner, originalTo);
+                String preferredFrom = TransactionStore.ALIPAY_BALANCE_ACCOUNT.equals(originalTo)
+                        ? "中国银行" : TransactionStore.ALIPAY_BALANCE_ACCOUNT;
+                if (!preferredFrom.equals(originalTo)) {
+                    selectSpinner(accountSpinner, preferredFrom);
+                }
+                if (originalTo.equals(String.valueOf(accountSpinner.getSelectedItem()))) {
+                    for (int i = 0; i < accountSpinner.getCount(); i++) {
+                        String cand = String.valueOf(accountSpinner.getItemAtPosition(i));
+                        if (!cand.equals(originalTo) && !"未确认账户".equals(cand)) {
+                            accountSpinner.setSelection(i);
+                            break;
+                        }
+                    }
+                }
+                targetAutoPicked = true;
+                lastFromAccount = String.valueOf(accountSpinner.getSelectedItem());
+                lastToAccount = originalTo;
+            } finally {
+                swappingAccounts = false;
+            }
+            return;
+        }
+        pickDefaultTransferTarget();
+    }
+
+    private void pickDefaultTransferTarget() {
+        if (targetAccountSpinner == null || targetAccountSpinner.getCount() == 0) return;
+        swappingAccounts = true;
+        try {
+            String from = accountSpinner == null ? "" : String.valueOf(accountSpinner.getSelectedItem());
+            String preferred = TransactionStore.ALIPAY_BALANCE_ACCOUNT.equals(from) ? "中国银行" : TransactionStore.ALIPAY_BALANCE_ACCOUNT;
+            if (!preferred.equals(from)) {
+                for (int i = 0; i < targetAccountSpinner.getCount(); i++) {
+                    if (preferred.equals(String.valueOf(targetAccountSpinner.getItemAtPosition(i)))) {
+                        targetAccountSpinner.setSelection(i);
+                        lastFromAccount = from;
+                        lastToAccount = preferred;
+                        return;
+                    }
+                }
+            }
+            for (int i = 0; i < targetAccountSpinner.getCount(); i++) {
+                String cand = String.valueOf(targetAccountSpinner.getItemAtPosition(i));
+                if (!cand.equals(from)) {
+                    targetAccountSpinner.setSelection(i);
+                    lastFromAccount = from;
+                    lastToAccount = cand;
+                    return;
+                }
+            }
+        } finally {
+            swappingAccounts = false;
+        }
     }
 
     private static boolean looksLikeGoldContext(String rawText, String sourceApp, String merchant) {
@@ -364,7 +624,7 @@ public class EditTransactionActivity extends Activity {
 
     private void updateGoldPoolCheckVisibility() {
         if (syncGoldPoolCheck == null || accountSpinner == null) return;
-        if (editingTransaction != null) {
+        if (editingTransaction != null || isTransferSelected()) {
             syncGoldPoolCheck.setVisibility(View.GONE);
             return;
         }
@@ -378,29 +638,43 @@ public class EditTransactionActivity extends Activity {
 
     private void fillFromTransaction(Transaction transaction) {
         amountInput.setText(PaymentParser.formatMoney(transaction.amountCents));
+        boolean transfer = "transfer".equals(transaction.type);
         boolean income = "income".equals(transaction.type) || "refund".equals(transaction.type);
         desiredCategory = transaction.category == null ? "" : transaction.category;
         setCategoryOptions(income ? "income" : "expense", desiredCategory);
-        typeSpinner.setSelection(income ? 1 : 0);
+        typeSpinner.setSelection(transfer ? 2 : (income ? 1 : 0));
         sourceInput.setText(transaction.sourceApp == null ? "" : transaction.sourceApp);
         merchantInput.setText(transaction.merchant == null ? "" : transaction.merchant);
         noteInput.setText(transaction.note == null ? "" : transaction.note);
         ensureSpinnerContains(accountSpinner, transaction.accountName);
         selectSpinner(accountSpinner, transaction.accountName);
-        selectSpinner(categorySpinner, desiredCategory);
-        if ("transfer".equals(transaction.type)) {
+        if (transfer) {
+            String target = (transaction.targetAccountName != null && !transaction.targetAccountName.isEmpty())
+                    ? transaction.targetAccountName : transaction.merchant;
+            ensureSpinnerContains(targetAccountSpinner, target);
+            selectSpinner(targetAccountSpinner, target);
+            targetAutoPicked = true;
+            boolean lockedGold = store.isGoldTradeTransaction(transaction.id)
+                    || TransactionStore.isDerivedInvestmentAccount(transaction.accountName)
+                    || TransactionStore.isDerivedInvestmentAccount(target);
             typeSpinner.setEnabled(false);
-            accountSpinner.setEnabled(false);
+            accountSpinner.setEnabled(!lockedGold);
+            targetAccountSpinner.setEnabled(!lockedGold);
             categorySpinner.setEnabled(false);
         } else if ("refund".equals(transaction.type)) {
+            selectSpinner(categorySpinner, desiredCategory);
             typeSpinner.setEnabled(false);
         } else if ("adjustment".equals(transaction.type)) {
+            selectSpinner(categorySpinner, desiredCategory);
             typeSpinner.setEnabled(false);
             accountSpinner.setEnabled(false);
             categorySpinner.setEnabled(false);
             amountInput.setEnabled(false);
             deleteButton.setVisibility(View.GONE);
+        } else {
+            selectSpinner(categorySpinner, desiredCategory);
         }
+        updateTransferUiVisibility();
         updateGoldPoolCheckVisibility();
     }
 
@@ -433,9 +707,82 @@ public class EditTransactionActivity extends Activity {
         }
 
         String selectedAccount = String.valueOf(accountSpinner.getSelectedItem());
-        String selectedType = typeSpinner.getSelectedItemPosition() == 1 ? "income" : "expense";
+        int typePos = typeSpinner.getSelectedItemPosition();
+        String selectedType = typePos == 2 ? "transfer" : (typePos == 1 ? "income" : "expense");
         String sourceApp = sourceInput.getText().toString().trim();
         String note = noteInput.getText().toString().trim();
+
+        if ("transfer".equals(selectedType)) {
+            String targetAccount = targetAccountSpinner == null || targetAccountSpinner.getSelectedItem() == null
+                    ? "" : String.valueOf(targetAccountSpinner.getSelectedItem());
+            if ("未确认账户".equals(selectedAccount) || selectedAccount.isEmpty() || targetAccount.isEmpty()) {
+                Toast.makeText(this, "请选择有效的转出和转入账户", Toast.LENGTH_SHORT).show();
+                return;
+            }
+            if (selectedAccount.equals(targetAccount)) {
+                Toast.makeText(this, "转出账户和转入账户不能相同", Toast.LENGTH_SHORT).show();
+                return;
+            }
+            String merchantText = merchantInput.getText().toString().trim();
+            if (editingTransaction != null && !"transfer".equals(editingTransaction.type)) {
+                boolean syncTarget = syncTargetBalanceCheck == null || syncTargetBalanceCheck.isChecked();
+                if (store.updateTransactionToTransfer(editingTransaction.id, selectedAccount, targetAccount,
+                        cents, sourceApp, merchantText, note, syncTarget)) {
+                    AutoSaveManager.refreshWidgets(this);
+                    Toast.makeText(this, "已转为内部转账（不再计入本月收支）", Toast.LENGTH_SHORT).show();
+                    finish();
+                } else {
+                    Toast.makeText(this, "转换失败，请核对账户选择", Toast.LENGTH_LONG).show();
+                }
+                return;
+            }
+            Transaction transferTx = new Transaction();
+            transferTx.id = editingTransaction == null ? 0 : editingTransaction.id;
+            transferTx.type = "transfer";
+            transferTx.accountName = selectedAccount;
+            transferTx.targetAccountName = targetAccount;
+            transferTx.category = (editingTransaction != null && editingTransaction.category != null
+                    && !editingTransaction.category.isEmpty()) ? editingTransaction.category : "转账";
+            String transferTag = TransactionStore.ALIPAY_BALANCE_ACCOUNT.equals(targetAccount)
+                    ? "转入余额宝"
+                    : (TransactionStore.ALIPAY_BALANCE_ACCOUNT.equals(selectedAccount) ? "余额宝转出" : "转账");
+            transferTx.confirmTag = transferTag;
+            transferTx.tags = transferTag;
+            transferTx.amountCents = cents;
+            transferTx.sourceApp = sourceApp.isEmpty() ? "手动" : sourceApp;
+            transferTx.merchant = merchantText.isEmpty() ? targetAccount : merchantText;
+            transferTx.note = note;
+            transferTx.rawText = editingTransaction == null ? getIntent().getStringExtra(EXTRA_RAW_TEXT) : editingTransaction.rawText;
+            transferTx.notificationKey = editingTransaction == null ? getIntent().getStringExtra(EXTRA_NOTIFICATION_KEY) : editingTransaction.notificationKey;
+            transferTx.occurredAt = editingTransaction == null
+                    ? getIntent().getLongExtra(EXTRA_OCCURRED_AT, System.currentTimeMillis())
+                    : editingTransaction.occurredAt;
+            transferTx.createdAt = System.currentTimeMillis();
+            transferTx.confirmStatus = Transaction.CONFIRM_CONFIRMED;
+            transferTx.confirmedAt = transferTx.createdAt;
+            if (editingTransaction != null) {
+                if (store.update(transferTx)) {
+                    AutoSaveManager.refreshWidgets(this);
+                    Toast.makeText(this, "已修改内部转账，余额已同步", Toast.LENGTH_SHORT).show();
+                    finish();
+                } else {
+                    Toast.makeText(this, "修改失败（若为卖金账单，请核对黄金持仓克重是否足够）", Toast.LENGTH_LONG).show();
+                }
+            } else {
+                long result = store.insert(transferTx);
+                if (result == -1) {
+                    Toast.makeText(this, "这条通知已经保存过了", Toast.LENGTH_SHORT).show();
+                } else {
+                    store.logAutoRecord("saved", transferTx.sourceApp, transferTx.rawText,
+                            "已保存内部转账（不计收支）：" + selectedAccount + " -> " + targetAccount,
+                            transferTx.amountCents, result, selectedAccount, "");
+                    AutoSaveManager.refreshWidgets(this);
+                    Toast.makeText(this, "已记为内部转账（不计入本月收支）", Toast.LENGTH_SHORT).show();
+                }
+                finish();
+            }
+            return;
+        }
 
         if (editingTransaction == null
                 && syncGoldPoolCheck != null

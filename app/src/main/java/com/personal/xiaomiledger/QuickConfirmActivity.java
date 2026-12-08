@@ -1,6 +1,7 @@
 package com.personal.xiaomiledger;
 
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.app.NotificationManager;
 import android.content.Context;
 import android.content.Intent;
@@ -19,6 +20,7 @@ import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
+import java.util.ArrayList;
 import java.util.List;
 
 /**
@@ -249,7 +251,20 @@ public class QuickConfirmActivity extends Activity {
             autoRuleCheck.setChecked(false);
             sheet.addView(autoRuleCheck);
         }
-        sheet.addView(Ui.spacer(this, 14));
+        sheet.addView(Ui.spacer(this, 10));
+
+        // 快捷转为内部转账入口（银行卡 <-> 余额宝/其他卡，不计入本月收支）
+        if ("expense".equals(tx.type) || "income".equals(tx.type)) {
+            TextView transferBtn = Ui.text(this, "🔄 这是内部转账（银行卡 ↔ 余额宝/互转 · 不计入收支）",
+                    13, Ui.ACCENT_DARK, Typeface.BOLD);
+            transferBtn.setGravity(Gravity.CENTER);
+            transferBtn.setBackground(Ui.strokeBg(this, Ui.ACCENT_SOFT, 12, Ui.ACCENT));
+            transferBtn.setPadding(Ui.dp(this, 12), Ui.dp(this, 10), Ui.dp(this, 12), Ui.dp(this, 10));
+            transferBtn.setOnClickListener(v -> showConvertToTransferDialog());
+            sheet.addView(transferBtn, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+            sheet.addView(Ui.spacer(this, 10));
+        }
 
         // 底部操作栏：忽略(冲回余额) / 修改详情 / 稍后
         LinearLayout actions = Ui.row(this);
@@ -322,6 +337,67 @@ public class QuickConfirmActivity extends Activity {
         }
         if (continueQueue && advanceToNextPending()) return;
         finish();
+    }
+
+    private void showConvertToTransferDialog() {
+        if (tx == null) return;
+        showConvertToTransferDialog("expense".equals(tx.type));
+    }
+
+    private void showConvertToTransferDialog(final boolean expenseOut) {
+        if (tx == null) return;
+        final String currentAccount = tx.accountName == null ? "" : tx.accountName;
+        List<String> rawAccounts = store.cashAccountNames(false);
+        final List<String> candidates = new ArrayList<>();
+        // 银行卡转出时优先把「支付宝余额（余额宝）」置顶，方便一键选择
+        if (!TransactionStore.ALIPAY_BALANCE_ACCOUNT.equals(currentAccount)
+                && rawAccounts.contains(TransactionStore.ALIPAY_BALANCE_ACCOUNT)) {
+            candidates.add(TransactionStore.ALIPAY_BALANCE_ACCOUNT);
+        }
+        for (String acc : rawAccounts) {
+            if (!acc.equals(currentAccount) && !candidates.contains(acc)) {
+                candidates.add(acc);
+            }
+        }
+        if (candidates.isEmpty()) {
+            Toast.makeText(this, "没有可选的对方账户", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        String[] labels = new String[candidates.size()];
+        for (int i = 0; i < candidates.size(); i++) {
+            String acc = candidates.get(i);
+            labels[i] = TransactionStore.ALIPAY_BALANCE_ACCOUNT.equals(acc)
+                    ? "支付宝余额（余额宝）" : acc;
+        }
+        String title = expenseOut
+                ? ("从「" + currentAccount + "」转出到哪个账户？（不计收支）")
+                : ("从哪个账户转入到「" + currentAccount + "」？（不计收支）");
+        String flipLabel = expenseOut
+                ? ("⇄ 改为：转入到「" + currentAccount + "」")
+                : ("⇄ 改为：从「" + currentAccount + "」转出");
+        new AlertDialog.Builder(this)
+                .setTitle(title)
+                .setItems(labels, (dialog, which) -> {
+                    String other = candidates.get(which);
+                    String fromAcc = expenseOut ? currentAccount : other;
+                    String toAcc = expenseOut ? other : currentAccount;
+                    String customNote = noteInput == null ? "" : noteInput.getText().toString().trim();
+                    String finalNote = customNote.isEmpty() ? tx.note : customNote;
+                    if (store.updateTransactionToTransfer(tx.id, fromAcc, toAcc, tx.amountCents,
+                            tx.sourceApp, toAcc, finalNote, true)) {
+                        cancelNotifications();
+                        LedgerWidgetProvider.updateAllWidgets(this);
+                        Toast.makeText(this, "已转为内部转账（不计收支）：" + fromAcc + " → " + toAcc,
+                                Toast.LENGTH_SHORT).show();
+                        if (continueQueue && advanceToNextPending()) return;
+                        finish();
+                    } else {
+                        Toast.makeText(this, "转换失败，请点「修改详情」调整", Toast.LENGTH_SHORT).show();
+                    }
+                })
+                .setNeutralButton(flipLabel, (d, w) -> showConvertToTransferDialog(!expenseOut))
+                .setNegativeButton("取消", null)
+                .show();
     }
 
     private void cancelNotifications() {

@@ -38,7 +38,11 @@ final class PaymentContextStore {
             return;
         }
 
-        if (!containsAny(raw, "支付", "付款", "收款", "到账", "退款", "红包", "付款方式", "支付方式")) return;
+        if (!fromResult && containsAny(raw, "松开刷新", "扫一扫", "收付款", "基金详情", "收益明细", "资金明细")) {
+            return;
+        }
+        if (!containsAny(raw, "支付", "付款", "收款", "到账", "退款", "红包", "付款方式", "支付方式",
+                "资金来源", "余额宝", "转入", "转出", "提现", "充值")) return;
 
         String account;
         try (TransactionStore store = new TransactionStore(context)) {

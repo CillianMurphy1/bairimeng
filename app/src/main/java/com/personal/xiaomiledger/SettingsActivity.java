@@ -1,13 +1,18 @@
 package com.personal.xiaomiledger;
 
+import android.accessibilityservice.AccessibilityServiceInfo;
 import android.app.Activity;
+import android.app.NotificationManager;
+import android.content.ComponentName;
 import android.content.Intent;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.Drawable;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
 import android.provider.Settings;
+import android.view.accessibility.AccessibilityManager;
 import android.text.InputType;
 import android.view.Gravity;
 import android.view.View;
@@ -38,6 +43,9 @@ public class SettingsActivity extends Activity {
     private EditText displayNameInput;
     private EditText signatureInput;
     private EditText notifyNameInput;
+    private Button notificationPermBtn;
+    private Button accessibilityPermBtn;
+    private TextView permStatusHint;
     private int bgOpSeq;
     private int avatarOpSeq;
 
@@ -46,6 +54,12 @@ public class SettingsActivity extends Activity {
         super.onCreate(savedInstanceState);
         Ui.applyBackground(this);
         buildUi();
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        refreshPermissionStatus();
     }
 
     private void buildUi() {
@@ -67,15 +81,19 @@ public class SettingsActivity extends Activity {
         root.addView(sectionTitle("自动记账与智能确认"));
         LinearLayout permCard = Ui.card(this);
 
-        Button notification = actionButton("打开通知读取权限（银行 / 微信 / 支付宝）", Ui.ACCENT, Color.WHITE);
-        notification.setOnClickListener(v -> startActivity(new Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)));
-        permCard.addView(notification, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 46)));
+        notificationPermBtn = actionButton("通知读取权限（银行 / 微信 / 支付宝）", Ui.ACCENT, Color.WHITE);
+        notificationPermBtn.setOnClickListener(v -> startActivity(new Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)));
+        permCard.addView(notificationPermBtn, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 46)));
         permCard.addView(Ui.spacer(this, 10));
 
-        Button accessibility = actionButton("打开无障碍识别权限（支付页商户融合 + 轻浮层）", Ui.ACCENT_DARK, Color.WHITE);
-        accessibility.setOnClickListener(v -> startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)));
-        permCard.addView(accessibility, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 46)));
+        accessibilityPermBtn = actionButton("无障碍识别权限（支付宝转入余额宝 + 支付页融合）", Ui.ACCENT_DARK, Color.WHITE);
+        accessibilityPermBtn.setOnClickListener(v -> startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)));
+        permCard.addView(accessibilityPermBtn, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 46)));
+        permCard.addView(Ui.spacer(this, 6));
+        permStatusHint = Ui.text(this, "", 12, Ui.MUTED, Typeface.NORMAL);
+        permCard.addView(permStatusHint);
         permCard.addView(Ui.spacer(this, 10));
+        refreshPermissionStatus();
 
         Switch autoSave = new Switch(this);
         autoSave.setText("高置信度免确认直接入账");
@@ -153,6 +171,87 @@ public class SettingsActivity extends Activity {
         btn.setTextColor(textColor);
         btn.setBackground(Ui.bg(this, bgColor, 12));
         return btn;
+    }
+
+    private void refreshPermissionStatus() {
+        boolean notifyOn = isNotificationListenerEnabled();
+        boolean accessOn = isAccessibilityEnabled();
+        if (notificationPermBtn != null) {
+            notificationPermBtn.setText(notifyOn
+                    ? "通知读取权限：已开启 ✅（点此管理）"
+                    : "通知读取权限：未开启 ⚠️（点此开启）");
+            notificationPermBtn.setBackground(Ui.bg(this, notifyOn ? Ui.SUCCESS : Ui.WARNING, 12));
+        }
+        if (accessibilityPermBtn != null) {
+            accessibilityPermBtn.setText(accessOn
+                    ? "无障碍识别权限：已开启 ✅（点此管理）"
+                    : "无障碍识别权限：未开启 ⚠️（点此开启）");
+            accessibilityPermBtn.setBackground(Ui.bg(this, accessOn ? Ui.ACCENT_DARK : Ui.WARNING, 12));
+        }
+        if (permStatusHint != null) {
+            permStatusHint.setText(accessOn
+                    ? "提示：支付宝转入余额宝默认不发系统通知栏消息，无障碍已开启，转入成功页可自动同步扣除银行卡并计入支付宝余额。"
+                    : "⚠️ 无障碍权限未开启：支付宝前台转入余额宝时不会发通知栏推送，请点上方开启「白日夢新版」无障碍服务以自动识别。");
+            permStatusHint.setTextColor(accessOn ? Ui.MUTED : Ui.WARNING);
+        }
+    }
+
+    private boolean isNotificationListenerEnabled() {
+        try {
+            if (Build.VERSION.SDK_INT >= 27) {
+                NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+                if (nm != null) {
+                    return nm.isNotificationListenerAccessGranted(
+                            new ComponentName(this, PaymentNotificationListener.class));
+                }
+            }
+            return isServiceInSecureSetting("enabled_notification_listeners",
+                    PaymentNotificationListener.class.getName());
+        } catch (RuntimeException ignored) {
+            return false;
+        }
+    }
+
+    private boolean isAccessibilityEnabled() {
+        try {
+            AccessibilityManager am = (AccessibilityManager) getSystemService(ACCESSIBILITY_SERVICE);
+            if (am != null) {
+                String expectedPkg = getPackageName();
+                String expectedCls = PaymentAccessibilityService.class.getName();
+                for (AccessibilityServiceInfo info : am.getEnabledAccessibilityServiceList(
+                        AccessibilityServiceInfo.FEEDBACK_ALL_MASK)) {
+                    if (info != null && info.getResolveInfo() != null && info.getResolveInfo().serviceInfo != null) {
+                        String pkg = info.getResolveInfo().serviceInfo.packageName;
+                        String name = info.getResolveInfo().serviceInfo.name;
+                        if (expectedPkg.equals(pkg) && expectedCls.equals(name)) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            return isServiceInSecureSetting(Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,
+                    PaymentAccessibilityService.class.getName());
+        } catch (RuntimeException ignored) {
+            return false;
+        }
+    }
+
+    private boolean isServiceInSecureSetting(String settingKey, String serviceClassName) {
+        try {
+            String enabled = Settings.Secure.getString(getContentResolver(), settingKey);
+            if (enabled == null || enabled.isEmpty()) return false;
+            String pkg = getPackageName();
+            String full = pkg + "/" + serviceClassName;
+            String shortName = serviceClassName.startsWith(pkg)
+                    ? pkg + "/" + serviceClassName.substring(pkg.length()) : full;
+            for (String entry : enabled.split(":")) {
+                if (full.equals(entry) || shortName.equals(entry)) {
+                    return true;
+                }
+            }
+        } catch (RuntimeException ignored) {
+        }
+        return false;
     }
 
     private void startCsvExport() {

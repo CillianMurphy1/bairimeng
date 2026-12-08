@@ -666,6 +666,196 @@ final class RecentPaymentGate {
     }
 
     /**
+     * 当明确识别到银行与钱包之间的内部转账（如「中国银行 → 支付宝余额(余额宝)」）时，
+     * 立即核销最近 30 秒内同一银行正在等待的 0 金额动账提醒，避免再弹出「金额待填写」。
+     */
+    static synchronized PendingZeroBank consumeMatchingPendingZeroAmountBankForBank(
+            Context context, String bankAccount, long occurredAt) {
+        if (context == null || safe(bankAccount).isEmpty() || "未确认账户".equals(bankAccount)) return null;
+        long now = System.currentTimeMillis();
+        long eventTime = occurredAt > 0 ? occurredAt : now;
+        SharedPreferences prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        List<PendingZeroBank> list = pruneZeroBanks(readZeroBanks(prefs), now);
+        PendingZeroBank best = null;
+        long bestGap = Long.MAX_VALUE;
+        for (PendingZeroBank item : list) {
+            if (item.consumed || !bankAccount.equals(item.bankAccount)) continue;
+            long gap = Math.abs(item.occurredAt - eventTime);
+            if (gap > ZERO_AMOUNT_BANK_PAIR_WINDOW_MS) continue;
+            if (bankIsOfflinePhysicalCard(item.rawText)) continue;
+            if (gap < bestGap) {
+                bestGap = gap;
+                best = item;
+            }
+        }
+        if (best != null) {
+            best.consumed = true;
+            writeZeroBanks(prefs, list);
+            NotificationHelper.cancelPending(context, best.key);
+        }
+        return best;
+    }
+
+    /**
+     * 当钱包转入/转出结果页（如支付宝「转入成功 ¥1000 余额宝」）未写明具体银行卡名时，
+     * 仅在最近 30 秒内存在唯一匹配且方向一致的 0 金额银行动账提醒时才自动核销并借用其银行账户；
+     * 若同时有多家银行 0 金额提醒或方向冲突则保持待确认，防止误扣错误银行卡。
+     */
+    static synchronized PendingZeroBank consumeAnyPendingZeroAmountBankForWalletTransfer(
+            Context context, String platform, long occurredAt, boolean expectBankOutflow) {
+        if (context == null || safe(platform).isEmpty()) return null;
+        long now = System.currentTimeMillis();
+        long eventTime = occurredAt > 0 ? occurredAt : now;
+        SharedPreferences prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        List<PendingZeroBank> list = pruneZeroBanks(readZeroBanks(prefs), now);
+        PendingZeroBank best = null;
+        long bestGap = Long.MAX_VALUE;
+        Set<String> matchedBanks = new LinkedHashSet<>();
+        for (PendingZeroBank item : list) {
+            if (item.consumed || safe(item.bankAccount).isEmpty()) continue;
+            long gap = Math.abs(item.occurredAt - eventTime);
+            if (gap > ZERO_AMOUNT_BANK_PAIR_WINDOW_MS) continue;
+            if (bankIsOfflinePhysicalCard(item.rawText) || bankMentionsOtherPlatform(item.rawText, platform)) continue;
+            if (!PaymentContextStore.isGenericDirectionBankNotice(item.rawText)) {
+                boolean dirOk = expectBankOutflow ? "expense".equals(item.type) : "income".equals(item.type);
+                if (!dirOk) continue;
+            }
+            matchedBanks.add(item.bankAccount);
+            if (gap < bestGap) {
+                bestGap = gap;
+                best = item;
+            }
+        }
+        // 多家不同银行同时出现 0 金额提醒时存在歧义，绝不猜测，交由用户确认
+        if (best != null && matchedBanks.size() == 1) {
+            best.consumed = true;
+            writeZeroBanks(prefs, list);
+            NotificationHelper.cancelPending(context, best.key);
+            return best;
+        }
+        return null;
+    }
+
+    /**
+     * 当 0 金额银行动账提醒晚于内部转账（如「中国银行 -> 支付宝余额」）到达时，
+     * 在 60 秒内定位该笔尚未绑定银行渠道且方向兼容的内部转账并静默融合，避免弹出「金额待填写」。
+     */
+    static synchronized Transaction findRecentTransferForZeroAmountBank(
+            Context context, TransactionStore store, ParsedPayment bankPayment, String bankAccount) {
+        if (bankPayment == null || store == null || safe(bankAccount).isEmpty() || "未确认账户".equals(bankAccount)) {
+            return null;
+        }
+        String bankRaw = safe(bankPayment.rawText);
+        if (bankIsOfflinePhysicalCard(bankRaw)) return null;
+        boolean generic = PaymentContextStore.isGenericDirectionBankNotice(bankRaw);
+        long now = System.currentTimeMillis();
+        long occurredAt = bankPayment.occurredAt > 0 ? bankPayment.occurredAt : now;
+        SharedPreferences prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        LinkedHashSet<String> sources = readOrderedSet(prefs, KEY_SOURCES_ORDERED, "sources");
+
+        Transaction best = null;
+        long bestGap = Long.MAX_VALUE;
+        for (Transaction prior : store.recent(40)) {
+            if (!"transfer".equals(prior.type)) continue;
+            boolean asFrom = bankAccount.equals(prior.accountName);
+            boolean asTo = bankAccount.equals(prior.targetAccountName);
+            if (!asFrom && !asTo) continue;
+            if (!generic) {
+                if ("expense".equals(bankPayment.type) && !asFrom) continue;
+                if ("income".equals(bankPayment.type) && !asTo) continue;
+            }
+            if (hasAnyBankSourceInSet(sources, prior.id)) continue;
+            long gap = Math.abs(prior.occurredAt - occurredAt);
+            if (gap > LATE_ZERO_AMOUNT_BANK_MIGRATE_WINDOW_MS) continue;
+            if (gap < bestGap) {
+                bestGap = gap;
+                best = prior;
+            }
+        }
+        return best;
+    }
+
+    /**
+     * 当余额宝/零钱转入先以 income 落账（未写明扣款银行卡），60 秒内收到 0 金额银行动账提醒时，
+     * 仅在唯一匹配且方向允许（非明确银行入账）时才定位该记录，以便原子升级为「银行卡 -> 钱包」内部转账。
+     */
+    static synchronized Transaction findRecentWalletTopUpForZeroAmountBank(
+            Context context, TransactionStore store, ParsedPayment bankPayment, String bankAccount) {
+        if (bankPayment == null || store == null || safe(bankAccount).isEmpty() || "未确认账户".equals(bankAccount)) {
+            return null;
+        }
+        String bankRaw = safe(bankPayment.rawText);
+        if (bankIsOfflinePhysicalCard(bankRaw)) return null;
+        if (!PaymentContextStore.isGenericDirectionBankNotice(bankRaw) && !"expense".equals(bankPayment.type)) {
+            return null;
+        }
+        long now = System.currentTimeMillis();
+        long occurredAt = bankPayment.occurredAt > 0 ? bankPayment.occurredAt : now;
+        SharedPreferences prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        LinkedHashSet<String> sources = readOrderedSet(prefs, KEY_SOURCES_ORDERED, "sources");
+
+        Transaction best = null;
+        int matchCount = 0;
+        for (Transaction prior : store.recent(40)) {
+            if (!"income".equals(prior.type)) continue;
+            if (!("支付宝余额".equals(prior.accountName) || "微信零钱".equals(prior.accountName))) continue;
+            if (hasAnyBankSourceInSet(sources, prior.id)) continue;
+            String priorRaw = safe(prior.rawText);
+            boolean looksTopUp = ("支付宝余额".equals(prior.accountName)
+                    && (priorRaw.contains("余额宝") || priorRaw.contains("转入余额") || priorRaw.contains("余额充值"))
+                    && containsAny(priorRaw, "转入", "存入", "充值"))
+                    || ("微信零钱".equals(prior.accountName) && containsAny(priorRaw, "零钱充值", "转入零钱", "充值成功"));
+            if (!looksTopUp) continue;
+            if (bankMentionsOtherPlatform(bankRaw, prior.sourceApp)) continue;
+            long gap = Math.abs(prior.occurredAt - occurredAt);
+            if (gap > LATE_ZERO_AMOUNT_BANK_MIGRATE_WINDOW_MS) continue;
+            matchCount++;
+            best = prior;
+        }
+        return matchCount == 1 ? best : null;
+    }
+
+    /**
+     * 当余额宝/零钱转出或提现先以 expense 落账（未写明收款银行卡），60 秒内收到 0 金额银行动账提醒时，
+     * 仅在唯一匹配且方向允许（非明确银行支出）时才定位该记录，以便原子升级为「钱包 -> 银行卡」内部转账并移出支出。
+     */
+    static synchronized Transaction findRecentWalletWithdrawForZeroAmountBank(
+            Context context, TransactionStore store, ParsedPayment bankPayment, String bankAccount) {
+        if (bankPayment == null || store == null || safe(bankAccount).isEmpty() || "未确认账户".equals(bankAccount)) {
+            return null;
+        }
+        String bankRaw = safe(bankPayment.rawText);
+        if (bankIsOfflinePhysicalCard(bankRaw)) return null;
+        if (!PaymentContextStore.isGenericDirectionBankNotice(bankRaw) && !"income".equals(bankPayment.type)) {
+            return null;
+        }
+        long now = System.currentTimeMillis();
+        long occurredAt = bankPayment.occurredAt > 0 ? bankPayment.occurredAt : now;
+        SharedPreferences prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        LinkedHashSet<String> sources = readOrderedSet(prefs, KEY_SOURCES_ORDERED, "sources");
+
+        Transaction best = null;
+        int matchCount = 0;
+        for (Transaction prior : store.recent(40)) {
+            if (!"expense".equals(prior.type)) continue;
+            if (!("支付宝余额".equals(prior.accountName) || "微信零钱".equals(prior.accountName))) continue;
+            if (hasAnyBankSourceInSet(sources, prior.id)) continue;
+            String priorRaw = safe(prior.rawText);
+            boolean looksWithdraw = ("支付宝余额".equals(prior.accountName)
+                    && (priorRaw.contains("余额宝") || priorRaw.contains("支付宝提现") || priorRaw.contains("余额提现"))
+                    && containsAny(priorRaw, "转出", "提现"))
+                    || ("微信零钱".equals(prior.accountName) && containsAny(priorRaw, "零钱提现", "零钱转出", "提现成功"));
+            if (!looksWithdraw) continue;
+            if (bankMentionsOtherPlatform(bankRaw, prior.sourceApp)) continue;
+            long gap = Math.abs(prior.occurredAt - occurredAt);
+            if (gap > LATE_ZERO_AMOUNT_BANK_MIGRATE_WINDOW_MS) continue;
+            matchCount++;
+            best = prior;
+        }
+        return matchCount == 1 ? best : null;
+    }
+
+    /**
      * 当 0 金额银行推送迟到（超过 5 秒宽限期，微信已经按默认零钱记成试探账单）时，
      * 在 60 秒内定位该笔尚未绑定银行的试探零钱账单，以便原子迁移为真实银行卡扣款。
      */
@@ -750,6 +940,19 @@ final class RecentPaymentGate {
         SharedPreferences prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
         LinkedHashSet<String> sources = readOrderedSet(prefs, KEY_SOURCES_ORDERED, "sources");
         return hasAnyWalletSourceInSet(sources, id);
+    }
+
+    static synchronized boolean hasAnyBankSource(Context context, long id) {
+        if (id <= 0) return false;
+        SharedPreferences prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        LinkedHashSet<String> sources = readOrderedSet(prefs, KEY_SOURCES_ORDERED, "sources");
+        return hasAnyBankSourceInSet(sources, id);
+    }
+
+    static boolean hasConflictingOrder(String oldRaw, String newRaw) {
+        String oldOrder = orderReference(oldRaw);
+        String newOrder = orderReference(newRaw);
+        return !oldOrder.isEmpty() && !newOrder.isEmpty() && !oldOrder.equals(newOrder);
     }
 
     private static boolean hasPlatformSourceInSet(Set<String> sources, long id, String platform) {

@@ -15,10 +15,15 @@ import java.net.URLEncoder;
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
 import java.util.Date;
 import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -34,6 +39,7 @@ final class InvestmentQuoteClient {
     private static final String FUND_API = "fund_api_template";
     private static final String GOLD_API = "gold_api_template";
     private static final String AUTO_SYNC = "auto_sync_enabled";
+    private static final String YUEBAO_AUTO_ACCRUAL = "yuebao_auto_accrual_enabled";
     private static final String LAST_SYNC_TIME = "last_sync_time";
     private static final String LAST_SYNC_SUMMARY = "last_sync_summary";
     private static final String TAG = "InvestmentQuote";
@@ -63,6 +69,18 @@ final class InvestmentQuoteClient {
         QuoteResult(double price, double dailyChangePct, String priceDate) {
             this.price = price;
             this.dailyChangePct = dailyChangePct;
+            this.priceDate = priceDate;
+        }
+    }
+
+    static final class MoneyFundDay {
+        final double tenThousandYield;
+        final double sevenDayAnnualizedPct;
+        final String priceDate;
+
+        MoneyFundDay(double tenThousandYield, double sevenDayAnnualizedPct, String priceDate) {
+            this.tenThousandYield = tenThousandYield;
+            this.sevenDayAnnualizedPct = sevenDayAnnualizedPct;
             this.priceDate = priceDate;
         }
     }
@@ -113,6 +131,14 @@ final class InvestmentQuoteClient {
         prefs(context).edit().putBoolean(AUTO_SYNC, enabled).apply();
     }
 
+    static boolean isYuebaoAutoAccrualEnabled(Context context) {
+        return prefs(context).getBoolean(YUEBAO_AUTO_ACCRUAL, true);
+    }
+
+    static void setYuebaoAutoAccrualEnabled(Context context, boolean enabled) {
+        prefs(context).edit().putBoolean(YUEBAO_AUTO_ACCRUAL, enabled).apply();
+    }
+
     static long getLastSyncTime(Context context) {
         return prefs(context).getLong(LAST_SYNC_TIME, 0L);
     }
@@ -126,7 +152,11 @@ final class InvestmentQuoteClient {
         if (root instanceof JSONObject) {
             Object data = value((JSONObject) root, "Data");
             if (data instanceof JSONObject) {
-                Object list = value((JSONObject) data, "LSJZList");
+                JSONObject dataObj = (JSONObject) data;
+                if (isMoneyMarketFundData(dataObj)) {
+                    throw new IOException("该代码为货币基金，请在余额宝区域配置");
+                }
+                Object list = value(dataObj, "LSJZList");
                 if (list instanceof JSONArray && ((JSONArray) list).length() > 0) {
                     // The default endpoint is newest-first: only its first NAV is current.
                     QuoteResult quote = findQuote(((JSONArray) list).opt(0), true, "", 0);
@@ -138,6 +168,85 @@ final class InvestmentQuoteClient {
         QuoteResult quote = findQuote(root, true, "", 0);
         if (quote == null) throw new IOException("基金接口未返回有效价格");
         return quote;
+    }
+
+    static List<MoneyFundDay> fetchMoneyFundQuotes(Context context, String code) throws Exception {
+        String template = moneyFundTemplate(getFundApiTemplate(context));
+        return parseMoneyFundResponse(request(template, code, true));
+    }
+
+    static String moneyFundTemplate(String fundTemplate) {
+        String tpl = templateOrDefault(fundTemplate, DEFAULT_FUND_API);
+        if (tpl.contains("pageSize=1") && !tpl.contains("pageSize=10") && !tpl.contains("pageSize=15")) {
+            return tpl.replaceFirst("(?i)pageSize=1(?=&|$)", "pageSize=15");
+        }
+        return tpl;
+    }
+
+    static List<MoneyFundDay> parseMoneyFundResponse(String response) throws Exception {
+        Object root = parseJson(response);
+        Map<String, MoneyFundDay> byDate = new LinkedHashMap<>();
+        if (root instanceof JSONObject) {
+            Object data = value((JSONObject) root, "Data");
+            if (data instanceof JSONObject) {
+                JSONObject dataObj = (JSONObject) data;
+                Object fundTypeObj = value(dataObj, "FundType");
+                Object syTypeObj = value(dataObj, "SYType");
+                String fundType = fundTypeObj == null ? "" : String.valueOf(fundTypeObj).trim();
+                String syType = syTypeObj == null ? "" : String.valueOf(syTypeObj).trim();
+                if (!fundType.isEmpty() && !"005".equals(fundType) && !syType.contains("万份")) {
+                    throw new IOException("该基金不是货币市场基金，请核对余额宝基金代码");
+                }
+                Object listObj = value(dataObj, "LSJZList");
+                if (listObj instanceof JSONArray) {
+                    JSONArray array = (JSONArray) listObj;
+                    for (int i = 0; i < Math.min(array.length(), 30); i++) {
+                        Object item = array.opt(i);
+                        if (!(item instanceof JSONObject)) continue;
+                        MoneyFundDay day = parseMoneyFundItem((JSONObject) item);
+                        if (day != null && !byDate.containsKey(day.priceDate)) {
+                            byDate.put(day.priceDate, day);
+                        }
+                    }
+                }
+            }
+        }
+        if (byDate.isEmpty() && root instanceof JSONObject) {
+            MoneyFundDay fallback = parseMoneyFundItem((JSONObject) root);
+            if (fallback != null) {
+                byDate.put(fallback.priceDate, fallback);
+            }
+        }
+        if (byDate.isEmpty()) {
+            throw new IOException("货币基金接口未返回有效万份收益");
+        }
+        List<MoneyFundDay> ordered = new ArrayList<>(byDate.values());
+        Collections.sort(ordered, Comparator.comparing(d -> d.priceDate));
+        return ordered;
+    }
+
+    private static MoneyFundDay parseMoneyFundItem(JSONObject item) {
+        String date = dateOf(item, "");
+        if (date == null || !date.matches("\\d{4}-\\d{2}-\\d{2}")) {
+            return null;
+        }
+        double yieldPer10k = firstNumber(item, new String[]{"DWJZ", "dwjz", "tenThousandYield", "wfsy"}, true);
+        if (!Double.isFinite(yieldPer10k) || yieldPer10k <= 0 || yieldPer10k > 50.0) {
+            return null;
+        }
+        double annualPct = firstNumber(item, new String[]{"LJJZ", "ljjz", "sevenDayAnnualized", "qrnh"}, false);
+        if (!Double.isFinite(annualPct) || annualPct < 0 || annualPct > 100.0) {
+            annualPct = 0.0;
+        }
+        return new MoneyFundDay(yieldPer10k, annualPct, date);
+    }
+
+    private static boolean isMoneyMarketFundData(JSONObject dataObj) {
+        Object fundTypeObj = value(dataObj, "FundType");
+        Object syTypeObj = value(dataObj, "SYType");
+        String fundType = fundTypeObj == null ? "" : String.valueOf(fundTypeObj).trim();
+        String syType = syTypeObj == null ? "" : String.valueOf(syTypeObj).trim();
+        return "005".equals(fundType) || syType.contains("万份");
     }
 
     static QuoteResult fetchGoldQuote(Context context, String code) throws Exception {
@@ -170,6 +279,8 @@ final class InvestmentQuoteClient {
         int total = 0;
         int updated = 0;
         int failed = 0;
+        long yuebaoAddedCents = 0L;
+        int yuebaoSettledDays = 0;
         String firstFailure = "";
         String storeFailure = "";
         try (TransactionStore store = new TransactionStore(context)) {
@@ -178,6 +289,26 @@ final class InvestmentQuoteClient {
             for (InvestmentHolding holding : holdings) {
                 try {
                     if (holding == null) throw new IOException("持仓不存在");
+                    if ("yuebao".equals(holding.assetType)) {
+                        List<MoneyFundDay> days = fetchMoneyFundQuotes(context, holding.code);
+                        boolean autoCredit = isYuebaoAutoAccrualEnabled(context);
+                        TransactionStore.YuebaoSyncResult yRes = store.applyYuebaoYieldEntries(
+                                holding.id, holding.code, days, autoCredit, System.currentTimeMillis());
+                        if (yRes.updated) {
+                            updated++;
+                            yuebaoAddedCents += yRes.addedCents;
+                            yuebaoSettledDays += yRes.settledDays;
+                            if (yRes.addedCents > 0) {
+                                store.logAutoRecord("saved", "余额宝",
+                                        holding.name + "(" + holding.code + ") " + yRes.latestDate,
+                                        "余额宝收益自动刷新（" + yRes.settledDays + "日）入账至支付宝余额",
+                                        yRes.addedCents, yRes.lastTransactionId,
+                                        TransactionStore.ALIPAY_BALANCE_ACCOUNT,
+                                        "yuebao:sync:" + holding.code + ":" + yRes.latestDate);
+                            }
+                        }
+                        continue;
+                    }
                     QuoteResult quote;
                     if ("fund".equals(holding.assetType)) {
                         quote = fetchFundQuote(context, holding.code);
@@ -214,6 +345,10 @@ final class InvestmentQuoteClient {
             message = "暂无投资持仓";
         } else {
             message = "行情同步：更新 " + updated + "/" + total + "，失败 " + failed;
+            if (yuebaoAddedCents > 0) {
+                message += " · 余额宝收益 +¥" + PaymentParser.formatMoney(yuebaoAddedCents)
+                        + (yuebaoSettledDays > 1 ? "（" + yuebaoSettledDays + "天）" : "");
+            }
             if (!firstFailure.isEmpty()) message += "；" + firstFailure;
         }
         // Record completion time even for a partial failure; existing quotes remain untouched on errors.

@@ -32,7 +32,7 @@ final class ClassificationRules {
     };
 
     private static final Pattern PAYMENT_METHOD_FIELD = Pattern.compile(
-            "(?:支付方式|付款方式|扣款方式|支付账户|扣款账户|付款账户|支付渠道|退回至|退回账户|退款去向)[:：\\s]+([^\\n]{1,48})");
+            "(?:支付方式|付款方式|扣款方式|支付账户|扣款账户|付款账户|支付渠道|资金来源|转出至|转出到|提现至|提现到|到账银行|到账账户|收款银行|收款账户|退回至|退回账户|退款去向)[:：\\s]+([^\\n]{1,48})");
     private static final Pattern PAYMENT_METHOD_STOP = Pattern.compile(
             "(?:收款方|商户名称|商户|商家|店铺|商品|交易时间|支付时间|付款时间|交易单号|商户单号|订单号|当前状态|账单分类|"
                     + "完成|查看订单|查看详情|实付|支付金额|付款金额|优惠|零钱通收益|体验零钱通|开通零钱通|开启零钱通|余额宝收益|立减|满减|¥|￥)");
@@ -190,7 +190,13 @@ final class ClassificationRules {
             if (containsAny(text,
                     "支付宝余额", "余额宝支付", "余额宝付款", "余额宝扣款", "使用余额宝",
                     "余额支付", "余额付款", "余额扣款", "退回余额", "退回余额宝",
-                    "转入余额", "转入余额宝", "余额宝转出", "余额提现", "余额宝提现")) {
+                    "转入余额", "转入余额宝", "余额宝转入", "存入余额宝", "充值余额宝",
+                    "余额宝转出", "余额提现", "余额宝提现")
+                    || (text.contains("余额宝") && containsAny(text,
+                    "转入成功", "成功转入", "已转入", "转出成功", "成功转出", "存入成功"))
+                    || (containsAny(normalizedSource, "支付宝")
+                    && containsAny(text, "开始计算收益", "计算收益")
+                    && containsAny(text, "转入成功", "成功转入"))) {
                 return "支付宝余额";
             }
         }
@@ -333,6 +339,21 @@ final class ClassificationRules {
             }
         }
         return false;
+    }
+
+    static String extractBankForTransfer(String rawText) {
+        if (rawText == null || rawText.isEmpty()) return null;
+        // 1. 优先只从明确字段（付款方式/资金来源/转出至/到账银行等）提取，完全隔离页面其他位置的银行立减广告
+        String methodField = extractPaymentMethodText(rawText);
+        if (!methodField.isEmpty()) {
+            String fromField = matchBankInText(methodField);
+            if (fromField != null) {
+                return fromField;
+            }
+        }
+        // 2. 其次先清洗广告/立减噪声，再从正文匹配 21 家银行（全称优先于简称）
+        String cleaned = stripAccountNoise(rawText);
+        return matchBankInText(cleaned);
     }
 
     static String matchBankInText(String rawText) {

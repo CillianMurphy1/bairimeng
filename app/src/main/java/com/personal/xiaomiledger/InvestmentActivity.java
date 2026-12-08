@@ -87,6 +87,7 @@ public class InvestmentActivity extends Activity {
 
         List<InvestmentHolding> golds = store.investmentsByType("gold");
         List<InvestmentHolding> funds = store.investmentsByType("fund");
+        InvestmentHolding yuebao = store.yuebaoHolding();
         long totalVal = store.totalInvestmentValueCents(null);
         long totalProfit = store.totalInvestmentProfitCents(null);
         long fundVal = store.totalInvestmentValueCents("fund");
@@ -98,10 +99,13 @@ public class InvestmentActivity extends Activity {
         // 2. 黄金持仓卡片（频繁买卖）
         root.addView(buildGoldSection(golds));
 
-        // 3. 基金持仓卡片（短期不动）
+        // 3. 余额宝货币基金卡片（联动「支付宝余额」，每晚 21:00 按万份收益自动计息）
+        root.addView(buildYuebaoSection(yuebao));
+
+        // 4. 基金持仓卡片（短期不动）
         root.addView(buildFundSection(funds));
 
-        // 4. 基金/黄金接口与每晚 21:00 自动更新配置卡
+        // 5. 基金/黄金接口与每晚 21:00 自动更新配置卡
         root.addView(buildApiConfigCard());
     }
 
@@ -262,6 +266,141 @@ public class InvestmentActivity extends Activity {
         return card;
     }
 
+    private LinearLayout buildYuebaoSection(final InvestmentHolding yuebao) {
+        LinearLayout card = Ui.card(this);
+        LinearLayout header = Ui.row(this);
+        header.addView(Ui.text(this, "💰 余额宝货币基金（联动支付宝余额）", 16, Ui.INK, Typeface.BOLD),
+                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        TextView cfgBtn = Ui.text(this, yuebao == null ? "+ 配置" : "更换基金", 13, Ui.ACCENT, Typeface.BOLD);
+        cfgBtn.setPadding(Ui.dp(this, 8), Ui.dp(this, 4), Ui.dp(this, 4), Ui.dp(this, 4));
+        cfgBtn.setOnClickListener(v -> showEditYuebaoDialog(yuebao));
+        header.addView(cfgBtn);
+        card.addView(header);
+
+        if (yuebao == null) {
+            card.addView(Ui.spacer(this, 8));
+            card.addView(Ui.text(this, "尚未绑定余额宝基金代码，点右上角配置（默认南方薪金宝 000687）", 13, Ui.MUTED, Typeface.NORMAL));
+            return card;
+        }
+
+        long principalCents = store.accountBalanceCents(TransactionStore.ALIPAY_BALANCE_ACCOUNT);
+        long estDailyCents = yuebao.estimatedDailyYieldCents(principalCents);
+        long cumulativeCents = store.totalYuebaoAutoYieldCents();
+
+        card.addView(Ui.spacer(this, 10));
+        card.addView(Ui.line(this));
+        card.addView(Ui.spacer(this, 10));
+
+        LinearLayout titleRow = Ui.row(this);
+        titleRow.addView(Ui.text(this, yuebao.name, 15, Ui.INK, Typeface.BOLD),
+                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        TextView rateTag = Ui.chip(this,
+                String.format(Locale.CHINA, "7日年化 %.4f%%", yuebao.dailyChangePct),
+                Ui.WARNING, Ui.EXPENSE_BG);
+        titleRow.addView(rateTag);
+        card.addView(titleRow);
+        card.addView(Ui.spacer(this, 8));
+
+        LinearLayout metrics = Ui.row(this);
+        metrics.addView(miniStat("余额宝本金", "¥" + PaymentParser.formatMoney(principalCents), Ui.INK));
+        metrics.addView(miniStat("每万份收益",
+                yuebao.lastPrice > 0 ? String.format(Locale.CHINA, "%.4f元", yuebao.lastPrice) : "待同步",
+                Ui.INK));
+        metrics.addView(miniStat("预估日收益", "+¥" + PaymentParser.formatMoney(estDailyCents), Ui.WARNING));
+        metrics.addView(miniStat("已自动结算", "+¥" + PaymentParser.formatMoney(cumulativeCents), Ui.SUCCESS));
+        card.addView(metrics);
+        card.addView(Ui.spacer(this, 6));
+
+        String dateLabel = (yuebao.priceDate == null || yuebao.priceDate.isEmpty()) ? "首次同步后对齐" : yuebao.priceDate;
+        card.addView(Ui.text(this,
+                "基金代码 " + yuebao.code + " · 消费/转入/平账实时联动「支付宝余额」 · 最新收益日 " + dateLabel,
+                11, Ui.MUTED, Typeface.NORMAL));
+        card.addView(Ui.spacer(this, 8));
+
+        LinearLayout accrualRow = Ui.row(this);
+        LinearLayout accrualInfo = new LinearLayout(this);
+        accrualInfo.setOrientation(LinearLayout.VERTICAL);
+        accrualInfo.addView(Ui.text(this, "每晚 21:00 自动按万份收益计息入账", 13, Ui.INK, Typeface.BOLD));
+        accrualInfo.addView(Ui.text(this, "自动向「支付宝余额」记入当日余额宝收益，同日幂等不重复", 11, Ui.MUTED, Typeface.NORMAL));
+        accrualRow.addView(accrualInfo, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+
+        Switch accrualSwitch = new Switch(this);
+        accrualSwitch.setChecked(InvestmentQuoteClient.isYuebaoAutoAccrualEnabled(this));
+        accrualSwitch.setOnCheckedChangeListener((buttonView, isChecked) -> {
+            InvestmentQuoteClient.setYuebaoAutoAccrualEnabled(this, isChecked);
+            Toast.makeText(this, isChecked ? "已开启余额宝自动计息入账" : "已暂停余额宝自动计息（仍会更新年化率）",
+                    Toast.LENGTH_SHORT).show();
+        });
+        accrualRow.addView(accrualSwitch);
+        card.addView(accrualRow);
+        card.addView(Ui.spacer(this, 10));
+
+        LinearLayout actions = Ui.row(this);
+        TextView syncBtn = pillButton("立即刷新收益", Ui.ACCENT, Ui.ACCENT_SOFT);
+        syncBtn.setOnClickListener(v -> triggerManualSync());
+        TextView adjustBtn = pillButton("平账支付宝余额", Ui.INK_SUB, Ui.PAPER_LIGHT);
+        adjustBtn.setOnClickListener(v -> startActivity(
+                AdjustBalanceActivity.intentForAccount(this, TransactionStore.ALIPAY_BALANCE_ACCOUNT)));
+        LinearLayout.LayoutParams lp1 = new LinearLayout.LayoutParams(0, Ui.dp(this, 36), 1);
+        lp1.setMargins(0, 0, Ui.dp(this, 6), 0);
+        LinearLayout.LayoutParams lp2 = new LinearLayout.LayoutParams(0, Ui.dp(this, 36), 1);
+        actions.addView(syncBtn, lp1);
+        actions.addView(adjustBtn, lp2);
+        card.addView(actions);
+        return card;
+    }
+
+    private void showEditYuebaoDialog(final InvestmentHolding existing) {
+        final boolean isEdit = existing != null;
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(Ui.dp(this, 20), Ui.dp(this, 10), Ui.dp(this, 20), Ui.dp(this, 4));
+
+        final EditText codeInput = dialogInput("货币基金代码（如 000687）",
+                isEdit ? existing.code : TransactionStore.DEFAULT_YUEBAO_CODE, InputType.TYPE_CLASS_TEXT);
+        final EditText nameInput = dialogInput("基金名称（如 南方薪金宝货币市场基金）",
+                isEdit ? existing.name : TransactionStore.DEFAULT_YUEBAO_NAME, InputType.TYPE_CLASS_TEXT);
+
+        box.addView(Ui.text(this, "余额宝对应货币基金代码", 12, Ui.INK_SUB, Typeface.BOLD));
+        box.addView(codeInput);
+        box.addView(Ui.spacer(this, 8));
+        box.addView(Ui.text(this, "基金名称", 12, Ui.INK_SUB, Typeface.BOLD));
+        box.addView(nameInput);
+        box.addView(Ui.spacer(this, 8));
+        box.addView(Ui.text(this, "本金自动联动「支付宝余额」账户，无需单独填写份额。更换代码后将在下次刷新重新对齐基准日。",
+                11, Ui.MUTED, Typeface.NORMAL));
+
+        new AlertDialog.Builder(this)
+                .setTitle(isEdit ? "配置余额宝货币基金" : "绑定余额宝货币基金")
+                .setView(box)
+                .setPositiveButton("保存", (d, w) -> {
+                    String code = codeInput.getText().toString().trim();
+                    String name = nameInput.getText().toString().trim();
+                    if (code.isEmpty() || name.isEmpty()) {
+                        Toast.makeText(this, "请填写货币基金代码和名称", Toast.LENGTH_SHORT).show();
+                        return;
+                    }
+                    InvestmentHolding h = isEdit ? existing : new InvestmentHolding();
+                    h.assetType = "yuebao";
+                    h.code = code;
+                    h.name = name;
+                    h.quantity = Math.max(0L, store.accountBalanceCents(TransactionStore.ALIPAY_BALANCE_ACCOUNT)) / 100.0;
+                    h.avgCost = 1.0;
+                    h.feeRate = 0.0;
+                    if (!isEdit) {
+                        h.lastPrice = 0.0;
+                        h.dailyChangePct = 0.0;
+                        h.priceDate = "";
+                    }
+                    store.upsertInvestment(h);
+                    LedgerWidgetProvider.updateAllWidgets(this);
+                    render();
+                    Toast.makeText(this, "已保存余额宝基金配置，点「立即刷新收益」同步最新年化", Toast.LENGTH_SHORT).show();
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
     private LinearLayout buildFundSection(List<InvestmentHolding> funds) {
         LinearLayout card = Ui.card(this);
         LinearLayout header = Ui.row(this);
@@ -343,7 +482,7 @@ public class InvestmentActivity extends Activity {
         swInfo.setOrientation(LinearLayout.VERTICAL);
         swInfo.addView(Ui.text(this, "每晚 21:00 自动联网更新", 14, Ui.INK, Typeface.BOLD));
         swInfo.addView(Ui.spacer(this, 2));
-        swInfo.addView(Ui.text(this, "自动拉取最新基金净值与浙商金价并同步资产余额", 11, Ui.MUTED, Typeface.NORMAL));
+        swInfo.addView(Ui.text(this, "自动拉取基金净值、余额宝货币基金收益与浙商金价并同步资产余额", 11, Ui.MUTED, Typeface.NORMAL));
         switchRow.addView(swInfo, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
 
         Switch autoSwitch = new Switch(this);
@@ -435,7 +574,7 @@ public class InvestmentActivity extends Activity {
     private void triggerManualSync() {
         if (syncing) return;
         syncing = true;
-        Toast.makeText(this, "正在联网获取最新基金净值与金价…", Toast.LENGTH_SHORT).show();
+        Toast.makeText(this, "正在联网获取基金净值、余额宝收益与金价…", Toast.LENGTH_SHORT).show();
         new Thread(() -> {
             final InvestmentQuoteClient.SyncResult result = InvestmentQuoteClient.syncAll(getApplicationContext());
             runOnUiThread(() -> {
