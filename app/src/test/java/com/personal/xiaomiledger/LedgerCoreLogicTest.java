@@ -313,4 +313,59 @@ public class LedgerCoreLogicTest {
         assertTrue(RecentPaymentGate.bankMentionsOtherPlatform(incomingBocSms.rawText, "微信"));
         assertFalse(RecentPaymentGate.bankMentionsOtherPlatform(incomingBocSms.rawText, "云闪付"));
     }
+
+    @Test
+    public void wechatAndAlipayFriendTransfers_captureOutgoingExpenseAndGuardIncomingOrOldScreens() {
+        // 1) 微信给朋友转账实时完成页（不含银行卡名，靠支付确认弹窗/中行0额动账配对）
+        String wechatWaitScreen = "待 张三 确认收款 ¥88.00 1天内朋友未确认，将退还给你 完成";
+        assertTrue(PaymentAccessibilityService.looksLikeWechatFriendTransferResult(wechatWaitScreen));
+        ParsedPayment wechatOut = PaymentParser.parseRawText("com.tencent.mm", wechatWaitScreen, 1796992665000L);
+        assertNotNull(wechatOut);
+        assertEquals("expense", wechatOut.type);
+        assertEquals(8800L, wechatOut.amountCents);
+        assertEquals("张三", wechatOut.merchant);
+
+        // 2) 带延迟到账提示（“确认收款后预计2小时内到账”）的微信向外转账必须仍是支出，绝不能误判为收入或退款
+        String wechatDelayedOut = "待 李四 确认收款 ¥200.00 朋友确认收款后预计2小时内到账 1天内朋友未确认，将退还给你 完成";
+        assertTrue(PaymentAccessibilityService.looksLikeWechatFriendTransferResult(wechatDelayedOut));
+        ParsedPayment delayedParsed = PaymentParser.parseRawText("com.tencent.mm", wechatDelayedOut, 1796992665000L);
+        assertNotNull(delayedParsed);
+        assertEquals("expense", delayedParsed.type);
+        assertEquals(20000L, delayedParsed.amountCents);
+        assertEquals("李四", delayedParsed.merchant);
+
+        // 3) 支付密码确认弹窗：绝不走 parseRawText 直接落库，但 parsePaymentPreviewContext 可缓存银行卡与金额
+        String passwordSheet = "请输入支付密码 向 张三 转账 ¥88.00 付款方式 中国银行储蓄卡(0722)";
+        assertFalse(PaymentAccessibilityService.looksLikeWechatFriendTransferResult(passwordSheet));
+        assertNull(PaymentParser.parseRawText("com.tencent.mm", passwordSheet, 1796992660000L));
+        ParsedPayment preview = PaymentParser.parsePaymentPreviewContext("com.tencent.mm", passwordSheet, 1796992660000L);
+        assertNotNull(preview);
+        assertEquals("expense", preview.type);
+        assertEquals(8800L, preview.amountCents);
+        assertEquals("张三", preview.merchant);
+        assertEquals("中国银行", ClassificationRules.inferAccount(preview.rawText, preview.sourceApp));
+
+        // 4) 好友转给你但尚未确认的页面、历史转账详情页、聊天窗口均严禁触发结果页记账
+        assertFalse(PaymentAccessibilityService.looksLikeWechatFriendTransferResult(
+                "待你收款 ¥88.00 确认收款 1天内未确认，将退还给对方 转账时间 2026年12月11日 20:30:00"));
+        assertFalse(PaymentAccessibilityService.looksLikeWechatFriendTransferResult(
+                "待 张三 确认收款 ¥88.00 转账时间 2026年12月11日 20:30:00 提醒对方收款"));
+        assertFalse(PaymentAccessibilityService.looksLikeWechatFriendTransferResult(
+                "按住 说话 表情 更多功能按钮 你发起了一笔转账 ¥88.00"));
+
+        // 5) 好友转账自己点确认收款后仍是收入
+        ParsedPayment received = PaymentParser.parseRawText("com.tencent.mm", "你已收款 ¥88.00 资金已存入零钱", 1796992670000L);
+        assertNotNull(received);
+        assertEquals("income", received.type);
+        assertEquals(8800L, received.amountCents);
+
+        // 6) 支付宝给朋友转账完成页同样正确识别为支出（含预计实时到账也不翻转）
+        ParsedPayment alipayOut = PaymentParser.parseRawText("com.eg.android.AlipayGphone",
+                "转账成功 ¥150.00 收款方 王五 付款方式 中国银行储蓄卡(0722) 预计实时到账 完成", 1796992675000L);
+        assertNotNull(alipayOut);
+        assertEquals("expense", alipayOut.type);
+        assertEquals(15000L, alipayOut.amountCents);
+        assertEquals("王五", alipayOut.merchant);
+        assertEquals("中国银行", ClassificationRules.inferAccount(alipayOut.rawText, alipayOut.sourceApp));
+    }
 }

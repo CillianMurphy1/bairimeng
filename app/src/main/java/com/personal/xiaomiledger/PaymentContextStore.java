@@ -38,11 +38,12 @@ final class PaymentContextStore {
             return;
         }
 
-        if (!fromResult && containsAny(raw, "松开刷新", "扫一扫", "收付款", "基金详情", "收益明细", "资金明细")) {
+        if (!fromResult && containsAny(raw, "松开刷新", "下拉刷新", "扫一扫", "收付款",
+                "基金详情", "收益明细", "资金明细", "总金额", "可用金额", "昨日收益", "累计收益")) {
             return;
         }
-        if (!containsAny(raw, "支付", "付款", "消费", "收款", "到账", "退款", "红包", "付款方式", "支付方式",
-                "卡号", "交易详情", "资金来源", "余额宝", "转入", "转出", "提现", "充值")) return;
+        if (!containsAny(raw, "支付", "付款", "消费", "转账", "收款", "确认收款", "到账", "退款", "红包",
+                "付款方式", "支付方式", "卡号", "交易详情", "资金来源", "余额宝", "转入", "转出", "提现", "充值")) return;
 
         String account;
         try (TransactionStore store = new TransactionStore(context)) {
@@ -50,7 +51,9 @@ final class PaymentContextStore {
         }
         boolean explicitWallet = ClassificationRules.hasExplicitWalletProof(raw, account);
 
-        ParsedPayment parsed = PaymentParser.parseRawText(packageName, raw, now);
+        ParsedPayment parsed = fromResult
+                ? PaymentParser.parseRawText(packageName, raw, now)
+                : PaymentParser.parsePaymentPreviewContext(packageName, raw, now);
         if (parsed == null || parsed.amountCents <= 0) {
             // 预览页切换付款方式后若仅刷新了“付款方式：XX银行”片段（未包含金额），更新已有新鲜上下文的账户
             if (!fromResult
@@ -305,8 +308,15 @@ final class PaymentContextStore {
             }
             boolean resultScreen = cachedFromResult
                     || containsAny(cachedRaw, "支付成功", "付款成功", "消费成功", "交易成功", "交易完成",
-                    "付款完成", "支付完成", "已支付", "银联交易详情", "退款到账", "已退款");
-            if (age > ZERO_AMOUNT_BANK_WINDOW_MS || !resultScreen) return false;
+                    "付款完成", "支付完成", "已支付", "银联交易详情", "退款到账", "已退款",
+                    "确认收款", "待对方收款", "朋友收款", "转账成功", "已转账", "已发起转账", "转账已发起", "将退还给你");
+            // 微信发红包或快速点掉转账结果页时，支付密码/指纹确认弹窗已缓存精确金额与银行卡；
+            // 当真实银行 0 金额动账提醒在 20 秒内紧随到达时，银行动账本身即可证明付款已成交。
+            boolean freshConfirmSheet = !resultScreen && age <= 20_000L
+                    && (sameBank || "未确认账户".equals(cachedAccount))
+                    && containsAny(cachedRaw, "支付密码", "请输入支付密码", "使用密码", "指纹", "面容",
+                    "确认支付", "确认付款", "立即支付", "立即付款", "塞钱进红包");
+            if (age > ZERO_AMOUNT_BANK_WINDOW_MS || (!resultScreen && !freshConfirmSheet)) return false;
             return sameBank || "未确认账户".equals(cachedAccount)
                     || (RecentPaymentGate.isWalletAccountForPlatform(cachedAccount, platform) && !cachedFromResult);
         }

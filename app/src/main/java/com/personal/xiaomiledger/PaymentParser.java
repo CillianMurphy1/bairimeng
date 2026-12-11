@@ -122,6 +122,7 @@ final class PaymentParser {
     private static final Pattern GOLD_AMOUNT_PATTERN = Pattern.compile(
             "(?:买入|买金|购金|购买|卖金|卖出|赎回|打款|资金|成交金额|交易金额)[^0-9￥¥元克gG]{0,16}(?:人民币|RMB|CNY|￥|¥)?\\s*([0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\\.([0-9]{1,2}))?(?![0-9,.])\\s*元(?![/／]?(?:克|g|G))");
     private static final Pattern MERCHANT_PAY_TO = Pattern.compile("(?:支付给|付款给|转账给|向)([^，,。；;\\n]{2,24}?)(?:付款|支付|转账|消费|扣款|支出|交易|，|,|。|；|;|\\n|$)");
+    private static final Pattern MERCHANT_TRANSFER_WAIT = Pattern.compile("(?:待|等待)\\s*([^，,。；;\\n¥￥]{1,24}?)\\s*(?:确认收款|收款)");
     private static final Pattern MERCHANT_LABEL = Pattern.compile("(?:商户名称|商户|收款方|对方|店铺|商家)[:：\\s]+([^，,。；;\\n]{2,24})");
     private static final Pattern MERCHANT_AT_SHOP = Pattern.compile("(?:在|于)([^，,。；;\\n0-9]{2,20}?)(?:消费|支付|付款|扣款|刷卡|扫码)");
     private static final Pattern TAOBAO_SUCCESS_TITLE = Pattern.compile("支付成功\\s+(.{2,50}?)(?:\\s+查看订单|\\s+本单奖励|\\s+该宝贝|$)");
@@ -299,6 +300,19 @@ final class PaymentParser {
     }
 
     static ParsedPayment parseRawText(String packageName, String rawText, long occurredAt) {
+        return parseRawTextInternal(packageName, rawText, occurredAt, false);
+    }
+
+    /**
+     * 仅供 PaymentContextStore 在支付前确认弹窗（如微信“请输入支付密码 向 张三 转账 ¥100 付款方式 中国银行”）
+     * 提取预览上下文（金额/扣款卡/收款人），绝不直接触发自动入账；仍严格排除验证码、登录与改密页面。
+     */
+    static ParsedPayment parsePaymentPreviewContext(String packageName, String rawText, long occurredAt) {
+        return parseRawTextInternal(packageName, rawText, occurredAt, true);
+    }
+
+    private static ParsedPayment parseRawTextInternal(String packageName, String rawText,
+                                                      long occurredAt, boolean allowPaymentPasswordSheet) {
         if (packageName != null && !packageName.isEmpty() && isIgnoredSystemPackage(packageName)) {
             return null;
         }
@@ -325,7 +339,8 @@ final class PaymentParser {
         if (isFailedGoldNotice(raw)) {
             return null;
         }
-        if (isPromotionalOrQuotaNotice(raw) && !isGoldTradeNotice(raw) && !isTransitCardNotification(packageName, raw)) {
+        if (isPromotionalOrQuotaNotice(raw, allowPaymentPasswordSheet)
+                && !isGoldTradeNotice(raw) && !isTransitCardNotification(packageName, raw)) {
             return null;
         }
         String type = transitCardPackage ? detectTransitType(raw) : ((isBankPackage(packageName) || bankMovementPackage) ? detectBankType(raw) : detectType(raw));
@@ -398,10 +413,29 @@ final class PaymentParser {
         if (isExplicitRefundNotice(raw)) {
             return "refund";
         }
+        // 明确向外发起好友转账（如微信“待 张三 确认收款”、支付宝“转账成功”、确认弹窗“向 张三 转账”）优先判为支出，
+        // 避免附带的“朋友确认收款后预计2小时内到账 / 实时到账”误触发下方“到账 -> income”。
+        boolean incomingTransferSignal = containsAny(raw,
+                "收到转账", "转账已收款", "你已收款", "已收款", "收款到账", "资金已存入零钱",
+                "待你收款", "待你确认", "退还给对方", "向你转账", "给你转账");
+        boolean outgoingFriendTransfer = !incomingTransferSignal && (
+                (containsAny(raw, "待", "等待") && containsAny(raw, "确认收款", "对方收款", "朋友收款"))
+                        || containsAny(raw, "将退还给你", "1天内朋友未确认", "24小时内朋友未确认")
+                        || containsAny(raw, "转账成功", "已发起转账", "转账已发起", "已转账", "转账给")
+                        || (raw.contains("向") && raw.contains("转账")));
+        if (outgoingFriendTransfer) {
+            return "expense";
+        }
+        boolean outgoingRedPacket = !containsAny(raw, "收到红包", "红包已到账", "微信红包已到账", "已存入零钱", "领取了", "开红包")
+                && containsAny(raw, "塞钱进红包", "发红包", "发出红包", "红包已发出", "微信红包");
+        if (outgoingRedPacket) {
+            return "expense";
+        }
         if (containsAny(raw, "转出", "提现") && !containsAny(raw, "转入成功", "成功转入", "转入余额宝", "余额宝转入")) {
             return "expense";
         }
-        if (containsAny(raw, "到账", "入账", "收到转账", "转账已收款", "已收款", "转入", "收入", "收款到账", "红包已到账", "存入成功", "充值成功")) {
+        String cleanedInflow = raw.replaceAll("(?:预计(?:[\\u4e00-\\u9fa50-9]{0,6})?|2小时内|两小时内|24小时内|次日|快速|普通|确认收款后(?:将)?(?:实时)?)到账(?:时间)?|到账时间", "");
+        if (containsAny(cleanedInflow, "到账", "入账", "收到转账", "转账已收款", "已收款", "转入", "收入", "收款到账", "红包已到账", "存入成功", "充值成功")) {
             return "income";
         }
         if (containsAny(raw, "支付", "付款", "消费", "扣款", "支出", "已付", "交易成功", "交易完成",
@@ -454,7 +488,8 @@ final class PaymentParser {
         if (raw == null || raw.isEmpty() || isGoldTradeNotice(raw)) {
             return false;
         }
-        if (containsAny(raw, "申请退款", "退款审核", "退款处理中", "退款失败", "退款关闭", "取消退款", "维权")) {
+        if (containsAny(raw, "申请退款", "退款审核", "退款处理中", "退款失败", "退款关闭", "取消退款", "维权",
+                "未确认", "未领取", "将退还", "将退回", "逾期退回", "自动退回")) {
             return false;
         }
         return containsAny(raw, "退款成功", "退款到账", "已退款", "退回零钱", "退回余额", "原路退回",
@@ -661,14 +696,26 @@ final class PaymentParser {
     }
 
     private static boolean isPromotionalOrQuotaNotice(String raw) {
+        return isPromotionalOrQuotaNotice(raw, false);
+    }
+
+    private static boolean isPromotionalOrQuotaNotice(String raw, boolean allowPaymentPasswordSheet) {
         if (raw == null || raw.length() == 0) {
             return false;
         }
         if (containsAny(raw, "测试提醒", "黄金雷达", "Webhook")) {
             return true;
         }
-        if (containsAny(raw, "验证码", "登录", "密码")) {
+        if (containsAny(raw, "验证码", "登录")) {
             return true;
+        }
+        if (raw.contains("密码")) {
+            boolean paymentPasswordDialog = allowPaymentPasswordSheet
+                    && !containsAny(raw, "找回密码", "重置密码", "修改密码", "设置密码", "登录密码", "忘记密码", "解锁密码")
+                    && containsAny(raw, "支付密码", "付款方式", "支付方式", "转账", "红包", "付款", "支付", "¥", "￥");
+            if (!paymentPasswordDialog) {
+                return true;
+            }
         }
         if ((containsAny(raw, "中国移动", "10086")
                 && containsAny(raw, "卡券", "券到账", "充值券", "话费券")
@@ -702,7 +749,8 @@ final class PaymentParser {
         }
         if (containsAny(raw, "支付成功", "付款成功", "消费成功", "交易成功", "交易完成", "付款完成", "支付完成",
                 "扣款成功", "动账提醒", "动账通知", "消费提醒", "银联交易详情", "实付", "实付款",
-                "已支付", "已消费", "已扣款", "退款成功", "退款到账", "原路退回")) {
+                "已支付", "已消费", "已扣款", "退款成功", "退款到账", "原路退回",
+                "转账成功", "已发起转账", "转账已发起", "将退还给你")) {
             return true;
         }
         return containsAny(raw, "消费", "支出", "付款", "支付")
@@ -924,7 +972,15 @@ final class PaymentParser {
         Matcher payTo = MERCHANT_PAY_TO.matcher(raw);
         if (payTo.find()) {
             String candidate = cleanMerchant(payTo.group(1));
-            if (candidate.length() >= 2) return candidate;
+            if (candidate.length() >= 1 && !isGenericPersonPlaceholder(candidate)) return candidate;
+        }
+        Matcher waitAccept = MERCHANT_TRANSFER_WAIT.matcher(raw);
+        if (waitAccept.find()) {
+            String candidate = cleanMerchant(waitAccept.group(1));
+            if (candidate.length() >= 1 && !isGenericPersonPlaceholder(candidate)
+                    && !containsAny(candidate, "确认收款", "收款")) {
+                return candidate;
+            }
         }
         Matcher atShop = MERCHANT_AT_SHOP.matcher(raw);
         if (atShop.find()) {
@@ -941,6 +997,12 @@ final class PaymentParser {
         if (merchant == null) return "";
         return merchant.split("(?:支付方式|付款方式|支付金额|付款金额|交易单号|商户单号|订单号|支付成功|付款成功|交易时间|实付|合计|￥|¥|\\d+(?:\\.\\d{1,2})?元)", 2)[0]
                 .replaceAll("[：:，,。\\s]+$", "").replaceAll("\\s+", " ").trim();
+    }
+
+    private static boolean isGenericPersonPlaceholder(String value) {
+        return "你".equals(value) || "我".equals(value) || "他".equals(value) || "她".equals(value)
+                || "对方".equals(value) || "朋友".equals(value) || "好友".equals(value)
+                || "TA".equalsIgnoreCase(value);
     }
 
     private static String findTaobaoTitle(String raw) {

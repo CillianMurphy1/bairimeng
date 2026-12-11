@@ -312,7 +312,9 @@ public class PaymentAccessibilityService extends AccessibilityService {
                 "提现成功", "充值成功", "存入成功");
         boolean freshUnionPayDetail = "com.unionpay".equals(pkg)
                 && isFreshUnionPayDetailScreen(raw, System.currentTimeMillis());
-        if (!paymentDone && !transferDone && !freshUnionPayDetail) {
+        boolean wechatFriendTransfer = "com.tencent.mm".equals(pkg)
+                && looksLikeWechatFriendTransferResult(raw);
+        if (!paymentDone && !transferDone && !freshUnionPayDetail && !wechatFriendTransfer) {
             return false;
         }
         boolean hasCurrencyOrAmount = containsAny(raw, "¥", "￥", "元", "人民币", "RMB", "CNY")
@@ -320,6 +322,29 @@ public class PaymentAccessibilityService extends AccessibilityService {
                 || ("com.unionpay".equals(pkg) && raw.matches(".*\\d+\\.\\d{2}.*"))
                 || (transferDone && raw.matches(".*\\d+(?:\\.\\d{1,2})?.*"));
         return hasCurrencyOrAmount && !containsAny(raw, "验证码", "登录", "密码", "银行卡号");
+    }
+
+    /**
+     * 识别微信向好友发起转账后的实时结果页（如「待 张三 确认收款 ¥100.00 1天内朋友未确认，将退还给你 完成」），
+     * 严格排除聊天列表/对话窗口、历史转账详情页（含“转账时间/提醒对方收款”）以及好友转给你但尚未收款的页面（含“待你收款/退还给对方”）。
+     */
+    static boolean looksLikeWechatFriendTransferResult(String raw) {
+        if (raw == null || raw.isEmpty()) return false;
+        if (raw.contains("按住 说话") || raw.contains("切换到按住说话") || raw.contains("更多功能按钮")
+                || raw.contains("转账时间") || raw.contains("收款时间") || raw.contains("退还时间")
+                || raw.contains("已过期") || raw.contains("已退还") || raw.contains("已被领取")
+                || raw.contains("提醒对方收款") || raw.contains("重发转账消息") || raw.contains("面对面收钱")
+                || raw.contains("待你收款") || raw.contains("待你确认") || raw.contains("退还给对方")
+                || raw.contains("向你转账") || raw.contains("给你转账")
+                || raw.contains("验证码") || raw.contains("登录") || raw.contains("密码")) {
+            return false;
+        }
+        boolean waitingFriendAccept = (raw.contains("待") || raw.contains("等待"))
+                && (raw.contains("确认收款") || raw.contains("对方收款") || raw.contains("朋友收款"));
+        boolean transferSubmitted = raw.contains("转账成功") || raw.contains("已发起转账")
+                || raw.contains("转账已发起") || raw.contains("将退还给你")
+                || raw.contains("1天内朋友未确认") || raw.contains("24小时内朋友未确认");
+        return waitingFriendAccept || transferSubmitted;
     }
 
     /**
