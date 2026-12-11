@@ -1,6 +1,7 @@
 package com.personal.xiaomiledger;
 
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.os.Bundle;
@@ -73,7 +74,6 @@ public class BudgetActivity extends Activity {
     private void render() {
         root.removeAllViews();
 
-        long[] range = TransactionStore.currentMonthRange();
         TransactionStore.BudgetProgress bp = store.currentMonthBudgetProgress("总预算", System.currentTimeMillis());
 
         // 本月总预算概览卡
@@ -82,9 +82,10 @@ public class BudgetActivity extends Activity {
         head.addView(Ui.text(this, "本月总预算", 16, Ui.INK, Typeface.BOLD),
                 new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
         if (bp.budgetCents > 0) {
-            String badgeText = bp.overBudget ? "已超支" : (bp.percent >= 80 ? "已用 " + bp.percent + "% · 注意控制" : "健康 · 已用 " + bp.percent + "%");
-            int badgeColor = bp.overBudget ? Ui.WARNING : (bp.percent >= 80 ? Ui.PENDING_AMBER : Ui.SUCCESS);
-            int badgeBg = bp.overBudget ? Ui.EXPENSE_BG : (bp.percent >= 80 ? Ui.PENDING_BG : Ui.INCOME_BG);
+            int warnThreshold = bp.alertThreshold > 0 ? bp.alertThreshold : 80;
+            String badgeText = bp.overBudget ? "已超支" : (bp.percent >= warnThreshold ? "已用 " + bp.percent + "% · 注意控制" : "健康 · 已用 " + bp.percent + "%");
+            int badgeColor = bp.overBudget ? Ui.WARNING : (bp.percent >= warnThreshold ? Ui.PENDING_AMBER : Ui.SUCCESS);
+            int badgeBg = bp.overBudget ? Ui.EXPENSE_BG : (bp.percent >= warnThreshold ? Ui.PENDING_BG : Ui.INCOME_BG);
             head.addView(Ui.chip(this, badgeText, badgeColor, badgeBg));
         }
         summary.addView(head);
@@ -92,18 +93,19 @@ public class BudgetActivity extends Activity {
 
         LinearLayout metrics = Ui.row(this);
         metrics.addView(metric("总预算", bp.budgetCents > 0 ? PaymentParser.formatMoney(bp.budgetCents) : "未设置", Ui.INK));
-        metrics.addView(metric("已支出", PaymentParser.formatMoney(bp.spentCents), Ui.WARNING));
+        metrics.addView(metric("净支出", PaymentParser.formatMoney(bp.spentCents), Ui.WARNING));
         metrics.addView(metric("日均可花", bp.budgetCents > 0 ? PaymentParser.formatMoney(bp.dailyAllowanceCents) : "--", Ui.ACCENT));
         summary.addView(metrics);
 
         if (bp.budgetCents > 0) {
+            int warnThreshold = bp.alertThreshold > 0 ? bp.alertThreshold : 80;
             summary.addView(Ui.spacer(this, 12));
             LinearLayout bar = new LinearLayout(this);
             bar.setOrientation(LinearLayout.HORIZONTAL);
             bar.setBackground(Ui.bg(this, Ui.PROGRESS_TRACK, 999));
             int pct = Math.max(2, Math.min(100, bp.percent));
             View filled = new View(this);
-            filled.setBackground(Ui.bg(this, bp.overBudget ? Ui.WARNING : (bp.percent >= 80 ? Ui.PENDING_AMBER : Ui.ACCENT), 999));
+            filled.setBackground(Ui.bg(this, bp.overBudget ? Ui.WARNING : (bp.percent >= warnThreshold ? Ui.PENDING_AMBER : Ui.ACCENT), 999));
             bar.addView(filled, new LinearLayout.LayoutParams(0, Ui.dp(this, 7), pct));
             bar.addView(new View(this), new LinearLayout.LayoutParams(0, Ui.dp(this, 7), 100 - pct));
             summary.addView(bar);
@@ -148,23 +150,22 @@ public class BudgetActivity extends Activity {
         form.addView(save, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 46)));
         root.addView(form);
 
-        // 预算明细卡片
+        // 预算明细卡片（自动沿用跨月有效月度预算，支持一键删除）
         LinearLayout list = Ui.card(this);
-        list.addView(Ui.text(this, "本月预算明细", 16, Ui.INK, Typeface.BOLD));
+        list.addView(Ui.text(this, "本月预算明细（跨月自动延续）", 16, Ui.INK, Typeface.BOLD));
         list.addView(Ui.spacer(this, 8));
-        boolean hasBudget = false;
         long now = System.currentTimeMillis();
-        for (Budget budget : store.budgets()) {
-            if (budget.startAt <= now && budget.endAt > now) {
-                hasBudget = true;
-                list.addView(budgetRow(budget, range));
-            }
-        }
-        if (!hasBudget) {
+        List<Budget> activeBudgets = store.activeMonthlyBudgets(now);
+        if (activeBudgets.isEmpty()) {
             TextView empty = Ui.text(this, "还没有设置预算，推荐先设置一个「总预算」", 13, Ui.MUTED, Typeface.NORMAL);
             empty.setGravity(Gravity.CENTER);
             empty.setPadding(0, Ui.dp(this, 24), 0, Ui.dp(this, 20));
             list.addView(empty);
+        } else {
+            for (int i = 0; i < activeBudgets.size(); i++) {
+                if (i > 0) list.addView(Ui.line(this));
+                list.addView(budgetRow(activeBudgets.get(i), now));
+            }
         }
         root.addView(list);
     }
@@ -189,12 +190,12 @@ public class BudgetActivity extends Activity {
         return label;
     }
 
-    private LinearLayout budgetRow(Budget budget, long[] range) {
-        long spent = "总预算".equals(budget.category)
-                ? store.sumBetween("expense", range[0], range[1])
-                : store.categoryExpenseBetween(budget.category, range[0], range[1]);
-        int percent = budget.amountCents <= 0 ? 0 : (int) Math.min(100, spent * 100 / budget.amountCents);
-        boolean over = spent > budget.amountCents;
+    private LinearLayout budgetRow(final Budget budget, long now) {
+        TransactionStore.BudgetProgress bp = store.currentMonthBudgetProgress(budget.category, now);
+        long spent = bp.spentCents;
+        int percent = Math.min(100, Math.max(0, bp.percent));
+        int warnThreshold = bp.alertThreshold > 0 ? bp.alertThreshold : 80;
+        boolean over = bp.overBudget;
 
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
@@ -203,9 +204,24 @@ public class BudgetActivity extends Activity {
         LinearLayout row = Ui.row(this);
         row.addView(Ui.text(this, Ui.categoryEmoji(budget.category) + " " + budget.category, 14, Ui.INK, Typeface.BOLD),
                 new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
-        TextView amount = Ui.text(this, PaymentParser.formatMoney(spent) + " / " + PaymentParser.formatMoney(budget.amountCents),
+        TextView amount = Ui.text(this,
+                PaymentParser.formatMoney(spent) + " / " + PaymentParser.formatMoney(budget.amountCents) + " (" + bp.percent + "%)",
                 13, over ? Ui.WARNING : Ui.INK_SUB, Typeface.BOLD);
         row.addView(amount);
+
+        TextView delBtn = Ui.text(this, "删除", 12, Ui.WARNING, Typeface.BOLD);
+        delBtn.setPadding(Ui.dp(this, 10), Ui.dp(this, 4), 0, Ui.dp(this, 4));
+        delBtn.setOnClickListener(v -> new AlertDialog.Builder(this)
+                .setTitle("删除预算")
+                .setMessage("确认删除「" + budget.category + "」的月度预算吗？")
+                .setPositiveButton("删除", (d, w) -> {
+                    store.deleteMonthlyBudget(budget.category);
+                    Toast.makeText(this, "已删除预算", Toast.LENGTH_SHORT).show();
+                    render();
+                })
+                .setNegativeButton("取消", null)
+                .show());
+        row.addView(delBtn);
         box.addView(row);
         box.addView(Ui.spacer(this, 6));
 
@@ -214,7 +230,7 @@ public class BudgetActivity extends Activity {
         bar.setBackground(Ui.bg(this, Ui.PROGRESS_TRACK, 999));
         int fill = Math.max(2, percent);
         View filled = new View(this);
-        filled.setBackground(Ui.bg(this, over ? Ui.WARNING : (percent >= 80 ? Ui.PENDING_AMBER : Ui.ACCENT), 999));
+        filled.setBackground(Ui.bg(this, over ? Ui.WARNING : (bp.percent >= warnThreshold ? Ui.PENDING_AMBER : Ui.ACCENT), 999));
         bar.addView(filled, new LinearLayout.LayoutParams(0, Ui.dp(this, 6), fill));
         bar.addView(new View(this), new LinearLayout.LayoutParams(0, Ui.dp(this, 6), 100 - fill));
         box.addView(bar);

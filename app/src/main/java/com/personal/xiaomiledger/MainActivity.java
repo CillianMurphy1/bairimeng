@@ -46,11 +46,22 @@ import java.util.Map;
 public class MainActivity extends Activity {
     private static final int TAB_BILLS = 0;
     private static final int TAB_ASSETS = 1;
+    private static final String FILTER_ALL = "all";
+    private static final String FILTER_EXPENSE = "expense";
+    private static final String FILTER_INCOME = "income";
+    private static final String FILTER_TRANSFER = "transfer";
+    private static final String FILTER_REFUND = "refund";
+    private static final String STATE_YEAR = "state_year";
+    private static final String STATE_MONTH = "state_month";
+    private static final String STATE_TAB = "state_tab";
+    private static final String STATE_FILTER = "state_filter";
 
     private TransactionStore store;
     private Calendar selectedMonth = Calendar.getInstance();
     private int currentTab = TAB_BILLS;
+    private String billFilter = FILTER_ALL;
 
+    private FrameLayout screenView;
     private TextView monthText;
     private LinearLayout contentContainer;
     private ScrollView mainScroll;
@@ -66,6 +77,12 @@ public class MainActivity extends Activity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         selectedMonth.set(Calendar.DAY_OF_MONTH, 1);
+        if (savedInstanceState != null) {
+            selectedMonth.set(Calendar.YEAR, savedInstanceState.getInt(STATE_YEAR, selectedMonth.get(Calendar.YEAR)));
+            selectedMonth.set(Calendar.MONTH, savedInstanceState.getInt(STATE_MONTH, selectedMonth.get(Calendar.MONTH)));
+            currentTab = savedInstanceState.getInt(STATE_TAB, TAB_BILLS);
+            billFilter = savedInstanceState.getString(STATE_FILTER, FILTER_ALL);
+        }
         Ui.applyBackground(this);
         if (Build.VERSION.SDK_INT >= 29) {
             getWindow().getAttributes().layoutInDisplayCutoutMode =
@@ -80,9 +97,21 @@ public class MainActivity extends Activity {
     }
 
     @Override
+    protected void onSaveInstanceState(Bundle outState) {
+        super.onSaveInstanceState(outState);
+        outState.putInt(STATE_YEAR, selectedMonth.get(Calendar.YEAR));
+        outState.putInt(STATE_MONTH, selectedMonth.get(Calendar.MONTH));
+        outState.putInt(STATE_TAB, currentTab);
+        outState.putString(STATE_FILTER, billFilter);
+    }
+
+    @Override
     protected void onResume() {
         super.onResume();
         Ui.applyBackground(this);
+        if (screenView != null) {
+            screenView.setBackgroundColor(Ui.pageBgColor(this));
+        }
         LedgerKeepAliveService.ensureRunning(this);
         refresh();
         LedgerWidgetProvider.updateAllWidgets(this);
@@ -132,8 +161,9 @@ public class MainActivity extends Activity {
     }
 
     private void buildUi() {
-        FrameLayout screen = new FrameLayout(this);
-        screen.setBackgroundColor(Ui.pageBgColor(this));
+        screenView = new FrameLayout(this);
+        screenView.setBackgroundColor(Ui.pageBgColor(this));
+        FrameLayout screen = screenView;
 
         LinearLayout page = new LinearLayout(this);
         page.setOrientation(LinearLayout.VERTICAL);
@@ -276,6 +306,7 @@ public class MainActivity extends Activity {
             addMonthlyHeroCard();
             addPendingConfirmBanner();
             addQuickActionStrip();
+            addBillFilterBar();
             addDailyGroupedBills();
         } else {
             addAssetHeroCard();
@@ -289,7 +320,8 @@ public class MainActivity extends Activity {
     private void addMonthlyHeroCard() {
         long[] range = selectedMonthRange();
         long income = store.sumBetween("income", range[0], range[1]);
-        long expense = store.sumBetween("expense", range[0], range[1]);
+        long expense = store.netExpenseBetween(range[0], range[1]);
+        long refundTotal = store.refundSumBetween(range[0], range[1]);
         long balance = income - expense;
 
         LinearLayout hero = new LinearLayout(this);
@@ -305,7 +337,9 @@ public class MainActivity extends Activity {
         hero.setLayoutParams(heroLp);
 
         LinearLayout topRow = Ui.row(this);
-        topRow.addView(Ui.text(this, monthTitle() + " · 支出", 13, Color.argb(215, 255, 255, 255), Typeface.NORMAL),
+        String expenseHeading = monthTitle() + " · 净支出"
+                + (refundTotal > 0 ? ("（已冲减退款 ¥" + PaymentParser.formatMoney(refundTotal) + "）") : "");
+        topRow.addView(Ui.text(this, expenseHeading, 12, Color.argb(220, 255, 255, 255), Typeface.NORMAL),
                 new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
         TextView statsPill = Ui.text(this, "图表统计 ›", 12, Color.WHITE, Typeface.BOLD);
         statsPill.setBackground(Ui.bg(this, Color.argb(46, 255, 255, 255), 999));
@@ -315,15 +349,21 @@ public class MainActivity extends Activity {
         hero.addView(topRow);
         hero.addView(Ui.spacer(this, 8));
 
-        hero.addView(Ui.text(this, "¥ " + PaymentParser.formatMoney(expense), 34, Color.WHITE, Typeface.BOLD));
+        TextView expenseHeroVal = Ui.text(this, formatYuanSigned(expense), 34, Color.WHITE, Typeface.BOLD);
+        expenseHeroVal.setOnClickListener(v -> setBillFilter(FILTER_EXPENSE));
+        hero.addView(expenseHeroVal);
         hero.addView(Ui.spacer(this, 14));
 
         LinearLayout subRow = Ui.row(this);
-        subRow.addView(heroMetric("本月收入", "¥ " + PaymentParser.formatMoney(income)));
+        LinearLayout incomeMetric = heroMetric("本月收入", formatYuanSigned(income));
+        incomeMetric.setOnClickListener(v -> setBillFilter(FILTER_INCOME));
+        subRow.addView(incomeMetric);
         View divider = new View(this);
         divider.setBackgroundColor(Color.argb(55, 255, 255, 255));
         subRow.addView(divider, new LinearLayout.LayoutParams(Ui.dp(this, 1), Ui.dp(this, 26)));
-        subRow.addView(heroMetric("本月结余", TransactionStore.formatMoneySigned(balance)));
+        LinearLayout balanceMetric = heroMetric("本月结余", formatYuanSigned(balance));
+        balanceMetric.setOnClickListener(v -> setBillFilter(FILTER_ALL));
+        subRow.addView(balanceMetric);
         hero.addView(subRow);
 
         // 本月预算进度条（若设置了总预算）
@@ -430,9 +470,99 @@ public class MainActivity extends Activity {
         return btn;
     }
 
+    private void setBillFilter(String filter) {
+        if (filter == null || filter.equals(billFilter)) return;
+        billFilter = filter;
+        refresh();
+    }
+
+    private void addBillFilterBar() {
+        LinearLayout bar = Ui.row(this);
+        bar.setBackground(Ui.strokeBg(this, Ui.PANEL, 14, Ui.LINE));
+        bar.setPadding(Ui.dp(this, 4), Ui.dp(this, 4), Ui.dp(this, 4), Ui.dp(this, 4));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.setMargins(0, 0, 0, Ui.dp(this, 10));
+        bar.setLayoutParams(lp);
+
+        String[][] items = {
+                {FILTER_ALL, "总账"},
+                {FILTER_EXPENSE, "支出"},
+                {FILTER_INCOME, "收入"},
+                {FILTER_TRANSFER, "转账"},
+                {FILTER_REFUND, "退款"}
+        };
+        for (String[] item : items) {
+            final String code = item[0];
+            boolean active = code.equals(billFilter);
+            int activeBg = FILTER_EXPENSE.equals(code) ? Ui.WARNING
+                    : (FILTER_INCOME.equals(code) ? Ui.SUCCESS
+                    : (FILTER_TRANSFER.equals(code) ? Ui.TRANSFER
+                    : (FILTER_REFUND.equals(code) ? Ui.ACCENT_DARK : Ui.ACCENT)));
+            TextView pill = Ui.text(this, item[1], 13, active ? Color.WHITE : Ui.INK_SUB,
+                    active ? Typeface.BOLD : Typeface.NORMAL);
+            pill.setGravity(Gravity.CENTER);
+            pill.setBackground(active ? Ui.bg(this, activeBg, 10) : null);
+            pill.setPadding(0, Ui.dp(this, 8), 0, Ui.dp(this, 8));
+            pill.setOnClickListener(v -> setBillFilter(code));
+            bar.addView(pill, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        }
+        contentContainer.addView(bar);
+    }
+
+    private boolean matchesBillFilter(Transaction tx) {
+        if (tx == null) return false;
+        if (FILTER_ALL.equals(billFilter)) return true;
+        return billFilter.equals(tx.type);
+    }
+
     private void addDailyGroupedBills() {
         long[] range = selectedMonthRange();
-        List<Transaction> monthTxs = store.between(range[0], range[1]);
+        List<Transaction> allMonthTxs = store.between(range[0], range[1]);
+        List<Transaction> monthTxs = new ArrayList<>();
+        long filteredSum = 0L;
+        long monthRefundSum = 0L;
+        for (Transaction tx : allMonthTxs) {
+            if ("refund".equals(tx.type)) {
+                monthRefundSum += tx.amountCents;
+            }
+            if (matchesBillFilter(tx)) {
+                monthTxs.add(tx);
+                filteredSum += tx.amountCents;
+            }
+        }
+
+        if (!FILTER_ALL.equals(billFilter)) {
+            LinearLayout strip = Ui.row(this);
+            strip.setBackground(Ui.bg(this, Ui.PANEL, 12));
+            strip.setPadding(Ui.dp(this, 14), Ui.dp(this, 9), Ui.dp(this, 14), Ui.dp(this, 9));
+            LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            slp.setMargins(0, 0, 0, Ui.dp(this, 10));
+            strip.setLayoutParams(slp);
+
+            String label;
+            int color;
+            if (FILTER_EXPENSE.equals(billFilter)) {
+                label = "支出 " + monthTxs.size() + " 笔 · 原始 ¥" + PaymentParser.formatMoney(filteredSum)
+                        + (monthRefundSum > 0
+                        ? (" · 净支出 " + formatYuanSigned(filteredSum - monthRefundSum))
+                        : "");
+                color = Ui.WARNING;
+            } else if (FILTER_INCOME.equals(billFilter)) {
+                label = "收入 " + monthTxs.size() + " 笔 · 合计 " + formatYuanSigned(filteredSum);
+                color = filteredSum >= 0 ? Ui.SUCCESS : Ui.WARNING;
+            } else if (FILTER_TRANSFER.equals(billFilter)) {
+                label = "内部转账 " + monthTxs.size() + " 笔 · 合计 ¥" + PaymentParser.formatMoney(filteredSum) + "（不计收支）";
+                color = Ui.TRANSFER;
+            } else {
+                label = "退款 " + monthTxs.size() + " 笔 · 冲减支出 ¥" + PaymentParser.formatMoney(filteredSum);
+                color = Ui.ACCENT_DARK;
+            }
+            strip.addView(Ui.text(this, label, 12, color, Typeface.BOLD),
+                    new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+            contentContainer.addView(strip);
+        }
 
         if (monthTxs.isEmpty()) {
             LinearLayout emptyCard = Ui.card(this);
@@ -440,9 +570,11 @@ public class MainActivity extends Activity {
             emptyCard.setPadding(Ui.dp(this, 24), Ui.dp(this, 36), Ui.dp(this, 24), Ui.dp(this, 36));
             emptyCard.addView(Ui.text(this, "📒", 34, Ui.MUTED, Typeface.NORMAL));
             emptyCard.addView(Ui.spacer(this, 10));
-            emptyCard.addView(Ui.text(this, "本月还没有账单记录", 15, Ui.INK_SUB, Typeface.BOLD));
+            String emptyMsg = FILTER_ALL.equals(billFilter) ? "本月还没有账单记录"
+                    : ("本月还没有" + filterLabel(billFilter) + "记录");
+            emptyCard.addView(Ui.text(this, emptyMsg, 15, Ui.INK_SUB, Typeface.BOLD));
             emptyCard.addView(Ui.spacer(this, 4));
-            emptyCard.addView(Ui.text(this, "点底部 + 记一笔，或开启自动记账自动捕获", 12, Ui.MUTED, Typeface.NORMAL));
+            emptyCard.addView(Ui.text(this, "点底部 + 记一笔，或切换上方账单分类查看", 12, Ui.MUTED, Typeface.NORMAL));
             contentContainer.addView(emptyCard);
             return;
         }
@@ -465,12 +597,17 @@ public class MainActivity extends Activity {
 
         for (Map.Entry<String, List<Transaction>> entry : grouped.entrySet()) {
             List<Transaction> dayList = entry.getValue();
-            long dayExpense = 0;
+            long dayGrossExpense = 0;
+            long dayRefund = 0;
             long dayIncome = 0;
+            long dayTransfer = 0;
             for (Transaction t : dayList) {
-                if ("expense".equals(t.type)) dayExpense += t.amountCents;
-                else if ("income".equals(t.type) || "refund".equals(t.type)) dayIncome += t.amountCents;
+                if ("expense".equals(t.type)) dayGrossExpense += t.amountCents;
+                else if ("refund".equals(t.type)) dayRefund += t.amountCents;
+                else if ("income".equals(t.type)) dayIncome += t.amountCents;
+                else if ("transfer".equals(t.type)) dayTransfer += t.amountCents;
             }
+            long dayNetExpense = dayGrossExpense - dayRefund;
 
             LinearLayout dayCard = Ui.card(this);
             dayCard.setPadding(Ui.dp(this, 14), Ui.dp(this, 10), Ui.dp(this, 14), Ui.dp(this, 6));
@@ -485,10 +622,26 @@ public class MainActivity extends Activity {
                     new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
 
             StringBuilder summary = new StringBuilder();
-            if (dayExpense > 0) summary.append("支 ").append(PaymentParser.formatMoney(dayExpense));
-            if (dayIncome > 0) {
-                if (summary.length() > 0) summary.append("  ");
-                summary.append("收 ").append(PaymentParser.formatMoney(dayIncome));
+            if (FILTER_TRANSFER.equals(billFilter)) {
+                summary.append("转 ").append(PaymentParser.formatMoney(dayTransfer));
+            } else if (FILTER_REFUND.equals(billFilter)) {
+                summary.append("退 ").append(PaymentParser.formatMoney(dayRefund));
+            } else if (FILTER_INCOME.equals(billFilter)) {
+                summary.append("收 ").append(TransactionStore.formatMoneySigned(dayIncome));
+            } else if (FILTER_EXPENSE.equals(billFilter)) {
+                summary.append("支 ").append(PaymentParser.formatMoney(dayGrossExpense));
+            } else {
+                if (dayGrossExpense > 0 || dayNetExpense != 0) {
+                    if (dayGrossExpense == 0 && dayRefund > 0) {
+                        summary.append("退 ").append(PaymentParser.formatMoney(dayRefund));
+                    } else {
+                        summary.append("支 ").append(TransactionStore.formatMoneySigned(dayNetExpense));
+                    }
+                }
+                if (dayIncome != 0) {
+                    if (summary.length() > 0) summary.append("  ");
+                    summary.append("收 ").append(TransactionStore.formatMoneySigned(dayIncome));
+                }
             }
             dayHeader.addView(Ui.text(this, summary.toString(), 12, Ui.MUTED, Typeface.NORMAL));
             dayCard.addView(dayHeader);
@@ -501,6 +654,20 @@ public class MainActivity extends Activity {
         }
     }
 
+    private String filterLabel(String code) {
+        if (FILTER_EXPENSE.equals(code)) return "支出";
+        if (FILTER_INCOME.equals(code)) return "收入";
+        if (FILTER_TRANSFER.equals(code)) return "转账";
+        if (FILTER_REFUND.equals(code)) return "退款";
+        return "总账";
+    }
+
+    private static String formatYuanSigned(long cents) {
+        return cents < 0
+                ? ("-¥ " + PaymentParser.formatMoney(Math.abs(cents)))
+                : ("¥ " + PaymentParser.formatMoney(cents));
+    }
+
     private LinearLayout billRow(final Transaction tx) {
         LinearLayout row = Ui.row(this);
         row.setPadding(0, Ui.dp(this, 11), 0, Ui.dp(this, 11));
@@ -508,8 +675,11 @@ public class MainActivity extends Activity {
         row.setOnClickListener(v -> openTransaction(tx));
 
         String iconKey = (tx.confirmTag != null && !tx.confirmTag.isEmpty()) ? tx.confirmTag : tx.category;
-        if ("transfer".equals(tx.type)) iconKey = "转账";
-        else if ("adjustment".equals(tx.type)) iconKey = "平账";
+        if ("transfer".equals(tx.type)) {
+            iconKey = ("买金".equals(tx.category) || "卖金".equals(tx.category)) ? tx.category : "转账";
+        } else if ("adjustment".equals(tx.type)) {
+            iconKey = "平账";
+        }
 
         TextView icon = Ui.text(this, Ui.categoryEmoji(iconKey), 18, Ui.INK, Typeface.NORMAL);
         icon.setGravity(Gravity.CENTER);
@@ -551,6 +721,21 @@ public class MainActivity extends Activity {
     }
 
     private void openTransaction(Transaction tx) {
+        if (TransactionStore.isGoldProfitTransaction(tx)) {
+            long sellTxId = TransactionStore.goldParentSellTxId(tx);
+            if (sellTxId > 0) {
+                Toast.makeText(this, "正在打开关联卖金账单（收益随卖金自动核算）", Toast.LENGTH_SHORT).show();
+                startActivity(EditTransactionActivity.intentForTransaction(this, sellTxId));
+            } else {
+                new AlertDialog.Builder(this)
+                        .setTitle("黄金平仓收益明细")
+                        .setMessage((tx.note == null || tx.note.isEmpty() ? tx.category : tx.note)
+                                + "\n\n该笔收益由黄金卖出平仓自动核算，不影响资金账户余额。")
+                        .setPositiveButton("知道了", null)
+                        .show();
+            }
+            return;
+        }
         if (tx.confirmStatus == Transaction.CONFIRM_PENDING) {
             startActivity(QuickConfirmActivity.intentForTransaction(this, tx.id));
             return;
@@ -635,6 +820,13 @@ public class MainActivity extends Activity {
         InvestmentHolding yuebao = store.yuebaoHolding();
         long alipayVal = store.accountBalanceCents(TransactionStore.ALIPAY_BALANCE_ACCOUNT);
 
+        boolean hideFund = hideValues || PrefsManager.isAccountBalanceHidden(this, TransactionStore.INVESTMENT_FUND_ACCOUNT);
+        boolean hideGold = hideValues
+                || PrefsManager.isAccountBalanceHidden(this, TransactionStore.INVESTMENT_GOLD_ACCOUNT)
+                || PrefsManager.isAccountBalanceHidden(this, "京东黄金");
+        boolean hideAlipay = hideValues || PrefsManager.isAccountBalanceHidden(this, TransactionStore.ALIPAY_BALANCE_ACCOUNT);
+        boolean hideTotal = hideFund || hideGold;
+
         LinearLayout card = Ui.card(this);
         card.setOnClickListener(v -> startActivity(new Intent(this, InvestmentActivity.class)));
 
@@ -651,16 +843,15 @@ public class MainActivity extends Activity {
         LinearLayout row = Ui.row(this);
         LinearLayout left = new LinearLayout(this);
         left.setOrientation(LinearLayout.VERTICAL);
-        left.addView(Ui.text(this, hideValues ? "****" : ("¥ " + PaymentParser.formatMoney(totalVal)), 22, Ui.INK, Typeface.BOLD));
+        left.addView(Ui.text(this, hideTotal ? "****" : ("¥ " + PaymentParser.formatMoney(totalVal)), 22, Ui.INK, Typeface.BOLD));
         left.addView(Ui.spacer(this, 3));
-        left.addView(Ui.text(this,
-                hideValues ? "基金 **** · 黄金交易池 ****"
-                        : ("基金 ¥" + PaymentParser.formatMoney(fundVal) + " · 黄金交易池 ¥" + PaymentParser.formatMoney(goldVal)),
-                11, Ui.MUTED, Typeface.NORMAL));
+        String fundStr = hideFund ? "基金 ****" : ("基金 ¥" + PaymentParser.formatMoney(fundVal));
+        String goldStr = hideGold ? "黄金交易池 ****" : ("黄金交易池 ¥" + PaymentParser.formatMoney(goldVal));
+        left.addView(Ui.text(this, fundStr + " · " + goldStr, 11, Ui.MUTED, Typeface.NORMAL));
         if (yuebao != null) {
             left.addView(Ui.spacer(this, 2));
             long estDaily = yuebao.estimatedDailyYieldCents(alipayVal);
-            String ybLine = hideValues
+            String ybLine = hideAlipay
                     ? String.format(Locale.CHINA, "余额宝 **** · 7日年化 %.4f%%", yuebao.dailyChangePct)
                     : String.format(Locale.CHINA, "余额宝 ¥%s · 7日年化 %.4f%% · 日收约 ¥%s",
                             PaymentParser.formatMoney(alipayVal), yuebao.dailyChangePct, PaymentParser.formatMoney(estDaily));
@@ -669,7 +860,7 @@ public class MainActivity extends Activity {
         row.addView(left, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
 
         boolean positive = totalProfit >= 0;
-        String profitText = hideValues ? "****" : ((positive ? "+" : "-") + "¥" + PaymentParser.formatMoney(Math.abs(totalProfit)));
+        String profitText = hideTotal ? "****" : ((positive ? "+" : "-") + "¥" + PaymentParser.formatMoney(Math.abs(totalProfit)));
         TextView profitBadge = Ui.chip(this, "盈亏 " + profitText,
                 positive ? Ui.WARNING : Ui.SUCCESS,
                 positive ? Ui.EXPENSE_BG : Ui.INCOME_BG);
@@ -930,6 +1121,9 @@ public class MainActivity extends Activity {
                         savedId = store.insert(tx);
                         if (savedId > 0) {
                             store.learnFromEdit(tx);
+                            if ("expense".equals(tx.type)) {
+                                AutoSaveManager.checkBudgetAlerts(this, store, tx);
+                            }
                         }
                     }
                     if (savedId > 0) {
@@ -1187,20 +1381,30 @@ public class MainActivity extends Activity {
     }
 
     private String billAmount(Transaction tx) {
-        if ("income".equals(tx.type) || "refund".equals(tx.type)) {
+        if ("income".equals(tx.type)) {
+            return tx.amountCents >= 0
+                    ? ("+" + PaymentParser.formatMoney(tx.amountCents))
+                    : TransactionStore.formatMoneySigned(tx.amountCents);
+        }
+        if ("refund".equals(tx.type)) {
             return "+" + PaymentParser.formatMoney(tx.amountCents);
         }
         if ("expense".equals(tx.type)) {
             return "-" + PaymentParser.formatMoney(tx.amountCents);
         }
         if ("adjustment".equals(tx.type)) {
+            long signedDelta = TransactionStore.parseAdjustmentSignedDelta(tx.note);
+            if (signedDelta != 0L) {
+                return (signedDelta > 0 ? "+" : "") + TransactionStore.formatMoneySigned(signedDelta);
+            }
             return TransactionStore.formatMoneySigned(tx.amountCents);
         }
         return PaymentParser.formatMoney(tx.amountCents);
     }
 
     private int billColor(Transaction tx) {
-        if ("income".equals(tx.type) || "refund".equals(tx.type)) return Ui.SUCCESS;
+        if ("income".equals(tx.type)) return tx.amountCents >= 0 ? Ui.SUCCESS : Ui.WARNING;
+        if ("refund".equals(tx.type)) return Ui.SUCCESS;
         if ("expense".equals(tx.type)) return Ui.WARNING;
         if ("transfer".equals(tx.type)) return Ui.TRANSFER;
         return Ui.INK;

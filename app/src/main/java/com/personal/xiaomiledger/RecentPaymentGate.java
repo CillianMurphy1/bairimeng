@@ -637,6 +637,11 @@ final class RecentPaymentGate {
     static synchronized PendingZeroBank consumeMatchingPendingZeroAmountBank(Context context, ParsedPayment walletPayment) {
         if (walletPayment == null || walletPayment.amountCents <= 0 || !isWalletSource(walletPayment)) return null;
         if (!("expense".equals(walletPayment.type) || "refund".equals(walletPayment.type))) return null;
+        // 钱包提现/余额宝转入/零钱充值绝不走普通消费核销，避免将提现反转记成银行卡支出
+        if (containsAny(walletPayment.rawText, "提现", "转出成功", "成功转出", "转出到", "转出至",
+                "转出申请", "余额宝转出", "零钱转出", "转入余额宝", "余额宝转入", "零钱充值", "转入零钱")) {
+            return null;
+        }
         String platform = walletPlatformOf(walletPayment);
         if (platform.isEmpty()) return null;
         long now = System.currentTimeMillis();
@@ -645,6 +650,7 @@ final class RecentPaymentGate {
         List<PendingZeroBank> list = pruneZeroBanks(readZeroBanks(prefs), now);
         PendingZeroBank best = null;
         long bestGap = Long.MAX_VALUE;
+        Set<String> matchedBanks = new LinkedHashSet<>();
         for (PendingZeroBank item : list) {
             if (item.consumed || safe(item.bankAccount).isEmpty()) continue;
             long gap = Math.abs(item.occurredAt - occurredAt);
@@ -652,17 +658,20 @@ final class RecentPaymentGate {
             if (bankIsOfflinePhysicalCard(item.rawText) || bankMentionsOtherPlatform(item.rawText, platform)) continue;
             boolean generic = PaymentContextStore.isGenericDirectionBankNotice(item.rawText);
             if (!generic && !isCompatibleCrossSourceType(item.type, walletPayment.type)) continue;
+            matchedBanks.add(item.bankAccount);
             if (gap < bestGap) {
                 bestGap = gap;
                 best = item;
             }
         }
-        if (best != null) {
+        // 多家银行同时出现 0 金额动账提醒时不盲猜，避免挂错银行卡
+        if (best != null && matchedBanks.size() == 1) {
             best.consumed = true;
             writeZeroBanks(prefs, list);
             NotificationHelper.cancelPending(context, best.key);
+            return best;
         }
-        return best;
+        return null;
     }
 
     /**
@@ -716,6 +725,7 @@ final class RecentPaymentGate {
             long gap = Math.abs(item.occurredAt - eventTime);
             if (gap > ZERO_AMOUNT_BANK_PAIR_WINDOW_MS) continue;
             if (bankIsOfflinePhysicalCard(item.rawText) || bankMentionsOtherPlatform(item.rawText, platform)) continue;
+            if (!bankCompatibleWithWalletTransfer(item.rawText, platform, null, item.bankAccount)) continue;
             if (!PaymentContextStore.isGenericDirectionBankNotice(item.rawText)) {
                 boolean dirOk = expectBankOutflow ? "expense".equals(item.type) : "income".equals(item.type);
                 if (!dirOk) continue;
@@ -734,6 +744,42 @@ final class RecentPaymentGate {
             return best;
         }
         return null;
+    }
+
+    /**
+     * 当 0 金额银行动账提醒（如中国银行「借记卡动账提醒」）晚于云闪付/微信/支付宝已按该银行卡落账的交易到达时，
+     * 在 60 秒内定位该笔尚未绑定银行渠道且方向兼容的银行卡消费/退款记录并静默融合，避免误弹「金额或账户待补全」。
+     */
+    static synchronized Transaction findRecentBankCardTxForZeroAmountBank(
+            Context context, TransactionStore store, ParsedPayment bankPayment, String bankAccount) {
+        if (bankPayment == null || store == null || safe(bankAccount).isEmpty() || "未确认账户".equals(bankAccount)) {
+            return null;
+        }
+        String bankRaw = safe(bankPayment.rawText);
+        if (bankIsOfflinePhysicalCard(bankRaw)) return null;
+        boolean generic = PaymentContextStore.isGenericDirectionBankNotice(bankRaw);
+        long now = System.currentTimeMillis();
+        long occurredAt = bankPayment.occurredAt > 0 ? bankPayment.occurredAt : now;
+        SharedPreferences prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        LinkedHashSet<String> sources = readOrderedSet(prefs, KEY_SOURCES_ORDERED, "sources");
+
+        Transaction best = null;
+        long bestGap = Long.MAX_VALUE;
+        for (Transaction prior : store.recent(40)) {
+            if ("transfer".equals(prior.type) || "adjustment".equals(prior.type)) continue;
+            if (!isWalletPlatform(prior.sourceApp)) continue;
+            if (!bankAccount.equals(prior.accountName)) continue;
+            if (hasAnyBankSourceInSet(sources, prior.id)) continue;
+            if (bankMentionsOtherPlatform(bankRaw, prior.sourceApp)) continue;
+            if (!generic && !isCompatibleCrossSourceType(bankPayment.type, prior.type)) continue;
+            long gap = Math.abs(prior.occurredAt - occurredAt);
+            if (gap > LATE_ZERO_AMOUNT_BANK_MIGRATE_WINDOW_MS) continue;
+            if (gap < bestGap) {
+                bestGap = gap;
+                best = prior;
+            }
+        }
+        return best;
     }
 
     /**
@@ -806,7 +852,7 @@ final class RecentPaymentGate {
                     && containsAny(priorRaw, "转入", "存入", "充值"))
                     || ("微信零钱".equals(prior.accountName) && containsAny(priorRaw, "零钱充值", "转入零钱", "充值成功"));
             if (!looksTopUp) continue;
-            if (bankMentionsOtherPlatform(bankRaw, prior.sourceApp)) continue;
+            if (!bankCompatibleWithWalletTransfer(bankRaw, prior.sourceApp, priorRaw, bankAccount)) continue;
             long gap = Math.abs(prior.occurredAt - occurredAt);
             if (gap > LATE_ZERO_AMOUNT_BANK_MIGRATE_WINDOW_MS) continue;
             matchCount++;
@@ -846,7 +892,7 @@ final class RecentPaymentGate {
                     && containsAny(priorRaw, "转出", "提现"))
                     || ("微信零钱".equals(prior.accountName) && containsAny(priorRaw, "零钱提现", "零钱转出", "提现成功"));
             if (!looksWithdraw) continue;
-            if (bankMentionsOtherPlatform(bankRaw, prior.sourceApp)) continue;
+            if (!bankCompatibleWithWalletTransfer(bankRaw, prior.sourceApp, priorRaw, bankAccount)) continue;
             long gap = Math.abs(prior.occurredAt - occurredAt);
             if (gap > LATE_ZERO_AMOUNT_BANK_MIGRATE_WINDOW_MS) continue;
             matchCount++;
@@ -922,10 +968,19 @@ final class RecentPaymentGate {
     }
 
     static synchronized boolean hasSource(Context context, long id, ParsedPayment payment) {
+        return hasSource(context, id, payment, "");
+    }
+
+    static synchronized boolean hasSource(Context context, long id, ParsedPayment payment, String resolvedAccount) {
         if (payment == null) return false;
         SharedPreferences prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
         LinkedHashSet<String> sources = readOrderedSet(prefs, KEY_SOURCES_ORDERED, "sources");
-        return sources.contains(id + "|" + channel(payment, ""));
+        String effective = safe(resolvedAccount);
+        if (effective.isEmpty() || "未确认账户".equals(effective)) {
+            effective = ClassificationRules.inferAccount(payment.rawText, payment.sourceApp);
+            if ("未确认账户".equals(effective)) effective = "";
+        }
+        return sources.contains(id + "|" + channel(payment, effective));
     }
 
     static synchronized boolean hasPlatformSource(Context context, long id, String platform) {
@@ -993,7 +1048,7 @@ final class RecentPaymentGate {
     }
 
     static boolean isWalletPlatform(String sourceApp) {
-        return "微信".equals(sourceApp) || "支付宝".equals(sourceApp);
+        return "微信".equals(sourceApp) || "支付宝".equals(sourceApp) || "云闪付".equals(sourceApp);
     }
 
     static boolean isWalletSource(ParsedPayment payment) {
@@ -1004,6 +1059,7 @@ final class RecentPaymentGate {
         if (payment == null) return "";
         if ("微信".equals(payment.sourceApp) || "com.tencent.mm".equals(payment.sourcePackage)) return "微信";
         if ("支付宝".equals(payment.sourceApp) || "com.eg.android.AlipayGphone".equals(payment.sourcePackage)) return "支付宝";
+        if ("云闪付".equals(payment.sourceApp) || "com.unionpay".equals(payment.sourcePackage)) return "云闪付";
         return "";
     }
 
@@ -1029,15 +1085,26 @@ final class RecentPaymentGate {
         if ("支付宝".equals(platform)) {
             return containsAny(lower, "支付宝", "蚂蚁", "alipay");
         }
+        if ("云闪付".equals(platform)) {
+            return containsAny(lower, "云闪付", "unionpay", "银联");
+        }
         return false;
     }
 
     static boolean bankMentionsOtherPlatform(String bankRaw, String platform) {
+        String lower = safe(bankRaw).toLowerCase(Locale.CHINA);
+        boolean explicitUnionPay = containsAny(lower, "云闪付", "unionpay");
         if ("微信".equals(platform)) {
-            return bankMentionsPlatform(bankRaw, "支付宝") && !bankMentionsPlatform(bankRaw, "微信");
+            return (bankMentionsPlatform(bankRaw, "支付宝") || explicitUnionPay)
+                    && !bankMentionsPlatform(bankRaw, "微信");
         }
         if ("支付宝".equals(platform)) {
-            return bankMentionsPlatform(bankRaw, "微信") && !bankMentionsPlatform(bankRaw, "支付宝");
+            return (bankMentionsPlatform(bankRaw, "微信") || explicitUnionPay)
+                    && !bankMentionsPlatform(bankRaw, "支付宝");
+        }
+        if ("云闪付".equals(platform)) {
+            return (bankMentionsPlatform(bankRaw, "微信") || bankMentionsPlatform(bankRaw, "支付宝"))
+                    && !explicitUnionPay;
         }
         return false;
     }
@@ -1048,14 +1115,47 @@ final class RecentPaymentGate {
     }
 
     /**
-     * 线下实体刷卡 / POS / ATM / 手机 Pay 等明确非微信/支付宝的银行卡交易，绝不与钱包账单合并。
+     * 线下实体刷卡 / POS / ATM / 手机 Pay 等明确非微信/支付宝/云闪付 App 的银行卡交易，绝不与钱包账单合并。
      */
     static boolean bankIsOfflinePhysicalCard(String bankRaw) {
         String lower = safe(bankRaw).toLowerCase(Locale.CHINA);
-        if (containsAny(lower, "微信", "财付通", "tenpay", "支付宝", "蚂蚁", "alipay")) {
+        if (containsAny(lower, "微信", "财付通", "tenpay", "支付宝", "蚂蚁", "alipay", "云闪付", "unionpay")) {
             return false;
         }
-        return containsAny(lower, "刷卡", "pos", "atm", "取现", "柜面", "云闪付", "apple pay", "mi pay", "小米pay");
+        return containsAny(lower, "刷卡", "pos", "atm", "取现", "柜面", "apple pay", "mi pay", "小米pay");
+    }
+
+    /**
+     * 校验一条 0 金额银行通知是否允许与微信/支付宝充值或提现配对，
+     * 防止无关银行入账（如工资、跨行转账、他行入账提醒）错误绑定到钱包提现/充值记录。
+     */
+    static boolean bankCompatibleWithWalletTransfer(String bankRaw, String walletPlatform,
+                                                    String priorWalletRaw, String bankAccount) {
+        String raw = safe(bankRaw);
+        if (bankIsOfflinePhysicalCard(raw) || bankMentionsOtherPlatform(raw, walletPlatform)) {
+            return false;
+        }
+        // 若钱包原通知已经点名了另一家银行，绝不能绑定到当前银行
+        if (priorWalletRaw != null && !priorWalletRaw.isEmpty() && bankAccount != null && !bankAccount.isEmpty()) {
+            String priorBank = ClassificationRules.extractBankForTransfer(priorWalletRaw);
+            if (priorBank != null && !priorBank.equals(bankAccount)) {
+                return false;
+            }
+        }
+        // 明确非钱包流转的银行动账关键词直接排除
+        if (containsAny(raw, "工资", "代发", "薪酬", "奖金", "结息", "利息", "分红", "理财", "基金",
+                "黄金", "积存金", "公积金", "社保", "医保", "房贷", "车贷", "还款", "跨行",
+                "退税", "报销", "退款", "退货", "消费", "刷卡", "缴费", "水电", "话费")) {
+            return false;
+        }
+        // 纯隐私通用动账提示（如中行“借记卡动账提醒”）允许在唯一匹配窗口内配对；
+        // 但若银行通知本身已带方向/摘要文案，则必须显式核对到对应钱包或线上/提现/充值渠道，避免无关入账误配
+        if (PaymentContextStore.isGenericDirectionBankNotice(raw)) {
+            return true;
+        }
+        return bankMentionsPlatform(raw, walletPlatform)
+                || bankMentionsOnlineChannel(raw)
+                || containsAny(raw, "提现", "充值", "余额宝", "零钱", "备付金", "第三方");
     }
 
     static boolean isCompatibleCrossSourceType(String typeA, String typeB) {

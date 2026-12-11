@@ -36,13 +36,13 @@ public class LedgerWidgetProvider extends AppWidgetProvider {
         try (TransactionStore store = new TransactionStore(context)) {
             long[] range = TransactionStore.currentMonthRange();
             income = store.sumBetween("income", range[0], range[1]);
-            expense = store.sumBetween("expense", range[0], range[1]);
+            expense = store.netExpenseBetween(range[0], range[1]);
         }
 
         String monthLabel = new SimpleDateFormat("yyyy年M月", Locale.CHINA).format(Calendar.getInstance().getTime());
         views.setTextViewText(R.id.widget_month, monthLabel);
-        views.setTextViewText(R.id.widget_income, PaymentParser.formatMoney(income));
-        views.setTextViewText(R.id.widget_expense, PaymentParser.formatMoney(expense));
+        views.setTextViewText(R.id.widget_income, TransactionStore.formatMoneySigned(income));
+        views.setTextViewText(R.id.widget_expense, TransactionStore.formatMoneySigned(expense));
         views.setTextViewText(R.id.widget_balance, TransactionStore.formatMoneySigned(income - expense));
 
         // Click to open app

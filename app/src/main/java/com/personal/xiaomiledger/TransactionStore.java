@@ -24,17 +24,34 @@ import java.util.concurrent.atomic.AtomicLong;
 
 final class TransactionStore extends SQLiteOpenHelper {
     private static final String DB_NAME = "personal_ledger.db";
-    private static final int DB_VERSION = 12;
+    private static final int DB_VERSION = 13;
     private static final String TOTAL_BUDGET_CATEGORY = "\u603b\u9884\u7b97";
     static final String INVESTMENT_FUND_ACCOUNT = "京东基金";
     static final String INVESTMENT_GOLD_ACCOUNT = "黄金交易池";
     static final String ALIPAY_BALANCE_ACCOUNT = "支付宝余额";
+    static final String GOLD_PROFIT_CATEGORY = "黄金收益";
+    static final String GOLD_PROFIT_KEY_PREFIX = "gold:profit:";
     static final String DEFAULT_YUEBAO_CODE = "000687";
     static final String DEFAULT_YUEBAO_NAME = "南方薪金宝货币市场基金";
     private static final String LEGACY_GOLD_ACCOUNT = "京东黄金";
     private static final String ZHESHANG_BANK_ACCOUNT = "浙商银行";
     private static final String DEFAULT_GOLD_SKU = "1961543816";
     private static final AtomicLong KEY_SEQ = new AtomicLong(0L);
+
+    static boolean isGoldProfitTransaction(Transaction tx) {
+        return tx != null && tx.notificationKey != null
+                && tx.notificationKey.startsWith(GOLD_PROFIT_KEY_PREFIX);
+    }
+
+    static long goldParentSellTxId(Transaction tx) {
+        if (!isGoldProfitTransaction(tx)) return -1L;
+        String suffix = tx.notificationKey.substring(GOLD_PROFIT_KEY_PREFIX.length());
+        try {
+            return Long.parseLong(suffix);
+        } catch (NumberFormatException ignored) {
+            return -1L;
+        }
+    }
 
     static String uniqueKey(String prefix) {
         return prefix + ":" + System.currentTimeMillis() + ":" + KEY_SEQ.incrementAndGet();
@@ -51,13 +68,24 @@ final class TransactionStore extends SQLiteOpenHelper {
         boolean success;
         boolean duplicate;
         double grams;
+        long matchedCostCents;
+        long realizedProfitCents;
+        String matchedLotDesc = "";
         String errorMessage;
 
         static GoldTradeResult ok(long txId, double grams) {
+            return ok(txId, grams, 0L, 0L, "");
+        }
+
+        static GoldTradeResult ok(long txId, double grams, long matchedCostCents,
+                                  long realizedProfitCents, String matchedLotDesc) {
             GoldTradeResult r = new GoldTradeResult();
             r.transactionId = txId;
             r.success = true;
             r.grams = grams;
+            r.matchedCostCents = matchedCostCents;
+            r.realizedProfitCents = realizedProfitCents;
+            r.matchedLotDesc = matchedLotDesc == null ? "" : matchedLotDesc;
             return r;
         }
 
@@ -75,6 +103,20 @@ final class TransactionStore extends SQLiteOpenHelper {
             r.errorMessage = msg == null ? "黄金交易处理失败" : msg;
             return r;
         }
+    }
+
+    static final class GoldSellPreview {
+        boolean ok;
+        long matchedCostCents;
+        long realizedProfitCents;
+        String matchedLotDesc = "";
+        String errorMessage = "";
+    }
+
+    static final class GoldDeductionResult {
+        boolean ok;
+        long matchedCostCents;
+        String matchedDesc = "";
     }
 
     static final class GoldLot {
@@ -239,6 +281,22 @@ final class TransactionStore extends SQLiteOpenHelper {
                 db.endTransaction();
             }
         }
+        if (oldVersion < 13) {
+            db.beginTransaction();
+            try {
+                safeAddColumn(db, "gold_trades", "matched_cost_cents INTEGER NOT NULL DEFAULT 0");
+                safeAddColumn(db, "gold_trades", "realized_profit_cents INTEGER NOT NULL DEFAULT 0");
+                safeAddColumn(db, "gold_trades", "matched_lot_desc TEXT NOT NULL DEFAULT ''");
+                safeAddColumn(db, "gold_trades", "preferred_lot_id INTEGER NOT NULL DEFAULT 0");
+                insertCategory(db, GOLD_PROFIT_CATEGORY, "income", "", "金", 7);
+                for (InvestmentHolding g : queryInvestments(db, "gold")) {
+                    replayGoldHolding(db, g.id);
+                }
+                db.setTransactionSuccessful();
+            } finally {
+                db.endTransaction();
+            }
+        }
     }
 
     private void createAll(SQLiteDatabase db) {
@@ -374,6 +432,10 @@ final class TransactionStore extends SQLiteOpenHelper {
                 "dedupe_key TEXT NOT NULL UNIQUE," +
                 "source_app TEXT NOT NULL DEFAULT ''," +
                 "matched_sources TEXT NOT NULL DEFAULT ''," +
+                "matched_cost_cents INTEGER NOT NULL DEFAULT 0," +
+                "realized_profit_cents INTEGER NOT NULL DEFAULT 0," +
+                "matched_lot_desc TEXT NOT NULL DEFAULT ''," +
+                "preferred_lot_id INTEGER NOT NULL DEFAULT 0," +
                 "created_at INTEGER NOT NULL DEFAULT 0" +
                 ")");
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_gold_trades_match ON gold_trades(direction, amount_cents, occurred_at DESC)");
@@ -468,7 +530,7 @@ final class TransactionStore extends SQLiteOpenHelper {
 
     private void seedDefaultCategories(SQLiteDatabase db) {
         String[] expense = new String[]{"三餐", "零食", "衣服", "交通", "旅行", "孩子", "宠物", "话费网费", "烟酒", "学习", "日用品", "住房", "美妆", "医疗", "发红包", "汽车/加油", "娱乐", "请客送礼", "电器数码", "运动", "其它", "水电煤"};
-        String[] income = new String[]{"工资", "生活费", "收红包", "外快", "股票基金", "其它"};
+        String[] income = new String[]{"工资", "生活费", "收红包", "外快", "股票基金", GOLD_PROFIT_CATEGORY, "其它"};
         for (int i = 0; i < expense.length; i++) {
             insertCategory(db, expense[i], "expense", "", String.valueOf(expense[i].charAt(0)), i + 1);
         }
@@ -581,15 +643,19 @@ final class TransactionStore extends SQLiteOpenHelper {
                 return false;
             }
             if (old.confirmStatus == Transaction.CONFIRM_IGNORED
-                    || transaction.confirmStatus == Transaction.CONFIRM_IGNORED) {
+                    || transaction.confirmStatus == Transaction.CONFIRM_IGNORED
+                    || isGoldProfitTransaction(old)) {
+                return false;
+            }
+            if (isPreRebaseGoldTrade(db, old.id)
+                    && (old.amountCents != transaction.amountCents
+                    || old.occurredAt != transaction.occurredAt
+                    || !safeStr(old.type).equals(safeStr(transaction.type)))) {
                 return false;
             }
             normalizeTransaction(transaction);
             transaction.createdAt = old.createdAt;
             transaction.notificationKey = old.notificationKey;
-            transaction.confirmStatus = old.confirmStatus;
-            transaction.confirmTag = old.confirmTag;
-            transaction.confirmedAt = old.confirmedAt;
             applyTransactionToAccount(db, old, -1);
             int rows = db.update("transactions", transactionValues(transaction), "id=?",
                     new String[]{String.valueOf(transaction.id)});
@@ -727,7 +793,9 @@ final class TransactionStore extends SQLiteOpenHelper {
         db.beginTransaction();
         try {
             Transaction tx = transactionById(db, id);
-            if (tx == null) return null;
+            if (tx == null || isGoldProfitTransaction(tx) || isPreRebaseGoldTrade(db, id)) {
+                return null;
+            }
             if (tx.confirmStatus != Transaction.CONFIRM_IGNORED) {
                 applyTransactionToAccount(db, tx, -1);
                 if (!reverseGoldTradeByTxId(db, id, tx)) {
@@ -894,6 +962,7 @@ final class TransactionStore extends SQLiteOpenHelper {
         if (fromAccount == null || toAccount == null
                 || fromAccount.length() == 0 || toAccount.length() == 0
                 || "未确认账户".equals(fromAccount) || "未确认账户".equals(toAccount)
+                || isDerivedInvestmentAccount(fromAccount) || isDerivedInvestmentAccount(toAccount)
                 || fromAccount.equals(toAccount) || amountCents <= 0) {
             return -1;
         }
@@ -974,10 +1043,18 @@ final class TransactionStore extends SQLiteOpenHelper {
         candidate.type = "transfer";
         candidate.targetAccountName = toAccount;
         candidate.category = "转账";
+        candidate.confirmTag = ALIPAY_BALANCE_ACCOUNT.equals(toAccount) ? "转入余额宝"
+                : ("微信零钱".equals(toAccount) ? "零钱充值"
+                : (ALIPAY_BALANCE_ACCOUNT.equals(candidate.accountName) ? "余额宝转出"
+                : ("微信零钱".equals(candidate.accountName) ? "提现" : "转账")));
+        candidate.tags = candidate.confirmTag;
         candidate.merchant = toAccount;
         candidate.note = appendText(candidate.note, incomingPayment.rawText);
         candidate.rawText = appendText(candidate.rawText, incomingPayment.rawText);
-        candidate.updatedAt = System.currentTimeMillis();
+        long now = System.currentTimeMillis();
+        candidate.confirmStatus = Transaction.CONFIRM_CONFIRMED;
+        candidate.confirmedAt = now;
+        candidate.updatedAt = now;
         return update(candidate) ? candidate : null;
     }
 
@@ -1010,6 +1087,7 @@ final class TransactionStore extends SQLiteOpenHelper {
                 Transaction tx = fromCursor(cursor);
                 String text = ((tx.rawText == null ? "" : tx.rawText) + " " + (tx.note == null ? "" : tx.note));
                 if (RecentPaymentGate.bankIsOfflinePhysicalCard(text)) continue;
+                if (containsAny(text, "云闪付")) continue;
                 if (toAlipay && containsAny(text, "微信", "财付通")) continue;
                 if (!toAlipay && containsAny(text, "支付宝", "蚂蚁", "余额宝")) continue;
                 boolean matches = looksLikeInternalTransferOut(text, toWallet, true)
@@ -1032,8 +1110,101 @@ final class TransactionStore extends SQLiteOpenHelper {
         candidate.merchant = toWallet;
         candidate.note = appendText(candidate.note, incomingPayment.rawText);
         candidate.rawText = appendText(candidate.rawText, incomingPayment.rawText);
-        candidate.updatedAt = System.currentTimeMillis();
+        long now = System.currentTimeMillis();
+        candidate.confirmStatus = Transaction.CONFIRM_CONFIRMED;
+        candidate.confirmedAt = now;
+        candidate.updatedAt = now;
         return update(candidate) ? candidate : null;
+    }
+
+    /**
+     * 反向补全：钱包端先以 income 落库了同额转入（如「余额宝转入成功 ¥1000」，未写明扣款卡），
+     * 银行卡「支出 ¥1000 转入余额宝」后到时，原子升级原 income 为「银行卡 -> 钱包」内部转账，防止钱包双加。
+     */
+    Transaction completeRecentWalletTopUpIncomeFromBank(String fromBank, String toWallet, ParsedPayment incomingPayment) {
+        if (incomingPayment == null || fromBank == null || fromBank.isEmpty()
+                || toWallet == null || toWallet.isEmpty()
+                || fromBank.equals(toWallet) || incomingPayment.amountCents <= 0) {
+            return null;
+        }
+        long occurredAt = incomingPayment.occurredAt > 0 ? incomingPayment.occurredAt : System.currentTimeMillis();
+        long windowStart = occurredAt - 300000L;
+        long windowEnd = occurredAt + 300000L;
+        boolean toAlipay = ALIPAY_BALANCE_ACCOUNT.equals(toWallet);
+        Transaction candidate = null;
+        try (Cursor cursor = getReadableDatabase().query(
+                "transactions", null,
+                "type='income' AND amount_cents=? AND account_name=? AND occurred_at>=? AND occurred_at<=? AND confirm_status<>2",
+                new String[]{
+                        String.valueOf(incomingPayment.amountCents),
+                        toWallet,
+                        String.valueOf(windowStart),
+                        String.valueOf(windowEnd)
+                },
+                null, null, "occurred_at DESC", "8")) {
+            while (cursor.moveToNext()) {
+                Transaction tx = fromCursor(cursor);
+                String text = ((tx.rawText == null ? "" : tx.rawText) + " " + (tx.note == null ? "" : tx.note));
+                String mentionedBank = ClassificationRules.matchBankInText(text);
+                if (mentionedBank != null && !mentionedBank.equals(fromBank)) continue;
+                boolean looksTopUp = toAlipay
+                        ? (containsAny(text, "余额宝", "转入余额", "余额充值") && containsAny(text, "转入", "存入", "充值"))
+                        : containsAny(text, "零钱充值", "转入零钱", "充值成功", "零钱通转入");
+                if (looksTopUp) {
+                    candidate = tx;
+                    break;
+                }
+            }
+        }
+        if (candidate == null) {
+            return null;
+        }
+        return upgradeIncomeToTransferFromBank(candidate.id, fromBank, incomingPayment.rawText);
+    }
+
+    /**
+     * 反向补全：钱包端先以 expense 落库了同额转出/提现（如「余额宝转出成功 ¥1000」，未写明收款卡），
+     * 银行卡「入账 ¥1000 支付宝提现」后到时，原子升级原 expense 为「钱包 -> 银行卡」内部转账，防止钱包双扣。
+     */
+    Transaction completeRecentWalletWithdrawExpenseToBank(String fromWallet, String toBank, ParsedPayment incomingPayment) {
+        if (incomingPayment == null || fromWallet == null || fromWallet.isEmpty()
+                || toBank == null || toBank.isEmpty()
+                || fromWallet.equals(toBank) || incomingPayment.amountCents <= 0) {
+            return null;
+        }
+        long occurredAt = incomingPayment.occurredAt > 0 ? incomingPayment.occurredAt : System.currentTimeMillis();
+        long windowStart = occurredAt - 300000L;
+        long windowEnd = occurredAt + 300000L;
+        boolean fromAlipay = ALIPAY_BALANCE_ACCOUNT.equals(fromWallet);
+        Transaction candidate = null;
+        try (Cursor cursor = getReadableDatabase().query(
+                "transactions", null,
+                "type='expense' AND amount_cents=? AND account_name=? AND occurred_at>=? AND occurred_at<=? AND confirm_status<>2",
+                new String[]{
+                        String.valueOf(incomingPayment.amountCents),
+                        fromWallet,
+                        String.valueOf(windowStart),
+                        String.valueOf(windowEnd)
+                },
+                null, null, "occurred_at DESC", "8")) {
+            while (cursor.moveToNext()) {
+                Transaction tx = fromCursor(cursor);
+                String text = ((tx.rawText == null ? "" : tx.rawText) + " " + (tx.note == null ? "" : tx.note));
+                String mentionedBank = ClassificationRules.matchBankInText(text);
+                if (mentionedBank != null && !mentionedBank.equals(toBank)) continue;
+                boolean looksWithdraw = fromAlipay
+                        ? (containsAny(text, "余额宝", "支付宝", "余额") && containsAny(text, "转出", "提现"))
+                        : containsAny(text, "零钱提现", "零钱转出", "提现成功", "提现到", "提现至", "转出成功");
+                if (looksWithdraw && !containsAny(text, "商户", "外卖", "扫码", "超市")) {
+                    candidate = tx;
+                    break;
+                }
+            }
+        }
+        if (candidate == null) {
+            return null;
+        }
+        return upgradeExpenseToTransferToBank(candidate.id, toBank, incomingPayment.rawText);
     }
 
     /**
@@ -1105,6 +1276,10 @@ final class TransactionStore extends SQLiteOpenHelper {
      * 将先落库的 income 原子升级为 transfer（fromAccount -> toAccount）。
      */
     Transaction completeRecentBankTransferFrom(String fromAccount, ParsedPayment outgoingPayment) {
+        return completeRecentBankTransferFrom(fromAccount, null, outgoingPayment);
+    }
+
+    Transaction completeRecentBankTransferFrom(String fromAccount, String expectedToAccount, ParsedPayment outgoingPayment) {
         if (outgoingPayment == null
                 || fromAccount == null
                 || fromAccount.length() == 0
@@ -1113,6 +1288,7 @@ final class TransactionStore extends SQLiteOpenHelper {
                 || outgoingPayment.amountCents <= 0) {
             return null;
         }
+        String cleanExpectedTo = expectedToAccount == null ? "" : expectedToAccount.trim();
         String outText = outgoingPayment.rawText == null ? "" : outgoingPayment.rawText;
         long occurredAt = outgoingPayment.occurredAt > 0 ? outgoingPayment.occurredAt : System.currentTimeMillis();
         long windowStart = occurredAt - 300000L;
@@ -1134,6 +1310,9 @@ final class TransactionStore extends SQLiteOpenHelper {
                 if (toAccount.isEmpty() || "未确认账户".equals(toAccount) || isDerivedInvestmentAccount(toAccount)) {
                     continue;
                 }
+                if (!cleanExpectedTo.isEmpty() && !cleanExpectedTo.equals(toAccount)) {
+                    continue;
+                }
                 boolean walletOrTransit = "长安通互联互通卡".equals(toAccount)
                         || "微信零钱".equals(toAccount)
                         || "支付宝余额".equals(toAccount);
@@ -1143,8 +1322,11 @@ final class TransactionStore extends SQLiteOpenHelper {
                 String inText = ((tx.rawText == null ? "" : tx.rawText) + " " + (tx.note == null ? "" : tx.note));
                 boolean explicitWalletTopUpIn = ALIPAY_BALANCE_ACCOUNT.equals(toAccount)
                         && containsAny(inText, "余额宝", "转入余额") && containsAny(inText, "转入", "存入", "充值")
+                        && !RecentPaymentGate.hasConflictingOrder(inText, outText)
                         && !RecentPaymentGate.bankIsOfflinePhysicalCard(outText)
-                        && !containsAny(outText, "微信", "财付通")
+                        && !containsAny(outText, "微信", "财付通", "云闪付", "消费", "美团", "星巴克", "京东", "拼多多", "抖音", "滴滴")
+                        && (!SmartPurposePredictor.hasExplicitMerchant(outgoingPayment.merchant, outgoingPayment.sourceApp)
+                        || containsAny(outgoingPayment.merchant, "支付宝", "余额宝", "蚂蚁", "天弘", "网商", "转账"))
                         && containsAny(outText, "支付宝", "蚂蚁", "余额宝", "快捷支付", "网联", "转账", "转出", "扣款", "支出");
                 if ((looksLikeInternalTransferOut(outText, toAccount, walletOrTransit)
                         && looksLikeInternalTransferIn(inText, fromAccount, walletOrTransit))
@@ -1162,10 +1344,18 @@ final class TransactionStore extends SQLiteOpenHelper {
         candidate.accountName = fromAccount;
         candidate.targetAccountName = toAccount;
         candidate.category = "转账";
+        candidate.confirmTag = ALIPAY_BALANCE_ACCOUNT.equals(toAccount) ? "转入余额宝"
+                : ("微信零钱".equals(toAccount) ? "零钱充值"
+                : (ALIPAY_BALANCE_ACCOUNT.equals(fromAccount) ? "余额宝转出"
+                : ("微信零钱".equals(fromAccount) ? "提现" : "转账")));
+        candidate.tags = candidate.confirmTag;
         candidate.merchant = toAccount;
         candidate.note = appendText(candidate.note, outText);
         candidate.rawText = appendText(candidate.rawText, outText);
-        candidate.updatedAt = System.currentTimeMillis();
+        long now = System.currentTimeMillis();
+        candidate.confirmStatus = Transaction.CONFIRM_CONFIRMED;
+        candidate.confirmedAt = now;
+        candidate.updatedAt = now;
         return update(candidate) ? candidate : null;
     }
 
@@ -1319,24 +1509,36 @@ final class TransactionStore extends SQLiteOpenHelper {
     }
 
     List<Transaction> search(String query, int limit) {
+        return search(query, null, limit);
+    }
+
+    List<Transaction> search(String query, String typeFilter, int limit) {
         String value = query == null ? "" : query.trim();
-        if (value.length() == 0) {
+        String cleanType = (typeFilter == null || typeFilter.trim().isEmpty() || "all".equals(typeFilter.trim()))
+                ? "" : typeFilter.trim();
+        if (value.length() == 0 && cleanType.isEmpty()) {
             return recent(limit);
         }
-        String like = "%" + value + "%";
-        Long exactCents = parseQueryAmountCents(value);
         ArrayList<Transaction> results = new ArrayList<>();
-        String selection;
-        String[] args;
-        if (exactCents != null) {
-            selection = "(category LIKE ? OR merchant LIKE ? OR note LIKE ? OR account_name LIKE ? OR target_account LIKE ? OR tags LIKE ? OR source_app LIKE ? OR CAST(amount_cents AS TEXT) LIKE ? OR amount_cents=?) AND confirm_status<>2";
-            args = new String[]{like, like, like, like, like, like, like, like, String.valueOf(exactCents)};
-        } else {
-            selection = "(category LIKE ? OR merchant LIKE ? OR note LIKE ? OR account_name LIKE ? OR target_account LIKE ? OR tags LIKE ? OR source_app LIKE ? OR CAST(amount_cents AS TEXT) LIKE ?) AND confirm_status<>2";
-            args = new String[]{like, like, like, like, like, like, like, like};
+        ArrayList<String> argList = new ArrayList<>();
+        StringBuilder where = new StringBuilder("confirm_status<>2");
+        if (!cleanType.isEmpty()) {
+            where.append(" AND type=?");
+            argList.add(cleanType);
+        }
+        if (value.length() > 0) {
+            String like = "%" + value + "%";
+            Long exactCents = parseQueryAmountCents(value);
+            where.append(" AND (category LIKE ? OR merchant LIKE ? OR note LIKE ? OR account_name LIKE ? OR target_account LIKE ? OR tags LIKE ? OR confirm_tag LIKE ? OR source_app LIKE ? OR CAST(amount_cents AS TEXT) LIKE ?");
+            for (int i = 0; i < 9; i++) argList.add(like);
+            if (exactCents != null) {
+                where.append(" OR amount_cents=?");
+                argList.add(String.valueOf(exactCents));
+            }
+            where.append(")");
         }
         try (Cursor cursor = getReadableDatabase().query(
-                "transactions", null, selection, args,
+                "transactions", null, where.toString(), argList.toArray(new String[0]),
                 null, null, "occurred_at DESC", String.valueOf(limit))) {
             while (cursor.moveToNext()) {
                 results.add(fromCursor(cursor));
@@ -1481,9 +1683,29 @@ final class TransactionStore extends SQLiteOpenHelper {
         return 0;
     }
 
+    /**
+     * 净支出统计：所有支出扣除同周期退款（按同分类冲减支出语义，保证 结余 = 收入 - 净支出 与账户实际增减一致）。
+     */
+    long netExpenseBetween(long startMillis, long endMillis) {
+        try (Cursor cursor = getReadableDatabase().rawQuery(
+                "SELECT COALESCE(SUM(CASE WHEN type='expense' THEN amount_cents WHEN type='refund' THEN -amount_cents ELSE 0 END), 0) "
+                        + "FROM transactions WHERE type IN ('expense','refund') AND occurred_at>=? AND occurred_at<? AND confirm_status<>2",
+                new String[]{String.valueOf(startMillis), String.valueOf(endMillis)})) {
+            if (cursor.moveToFirst()) {
+                return cursor.getLong(0);
+            }
+        }
+        return 0;
+    }
+
+    long refundSumBetween(long startMillis, long endMillis) {
+        return sumBetween("refund", startMillis, endMillis);
+    }
+
     long categoryExpenseBetween(String category, long startMillis, long endMillis) {
         try (Cursor cursor = getReadableDatabase().rawQuery(
-                "SELECT COALESCE(SUM(amount_cents), 0) FROM transactions WHERE type='expense' AND category=? AND occurred_at>=? AND occurred_at<? AND confirm_status<>2",
+                "SELECT COALESCE(SUM(CASE WHEN type='expense' THEN amount_cents WHEN type='refund' THEN -amount_cents ELSE 0 END), 0) "
+                        + "FROM transactions WHERE type IN ('expense','refund') AND category=? AND occurred_at>=? AND occurred_at<? AND confirm_status<>2",
                 new String[]{category, String.valueOf(startMillis), String.valueOf(endMillis)})) {
             if (cursor.moveToFirst()) {
                 return cursor.getLong(0);
@@ -1496,16 +1718,57 @@ final class TransactionStore extends SQLiteOpenHelper {
         Map<String, Long> results = new LinkedHashMap<>();
         try (Cursor cursor = getReadableDatabase().rawQuery(
                 "SELECT CASE WHEN category IS NULL OR TRIM(category)='' THEN '其它' ELSE TRIM(category) END AS cat, "
-                        + "COALESCE(SUM(amount_cents), 0) AS total "
+                        + "COALESCE(SUM(CASE WHEN type='expense' THEN amount_cents WHEN type='refund' THEN -amount_cents ELSE 0 END), 0) AS total "
                         + "FROM transactions "
-                        + "WHERE type='expense' AND occurred_at>=? AND occurred_at<? AND confirm_status<>2 "
-                        + "GROUP BY cat HAVING total > 0 ORDER BY total DESC",
+                        + "WHERE type IN ('expense','refund') AND occurred_at>=? AND occurred_at<? AND confirm_status<>2 "
+                        + "GROUP BY cat HAVING total <> 0 ORDER BY total DESC",
                 new String[]{String.valueOf(startMillis), String.valueOf(endMillis)})) {
             while (cursor.moveToNext()) {
                 results.put(cursor.getString(0), cursor.getLong(1));
             }
         }
         return results;
+    }
+
+    List<Budget> activeMonthlyBudgets(long nowMillis) {
+        long now = nowMillis > 0 ? nowMillis : System.currentTimeMillis();
+        Map<String, Budget> byCategory = new LinkedHashMap<>();
+        List<Budget> all = budgets();
+        // 先选当月生效的预算
+        for (Budget b : all) {
+            if (!"month".equals(b.period)) continue;
+            String key = (b.category == null || b.category.trim().isEmpty()) ? TOTAL_BUDGET_CATEGORY : b.category.trim();
+            if (b.startAt <= now && b.endAt > now && !byCategory.containsKey(key)) {
+                b.category = key;
+                byCategory.put(key, b);
+            }
+        }
+        // 跨月自动沿用最近一次设置的月度预算
+        for (Budget b : all) {
+            if (!"month".equals(b.period)) continue;
+            String key = (b.category == null || b.category.trim().isEmpty()) ? TOTAL_BUDGET_CATEGORY : b.category.trim();
+            if (!byCategory.containsKey(key)) {
+                b.category = key;
+                byCategory.put(key, b);
+            }
+        }
+        ArrayList<Budget> ordered = new ArrayList<>();
+        if (byCategory.containsKey(TOTAL_BUDGET_CATEGORY)) {
+            ordered.add(byCategory.remove(TOTAL_BUDGET_CATEGORY));
+        }
+        ordered.addAll(byCategory.values());
+        return ordered;
+    }
+
+    boolean deleteMonthlyBudget(String category) {
+        String clean = (category == null || category.trim().isEmpty()) ? TOTAL_BUDGET_CATEGORY : category.trim();
+        if (TOTAL_BUDGET_CATEGORY.equals(clean)) {
+            return getWritableDatabase().delete("budgets",
+                    "period='month' AND (category IS NULL OR category='' OR category=?)",
+                    new String[]{TOTAL_BUDGET_CATEGORY}) > 0;
+        }
+        return getWritableDatabase().delete("budgets",
+                "period='month' AND category=?", new String[]{clean}) > 0;
     }
 
     List<Budget> budgets() {
@@ -1705,8 +1968,8 @@ final class TransactionStore extends SQLiteOpenHelper {
         try (Cursor cursor = db.query(
                 "transactions",
                 new String[]{"type", "amount_cents", "account_name", "target_account", "merchant", "note"},
-                "confirm_status<>2 AND occurred_at>? AND (account_name=? OR target_account=?)",
-                new String[]{String.valueOf(cutoffMs), accountName, accountName},
+                "confirm_status<>2 AND occurred_at>? AND (account_name=? OR target_account=? OR (type='transfer' AND (target_account IS NULL OR target_account='') AND merchant=?))",
+                new String[]{String.valueOf(cutoffMs), accountName, accountName, accountName},
                 null, null, null)) {
             while (cursor.moveToNext()) {
                 String type = cursor.getString(0);
@@ -1867,6 +2130,14 @@ final class TransactionStore extends SQLiteOpenHelper {
         SQLiteDatabase db = getWritableDatabase();
         db.beginTransaction();
         try {
+            try (Cursor c = db.query("gold_trades", new String[]{"tx_id"}, "holding_id=?",
+                    new String[]{String.valueOf(id)}, null, null, null)) {
+                while (c.moveToNext()) {
+                    long sellTxId = c.getLong(0);
+                    db.delete("transactions", "notification_key=?",
+                            new String[]{GOLD_PROFIT_KEY_PREFIX + sellTxId});
+                }
+            }
             db.delete("gold_lots", "holding_id=?", new String[]{String.valueOf(id)});
             db.delete("gold_trades", "holding_id=?", new String[]{String.valueOf(id)});
             db.delete("investment_holdings", "id=?", new String[]{String.valueOf(id)});
@@ -1922,6 +2193,11 @@ final class TransactionStore extends SQLiteOpenHelper {
      */
     boolean recordGoldTrade(long id, boolean isBuy, double grams, double unitPrice,
                             boolean syncZheshangBank, double actualBankAmountYuan) {
+        return recordGoldTrade(id, isBuy, grams, unitPrice, syncZheshangBank, actualBankAmountYuan, 0L);
+    }
+
+    boolean recordGoldTrade(long id, boolean isBuy, double grams, double unitPrice,
+                            boolean syncZheshangBank, double actualBankAmountYuan, long preferredLotId) {
         if (id <= 0 || grams <= 0 || unitPrice < 0) {
             return false;
         }
@@ -1938,24 +2214,29 @@ final class TransactionStore extends SQLiteOpenHelper {
             double newQuantity;
             double newAvgCost;
             long zheshangDeltaCents = 0L;
+            long now = System.currentTimeMillis();
             if ("gold".equals(holding.assetType)) {
                 boolean[] ok = new boolean[]{true};
                 List<GoldLot> openLots = computeOpenGoldLots(db, id, ok);
                 if (!ok[0]) {
                     return false;
                 }
-                long now = System.currentTimeMillis();
                 if (isBuy) {
                     openLots.add(new GoldLot(grams, unitPrice, now, "手动买入"));
                     zheshangDeltaCents = -Math.round(grams * unitPrice * 100.0);
                 } else {
-                    if (!deductGoldLotsLowestFirst(openLots, grams)) {
+                    GoldDeductionResult ded = deductGoldLots(openLots, grams, preferredLotId);
+                    if (!ded.ok) {
                         return false;
                     }
-                    if (actualBankAmountYuan > 0) {
-                        zheshangDeltaCents = Math.round(actualBankAmountYuan * 100.0);
-                    } else {
-                        zheshangDeltaCents = Math.round(grams * unitPrice * 100.0);
+                    long sellCents = actualBankAmountYuan > 0
+                            ? Math.round(actualBankAmountYuan * 100.0)
+                            : Math.round(grams * unitPrice * 100.0);
+                    zheshangDeltaCents = sellCents;
+                    long realizedProfitCents = sellCents - ded.matchedCostCents;
+                    if (realizedProfitCents != 0L) {
+                        insertManualGoldProfitTransaction(db, holding, grams, sellCents,
+                                ded.matchedCostCents, realizedProfitCents, ded.matchedDesc, now);
                     }
                 }
                 double[] summary = summarizeGoldLots(openLots);
@@ -1987,7 +2268,7 @@ final class TransactionStore extends SQLiteOpenHelper {
                 ContentValues values = new ContentValues();
                 values.put("quantity", newQuantity);
                 values.put("avg_cost", newAvgCost);
-                values.put("updated_at", System.currentTimeMillis());
+                values.put("updated_at", now);
                 db.update("investment_holdings", values, "id=?", new String[]{String.valueOf(id)});
             }
 
@@ -2008,16 +2289,25 @@ final class TransactionStore extends SQLiteOpenHelper {
                                               double explicitGrams, String sourceApp, String rawText,
                                               String notificationKey, long occurredAt, String dedupeKey) {
         return applyGoldTradeTransaction(0L, bankAccount, isBuy, amountCents, explicitGrams,
-                sourceApp, rawText, notificationKey, occurredAt, dedupeKey);
+                sourceApp, rawText, notificationKey, occurredAt, dedupeKey, false, 0L);
     }
 
-    /**
-     * 原子黄金交易入口（单事务提交：防重检查 -> 写转账账单 -> 更新银行余额 -> 写 gold_trades -> 按序重放持仓 -> 同步交易池市值）。
-     * 全程严格不做 0.996 / 手续费二次扣减，直接按实际到账/实付金额统计。
-     */
     GoldTradeResult applyGoldTradeTransaction(long targetHoldingId, String bankAccount, boolean isBuy, long amountCents,
                                               double explicitGrams, String sourceApp, String rawText,
                                               String notificationKey, long occurredAt, String dedupeKey) {
+        return applyGoldTradeTransaction(targetHoldingId, bankAccount, isBuy, amountCents, explicitGrams,
+                sourceApp, rawText, notificationKey, occurredAt, dedupeKey, false, 0L);
+    }
+
+    /**
+     * 原子黄金交易入口（单事务提交：防重检查 -> 写转账账单 -> 更新银行余额 -> 写 gold_trades -> 按序重放持仓并计算平仓收益 -> 同步交易池市值）。
+     * - 买金仅作为「银行卡 → 黄金交易池」资产转移（不计入支出）；
+     * - 卖金匹配买入单笔核算成本与利润，将实际平仓盈亏同步计入「黄金收益」收入。
+     */
+    GoldTradeResult applyGoldTradeTransaction(long targetHoldingId, String bankAccount, boolean isBuy, long amountCents,
+                                              double explicitGrams, String sourceApp, String rawText,
+                                              String notificationKey, long occurredAt, String dedupeKey,
+                                              boolean strictImplicitGold, long preferredLotId) {
         if (amountCents <= 0) {
             return GoldTradeResult.error("金额无效");
         }
@@ -2036,7 +2326,6 @@ final class TransactionStore extends SQLiteOpenHelper {
         SQLiteDatabase db = getWritableDatabase();
         db.beginTransaction();
         try {
-            // 1. 选取黄金持仓（优先校验传入的目标持仓 ID，未传则选默认浙商黄金 SKU）
             InvestmentHolding gold;
             if (targetHoldingId > 0) {
                 gold = investmentById(db, targetHoldingId);
@@ -2050,7 +2339,6 @@ final class TransactionStore extends SQLiteOpenHelper {
                 }
             }
 
-            // 2. 幂等/跨源一对一防重检查（必须先于写入，校验持仓与克重一致性）
             long existingTxId = findDuplicateGoldTradeTxId(db, cleanDedupe, notificationKey, effectiveSource,
                     direction, amountCents, eventTime, gold.id, explicitGrams);
             if (existingTxId > 0) {
@@ -2064,10 +2352,8 @@ final class TransactionStore extends SQLiteOpenHelper {
                 return GoldTradeResult.dup(existingTxId, existingGrams);
             }
 
-            // 3. 确保该持仓有成本/克重基线（在首次写入 gold_trades 前固化，供后续删除/编辑按序重放）
             ensureGoldBaseline(db, gold);
 
-            // 4. 解析克重（优先显式克重，其次用可信行情/成本价校验整克推断）
             double amountYuan = amountCents / 100.0;
             double grams;
             if (explicitGrams > 0) {
@@ -2079,18 +2365,28 @@ final class TransactionStore extends SQLiteOpenHelper {
                 }
                 double rawGrams = amountYuan / refPrice;
                 long rounded = Math.round(rawGrams);
-                if (rounded < 1 || Math.abs(rawGrams - rounded) > 0.35) {
-                    return GoldTradeResult.error("金额与整克金价偏差过大，请手动确认");
+                if (strictImplicitGold) {
+                    // 无黄金关键词的浙商银行隐式推算收紧容差，避免误劫持普通大额收支
+                    double tol = Math.max(0.06, rounded * 0.03);
+                    if (rounded < 1 || Math.abs(rawGrams - rounded) > tol) {
+                        return GoldTradeResult.error("金额与整克金价偏差过大，请手动确认");
+                    }
+                    grams = (double) rounded;
+                } else {
+                    if (rounded >= 1 && Math.abs(rawGrams - rounded) <= 0.12) {
+                        grams = (double) rounded;
+                    } else if (rawGrams >= 0.01 && rawGrams <= 1000.0) {
+                        grams = Math.round(rawGrams * 10000.0) / 10000.0;
+                    } else {
+                        return GoldTradeResult.error("金额与当前金价换算克重异常，请手动确认");
+                    }
                 }
-                grams = (double) rounded;
             }
 
-            // 5. 卖出防超卖静默截断
             if (!isBuy && grams > gold.quantity + 0.0001) {
                 return GoldTradeResult.error("当前黄金持仓不足 " + formatGrams(grams) + "，请先核对持仓");
             }
 
-            // 6. 写入已确认内部转账账单（银行卡 <-> 黄金交易池），避免污染日常收支
             Transaction tx = new Transaction();
             tx.type = "transfer";
             tx.amountCents = amountCents;
@@ -2124,13 +2420,11 @@ final class TransactionStore extends SQLiteOpenHelper {
                 return GoldTradeResult.error("存在同通知键的非黄金账单，请手动核对持仓");
             }
 
-            // 7. 仅更新现金腿（银行卡余额），交易池余额随后统一按 克重 × 实时金价 重算
             ensureAssetAccountExists(db, bank, ZHESHANG_BANK_ACCOUNT.equals(bank) ? 18 : 25);
             long bankDelta = isBuy ? -amountCents : amountCents;
             db.execSQL("UPDATE accounts SET balance_cents = balance_cents + ? WHERE name = ?",
                     new Object[]{bankDelta, bank});
 
-            // 8. 持久化 gold_trades 事件（含交易前均价基线 prev_avg_cost 与一对一来源列表 matched_sources）
             ContentValues gt = new ContentValues();
             gt.put("tx_id", txId);
             gt.put("holding_id", gold.id);
@@ -2143,21 +2437,121 @@ final class TransactionStore extends SQLiteOpenHelper {
             gt.put("dedupe_key", cleanDedupe);
             gt.put("source_app", effectiveSource);
             gt.put("matched_sources", "|" + effectiveSource + "|");
+            gt.put("preferred_lot_id", Math.max(0L, preferredLotId));
             gt.put("created_at", now);
             long gtId = db.insertWithOnConflict("gold_trades", null, gt, SQLiteDatabase.CONFLICT_IGNORE);
             if (gtId <= 0) {
                 return GoldTradeResult.error("黄金交易幂等键冲突，已回滚本次写入");
             }
 
-            // 9. 按基线与事件顺序重放持仓并同步黄金交易池余额 = 克重 × 实时金价
             if (!replayGoldHolding(db, gold.id)) {
                 return GoldTradeResult.error("持仓克重不足，已回滚本次交易");
             }
+
+            long matchedCostCents = 0L;
+            long realizedProfitCents = 0L;
+            String matchedDesc = "";
+            if (!isBuy) {
+                try (Cursor c = db.query("gold_trades",
+                        new String[]{"matched_cost_cents", "realized_profit_cents", "matched_lot_desc"},
+                        "tx_id=?", new String[]{String.valueOf(txId)}, null, null, null, "1")) {
+                    if (c.moveToFirst()) {
+                        matchedCostCents = c.getLong(0);
+                        realizedProfitCents = c.getLong(1);
+                        matchedDesc = c.getString(2);
+                    }
+                }
+            }
             db.setTransactionSuccessful();
-            return GoldTradeResult.ok(txId, grams);
+            return GoldTradeResult.ok(txId, grams, matchedCostCents, realizedProfitCents, matchedDesc);
         } finally {
             db.endTransaction();
         }
+    }
+
+    /**
+     * 将已有的普通银行支出/收入账单原子转换为买金/卖金交易（买金不计支出，卖金匹配持仓并统计收益入收入）。
+     */
+    GoldTradeResult convertTransactionToGoldTrade(long txId, boolean isBuy, double explicitGrams, long preferredLotId) {
+        if (txId <= 0) {
+            return GoldTradeResult.error("无效账单");
+        }
+        SQLiteDatabase db = getWritableDatabase();
+        db.beginTransaction();
+        try {
+            Transaction old = transactionById(db, txId);
+            if (old == null || old.confirmStatus == Transaction.CONFIRM_IGNORED
+                    || "transfer".equals(old.type) || "adjustment".equals(old.type)
+                    || isGoldProfitTransaction(old) || old.amountCents <= 0) {
+                return GoldTradeResult.error("该账单不支持转换为黄金交易");
+            }
+            String bank = (old.accountName != null && !old.accountName.trim().isEmpty()
+                    && !"未确认账户".equals(old.accountName) && !isDerivedInvestmentAccount(old.accountName))
+                    ? old.accountName.trim() : ZHESHANG_BANK_ACCOUNT;
+            String raw = (old.rawText != null && !old.rawText.trim().isEmpty()) ? old.rawText : old.note;
+            String source = (old.sourceApp != null && !old.sourceApp.trim().isEmpty()) ? old.sourceApp : bank;
+            String oldKey = old.notificationKey;
+            long occurredAt = old.occurredAt;
+            long amountCents = old.amountCents;
+
+            applyTransactionToAccount(db, old, -1);
+            db.delete("transactions", "id=?", new String[]{String.valueOf(txId)});
+
+            GoldTradeResult res = applyGoldTradeTransaction(0L, bank, isBuy, amountCents, explicitGrams,
+                    source, raw, oldKey, occurredAt, "", false, preferredLotId);
+            if (!res.success) {
+                return res;
+            }
+            if (res.transactionId > 0 && res.transactionId != txId) {
+                ContentValues logUpdate = new ContentValues();
+                logUpdate.put("tx_id", res.transactionId);
+                db.update("auto_record_logs", logUpdate, "tx_id=?", new String[]{String.valueOf(txId)});
+            }
+            db.setTransactionSuccessful();
+            return res;
+        } finally {
+            db.endTransaction();
+        }
+    }
+
+    GoldSellPreview previewGoldSell(long holdingId, double grams, long sellAmountCents, long preferredLotId) {
+        GoldSellPreview preview = new GoldSellPreview();
+        if (holdingId <= 0 || grams <= 0 || sellAmountCents <= 0) {
+            preview.errorMessage = "请输入有效克重与回款金额";
+            return preview;
+        }
+        boolean[] ok = new boolean[]{true};
+        List<GoldLot> openLots = computeOpenGoldLots(getReadableDatabase(), holdingId, ok);
+        if (!ok[0]) {
+            preview.errorMessage = "当前持仓状态异常";
+            return preview;
+        }
+        GoldDeductionResult ded = deductGoldLots(openLots, grams, preferredLotId);
+        if (!ded.ok) {
+            preview.errorMessage = "持仓克重不足 " + formatGrams(grams);
+            return preview;
+        }
+        preview.ok = true;
+        preview.matchedCostCents = ded.matchedCostCents;
+        preview.realizedProfitCents = sellAmountCents - ded.matchedCostCents;
+        preview.matchedLotDesc = ded.matchedDesc;
+        return preview;
+    }
+
+    long totalGoldRealizedProfitCents(long holdingId) {
+        long total = 0L;
+        SQLiteDatabase db = getReadableDatabase();
+        try (Cursor c = db.rawQuery(
+                "SELECT COALESCE(SUM(realized_profit_cents), 0) FROM gold_trades WHERE holding_id=? AND direction='sell'",
+                new String[]{String.valueOf(holdingId)})) {
+            if (c.moveToFirst()) total += c.getLong(0);
+        }
+        try (Cursor c = db.rawQuery(
+                "SELECT COALESCE(SUM(amount_cents), 0) FROM transactions WHERE type='income' AND confirm_status<>2 AND notification_key LIKE ?",
+                new String[]{GOLD_PROFIT_KEY_PREFIX + "manual:" + holdingId + ":%"})) {
+            if (c.moveToFirst()) total += c.getLong(0);
+        }
+        return total;
     }
 
     private InvestmentHolding defaultGoldHolding(SQLiteDatabase db) {
@@ -2358,11 +2752,20 @@ final class TransactionStore extends SQLiteOpenHelper {
         return new double[]{qty, totalCost / qty};
     }
 
-    private static boolean deductGoldLotsLowestFirst(List<GoldLot> openLots, double gramsToSell) {
-        if (gramsToSell <= 0.000001) return true;
+    static GoldDeductionResult deductGoldLots(List<GoldLot> openLots, double gramsToSell, long preferredLotId) {
+        GoldDeductionResult res = new GoldDeductionResult();
+        if (gramsToSell <= 0.000001) {
+            res.ok = true;
+            return res;
+        }
         Collections.sort(openLots, new Comparator<GoldLot>() {
             @Override
             public int compare(GoldLot a, GoldLot b) {
+                if (preferredLotId > 0) {
+                    boolean aPref = a.id == preferredLotId;
+                    boolean bPref = b.id == preferredLotId;
+                    if (aPref != bPref) return aPref ? -1 : 1;
+                }
                 int c = Double.compare(a.unitPrice, b.unitPrice);
                 if (c != 0) return c;
                 c = Long.compare(a.boughtAt, b.boughtAt);
@@ -2371,30 +2774,52 @@ final class TransactionStore extends SQLiteOpenHelper {
             }
         });
         double remaining = gramsToSell;
+        double matchedCostYuan = 0.0;
+        StringBuilder desc = new StringBuilder();
+        int descCount = 0;
         for (GoldLot lot : openLots) {
             if (remaining <= 0.000001) break;
             if (lot.grams <= 0.000001) continue;
+            double take;
             if (lot.grams > remaining + 0.000001) {
+                take = remaining;
                 lot.grams -= remaining;
                 remaining = 0.0;
             } else {
+                take = lot.grams;
                 remaining -= lot.grams;
                 lot.grams = 0.0;
             }
+            matchedCostYuan += take * lot.unitPrice;
+            if (descCount < 3) {
+                if (desc.length() > 0) desc.append(" + ");
+                desc.append(formatGrams(take)).append("@").append(String.format(Locale.CHINA, "%.2f", lot.unitPrice));
+            } else if (descCount == 3) {
+                desc.append(" 等");
+            }
+            descCount++;
         }
         for (int i = openLots.size() - 1; i >= 0; i--) {
             if (openLots.get(i).grams <= 0.000001) {
                 openLots.remove(i);
             }
         }
-        return remaining <= 0.0001;
+        res.ok = remaining <= 0.0001;
+        res.matchedCostCents = Math.round(matchedCostYuan * 100.0);
+        res.matchedDesc = desc.toString();
+        return res;
     }
 
     private List<GoldLot> computeOpenGoldLots(SQLiteDatabase db, long holdingId, boolean[] okOut) {
+        return computeOpenGoldLots(db, holdingId, okOut, false);
+    }
+
+    private List<GoldLot> computeOpenGoldLots(SQLiteDatabase db, long holdingId, boolean[] okOut, boolean syncRealizedProfits) {
         ArrayList<GoldLot> openLots = new ArrayList<>();
         if (okOut != null && okOut.length > 0) okOut[0] = true;
         if (holdingId <= 0) return openLots;
 
+        InvestmentHolding holding = syncRealizedProfits ? investmentById(db, holdingId) : null;
         double baseQty = -1;
         double baseAvg = 0;
         long baseTradeId = 0;
@@ -2439,15 +2864,18 @@ final class TransactionStore extends SQLiteOpenHelper {
         }
 
         try (Cursor c = db.query("gold_trades",
-                new String[]{"id", "direction", "grams", "amount_cents", "occurred_at"},
+                new String[]{"id", "tx_id", "direction", "grams", "amount_cents", "occurred_at", "preferred_lot_id"},
                 "holding_id=? AND id>?", new String[]{String.valueOf(holdingId), String.valueOf(baseTradeId)},
                 null, null, "occurred_at ASC, id ASC")) {
             while (c.moveToNext()) {
                 long gtId = c.getLong(0);
-                String dir = c.getString(1);
-                double grams = c.getDouble(2);
-                double yuan = c.getLong(3) / 100.0;
-                long occurredAt = c.getLong(4);
+                long txId = c.getLong(1);
+                String dir = c.getString(2);
+                double grams = c.getDouble(3);
+                long amountCents = c.getLong(4);
+                double yuan = amountCents / 100.0;
+                long occurredAt = c.getLong(5);
+                long prefLotId = c.getLong(6);
                 if (grams <= 0.000001) continue;
                 if ("buy".equals(dir)) {
                     GoldLot lot = new GoldLot(grams, yuan / grams, occurredAt, "买入");
@@ -2455,9 +2883,20 @@ final class TransactionStore extends SQLiteOpenHelper {
                     lot.holdingId = holdingId;
                     openLots.add(lot);
                 } else {
-                    if (!deductGoldLotsLowestFirst(openLots, grams)) {
+                    GoldDeductionResult ded = deductGoldLots(openLots, grams, prefLotId);
+                    if (!ded.ok) {
                         if (okOut != null && okOut.length > 0) okOut[0] = false;
                         return new ArrayList<>();
+                    }
+                    if (syncRealizedProfits) {
+                        long profitCents = amountCents - ded.matchedCostCents;
+                        ContentValues pv = new ContentValues();
+                        pv.put("matched_cost_cents", ded.matchedCostCents);
+                        pv.put("realized_profit_cents", profitCents);
+                        pv.put("matched_lot_desc", ded.matchedDesc);
+                        db.update("gold_trades", pv, "id=?", new String[]{String.valueOf(gtId)});
+                        syncGoldProfitTransaction(db, holding, txId, grams, amountCents,
+                                ded.matchedCostCents, profitCents, ded.matchedDesc, occurredAt);
                     }
                 }
             }
@@ -2474,10 +2913,101 @@ final class TransactionStore extends SQLiteOpenHelper {
         return openLots;
     }
 
+    private void syncGoldProfitTransaction(SQLiteDatabase db, InvestmentHolding holding, long sellTxId,
+                                           double grams, long sellAmountCents, long matchedCostCents,
+                                           long realizedProfitCents, String matchedDesc, long occurredAt) {
+        if (sellTxId <= 0) return;
+        String key = GOLD_PROFIT_KEY_PREFIX + sellTxId;
+        if (realizedProfitCents == 0L) {
+            db.delete("transactions", "notification_key=?", new String[]{key});
+            return;
+        }
+        long now = System.currentTimeMillis();
+        long eventTime = occurredAt > 0 ? occurredAt : now;
+        String tag = realizedProfitCents >= 0 ? "卖金收益" : "卖金亏损";
+        String goldName = (holding != null && holding.name != null && !holding.name.isEmpty())
+                ? holding.name : "浙商黄金";
+        String detail = "卖金 " + formatGrams(grams) + " 平仓盈亏（回款 ¥"
+                + PaymentParser.formatMoney(sellAmountCents) + " − 成本 ¥"
+                + PaymentParser.formatMoney(matchedCostCents)
+                + (matchedDesc == null || matchedDesc.isEmpty() ? "" : " · 匹配 " + matchedDesc) + "）";
+
+        long existingId = txIdByNotificationKey(db, key);
+        if (existingId > 0) {
+            ContentValues v = new ContentValues();
+            v.put("type", "income");
+            v.put("amount_cents", realizedProfitCents);
+            v.put("account_name", INVESTMENT_GOLD_ACCOUNT);
+            v.put("category", GOLD_PROFIT_CATEGORY);
+            v.put("confirm_tag", tag);
+            v.put("tags", tag);
+            v.put("merchant", goldName);
+            v.put("note", detail);
+            v.put("occurred_at", eventTime);
+            v.put("confirm_status", Transaction.CONFIRM_CONFIRMED);
+            v.put("updated_at", now);
+            db.update("transactions", v, "id=?", new String[]{String.valueOf(existingId)});
+        } else {
+            Transaction profitTx = new Transaction();
+            profitTx.type = "income";
+            profitTx.amountCents = realizedProfitCents;
+            profitTx.sourceApp = INVESTMENT_GOLD_ACCOUNT;
+            profitTx.accountName = INVESTMENT_GOLD_ACCOUNT;
+            profitTx.targetAccountName = "";
+            profitTx.category = GOLD_PROFIT_CATEGORY;
+            profitTx.confirmTag = tag;
+            profitTx.tags = tag;
+            profitTx.merchant = goldName;
+            profitTx.note = detail;
+            profitTx.rawText = detail;
+            profitTx.notificationKey = key;
+            profitTx.occurredAt = eventTime;
+            profitTx.createdAt = now;
+            profitTx.updatedAt = now;
+            profitTx.confirmStatus = Transaction.CONFIRM_CONFIRMED;
+            profitTx.confirmedAt = now;
+            normalizeTransaction(profitTx);
+            db.insertWithOnConflict("transactions", null, transactionValues(profitTx), SQLiteDatabase.CONFLICT_REPLACE);
+        }
+    }
+
+    private void insertManualGoldProfitTransaction(SQLiteDatabase db, InvestmentHolding holding,
+                                                   double grams, long sellAmountCents, long matchedCostCents,
+                                                   long realizedProfitCents, String matchedDesc, long occurredAt) {
+        if (holding == null || realizedProfitCents == 0L) return;
+        long now = System.currentTimeMillis();
+        long eventTime = occurredAt > 0 ? occurredAt : now;
+        String tag = realizedProfitCents >= 0 ? "卖金收益" : "卖金亏损";
+        String detail = "手动卖金 " + formatGrams(grams) + " 平仓盈亏（回款 ¥"
+                + PaymentParser.formatMoney(sellAmountCents) + " − 成本 ¥"
+                + PaymentParser.formatMoney(matchedCostCents)
+                + (matchedDesc == null || matchedDesc.isEmpty() ? "" : " · 匹配 " + matchedDesc) + "）";
+        Transaction profitTx = new Transaction();
+        profitTx.type = "income";
+        profitTx.amountCents = realizedProfitCents;
+        profitTx.sourceApp = INVESTMENT_GOLD_ACCOUNT;
+        profitTx.accountName = INVESTMENT_GOLD_ACCOUNT;
+        profitTx.targetAccountName = "";
+        profitTx.category = GOLD_PROFIT_CATEGORY;
+        profitTx.confirmTag = tag;
+        profitTx.tags = tag;
+        profitTx.merchant = holding.name == null || holding.name.isEmpty() ? "浙商黄金" : holding.name;
+        profitTx.note = detail;
+        profitTx.rawText = detail;
+        profitTx.notificationKey = uniqueKey(GOLD_PROFIT_KEY_PREFIX + "manual:" + holding.id);
+        profitTx.occurredAt = eventTime;
+        profitTx.createdAt = now;
+        profitTx.updatedAt = now;
+        profitTx.confirmStatus = Transaction.CONFIRM_CONFIRMED;
+        profitTx.confirmedAt = now;
+        normalizeTransaction(profitTx);
+        db.insertWithOnConflict("transactions", null, transactionValues(profitTx), SQLiteDatabase.CONFLICT_IGNORE);
+    }
+
     private boolean replayGoldHolding(SQLiteDatabase db, long holdingId) {
         if (holdingId <= 0) return true;
         boolean[] ok = new boolean[]{true};
-        List<GoldLot> openLots = computeOpenGoldLots(db, holdingId, ok);
+        List<GoldLot> openLots = computeOpenGoldLots(db, holdingId, ok, true);
         if (!ok[0]) {
             return false;
         }
@@ -2489,6 +3019,21 @@ final class TransactionStore extends SQLiteOpenHelper {
         db.update("investment_holdings", hv, "id=?", new String[]{String.valueOf(holdingId)});
         syncInvestmentAccountBalances(db);
         return true;
+    }
+
+    private boolean isPreRebaseGoldTrade(SQLiteDatabase db, long txId) {
+        if (txId <= 0) return false;
+        try (Cursor c = db.query("gold_trades", new String[]{"id", "holding_id"}, "tx_id=?",
+                new String[]{String.valueOf(txId)}, null, null, null, "1")) {
+            if (!c.moveToFirst()) return false;
+            long gtId = c.getLong(0);
+            long holdingId = c.getLong(1);
+            return gtId <= holdingBaseTradeId(db, holdingId);
+        }
+    }
+
+    boolean isPreRebaseGoldTrade(long txId) {
+        return isPreRebaseGoldTrade(getReadableDatabase(), txId);
     }
 
     private long txIdByNotificationKey(SQLiteDatabase db, String notificationKey) {
@@ -2539,8 +3084,9 @@ final class TransactionStore extends SQLiteOpenHelper {
         double prevAvgCost = 0;
         String dedupeKey = "";
         String matchedSources = "";
+        long preferredLotId = 0L;
         try (Cursor c = db.query("gold_trades",
-                new String[]{"id", "holding_id", "direction", "grams", "prev_avg_cost", "dedupe_key", "matched_sources"},
+                new String[]{"id", "holding_id", "direction", "grams", "prev_avg_cost", "dedupe_key", "matched_sources", "preferred_lot_id"},
                 "tx_id=?", new String[]{String.valueOf(txId)}, null, null, null, "1")) {
             if (!c.moveToFirst()) return true;
             gtId = c.getLong(0);
@@ -2550,7 +3096,9 @@ final class TransactionStore extends SQLiteOpenHelper {
             prevAvgCost = c.getDouble(4);
             dedupeKey = c.getString(5);
             matchedSources = c.getString(6);
+            preferredLotId = c.getLong(7);
         }
+        db.delete("transactions", "notification_key=?", new String[]{GOLD_PROFIT_KEY_PREFIX + txId});
         InvestmentHolding holding = investmentById(db, holdingId);
         if (holding == null) {
             db.delete("gold_trades", "tx_id=?", new String[]{String.valueOf(txId)});
@@ -2559,12 +3107,14 @@ final class TransactionStore extends SQLiteOpenHelper {
         }
         long baseTradeId = holdingBaseTradeId(db, holdingId);
         if (snapshotTarget != null && gtId > baseTradeId) {
+            snapshotTarget.goldTradeId = gtId;
             snapshotTarget.goldHoldingId = holdingId;
             snapshotTarget.goldDirection = direction;
             snapshotTarget.goldGrams = grams;
             snapshotTarget.goldPrevAvgCost = prevAvgCost;
             snapshotTarget.goldDedupeKey = dedupeKey == null ? "" : dedupeKey;
             snapshotTarget.goldMatchedSources = matchedSources == null ? "" : matchedSources;
+            snapshotTarget.goldPreferredLotId = preferredLotId;
         }
         db.delete("gold_trades", "tx_id=?", new String[]{String.valueOf(txId)});
         return replayGoldHolding(db, holdingId);
@@ -2576,6 +3126,9 @@ final class TransactionStore extends SQLiteOpenHelper {
         long now = System.currentTimeMillis();
         String src = tx.sourceApp == null ? "" : tx.sourceApp;
         ContentValues gt = new ContentValues();
+        if (tx.goldTradeId > 0) {
+            gt.put("id", tx.goldTradeId);
+        }
         gt.put("tx_id", tx.id);
         gt.put("holding_id", holding.id);
         gt.put("direction", tx.goldDirection);
@@ -2591,8 +3144,13 @@ final class TransactionStore extends SQLiteOpenHelper {
         String matched = (tx.goldMatchedSources != null && tx.goldMatchedSources.length() > 0)
                 ? tx.goldMatchedSources : ("|" + src + "|");
         gt.put("matched_sources", matched);
+        gt.put("preferred_lot_id", Math.max(0L, tx.goldPreferredLotId));
         gt.put("created_at", now);
         long inserted = db.insertWithOnConflict("gold_trades", null, gt, SQLiteDatabase.CONFLICT_IGNORE);
+        if (inserted <= 0 && tx.goldTradeId > 0) {
+            gt.remove("id");
+            inserted = db.insertWithOnConflict("gold_trades", null, gt, SQLiteDatabase.CONFLICT_IGNORE);
+        }
         if (inserted <= 0) {
             return false;
         }
@@ -2977,7 +3535,10 @@ final class TransactionStore extends SQLiteOpenHelper {
         boolean changed = false;
         String incomingMerchant = incoming.merchant == null ? "" : incoming.merchant.trim();
         String matchMerchant = match.merchant == null ? "" : match.merchant.trim();
-        if (incomingMerchant.length() > matchMerchant.length()) {
+        boolean incomingExplicit = SmartPurposePredictor.hasExplicitMerchant(incomingMerchant, incoming.sourceApp);
+        boolean matchExplicit = SmartPurposePredictor.hasExplicitMerchant(matchMerchant, match.sourceApp);
+        if ((incomingExplicit && !matchExplicit)
+                || (incomingExplicit == matchExplicit && incomingMerchant.length() > matchMerchant.length())) {
             values.put("merchant", incomingMerchant);
             changed = true;
         }
@@ -3255,8 +3816,8 @@ final class TransactionStore extends SQLiteOpenHelper {
         SpendingInsight insight = new SpendingInsight();
         insight.elapsedDays = dayOfMonth;
         insight.totalDaysInMonth = totalDays;
-        insight.thisMonthExpenseCents = sumBetween("expense", curRange[0], curRange[1]);
-        insight.lastMonthSamePeriodExpenseCents = sumBetween("expense", prevStartMs, prevSamePeriodEndMs);
+        insight.thisMonthExpenseCents = Math.max(0L, netExpenseBetween(curRange[0], curRange[1]));
+        insight.lastMonthSamePeriodExpenseCents = Math.max(0L, netExpenseBetween(prevStartMs, prevSamePeriodEndMs));
         insight.dailyAvgCents = insight.thisMonthExpenseCents / dayOfMonth;
         insight.projectedMonthEndCents = Math.round(insight.thisMonthExpenseCents * (double) totalDays / dayOfMonth);
 
@@ -3266,6 +3827,7 @@ final class TransactionStore extends SQLiteOpenHelper {
         Map<String, Long> byCat = expenseByCategoryBetween(curRange[0], curRange[1]);
         int catLimit = 0;
         for (Map.Entry<String, Long> entry : byCat.entrySet()) {
+            if (entry.getValue() == null || entry.getValue() <= 0) continue;
             insight.topCategories.add(entry);
             if (++catLimit >= 3) break;
         }
@@ -3273,15 +3835,17 @@ final class TransactionStore extends SQLiteOpenHelper {
         Map<String, MerchantStat> merchantMap = new LinkedHashMap<>();
         int count = 0;
         try (Cursor c = getReadableDatabase().query(
-                "transactions", new String[]{"merchant", "source_app", "amount_cents"},
-                "type='expense' AND occurred_at>=? AND occurred_at<? AND confirm_status<>2",
+                "transactions", new String[]{"type", "merchant", "source_app", "amount_cents"},
+                "type IN ('expense','refund') AND occurred_at>=? AND occurred_at<? AND confirm_status<>2",
                 new String[]{String.valueOf(curRange[0]), String.valueOf(curRange[1])},
                 null, null, "occurred_at DESC")) {
             while (c.moveToNext()) {
-                count++;
-                String m = c.getString(0);
-                String src = c.getString(1);
-                long amt = c.getLong(2);
+                String txType = c.getString(0);
+                boolean isRefund = "refund".equals(txType);
+                if (!isRefund) count++;
+                String m = c.getString(1);
+                String src = c.getString(2);
+                long amt = c.getLong(3);
                 if (!SmartPurposePredictor.hasExplicitMerchant(m, src)) continue;
                 String label = m.trim();
                 MerchantStat stat = merchantMap.get(label);
@@ -3290,12 +3854,19 @@ final class TransactionStore extends SQLiteOpenHelper {
                     stat.name = label;
                     merchantMap.put(label, stat);
                 }
-                stat.count++;
-                stat.totalCents += amt;
+                if (isRefund) {
+                    stat.totalCents -= amt;
+                } else {
+                    stat.count++;
+                    stat.totalCents += amt;
+                }
             }
         }
         insight.txCount = count;
-        List<MerchantStat> merchants = new ArrayList<>(merchantMap.values());
+        List<MerchantStat> merchants = new ArrayList<>();
+        for (MerchantStat st : merchantMap.values()) {
+            if (st.totalCents > 0) merchants.add(st);
+        }
         Collections.sort(merchants, new Comparator<MerchantStat>() {
             @Override
             public int compare(MerchantStat a, MerchantStat b) {
@@ -3329,11 +3900,14 @@ final class TransactionStore extends SQLiteOpenHelper {
         SQLiteDatabase db = getReadableDatabase();
         Budget budget = findCurrentBudget(db, total ? TOTAL_BUDGET_CATEGORY : cleanCategory,
                 now, total);
-        long spent = total
-                ? sumBetween("expense", range[0], range[1])
+        long rawSpent = total
+                ? netExpenseBetween(range[0], range[1])
                 : categoryExpenseBetween(cleanCategory, range[0], range[1]);
+        long spent = Math.max(0L, rawSpent);
         BudgetProgress progress = new BudgetProgress();
         progress.budgetCents = budget == null ? 0 : budget.amountCents;
+        progress.alertThreshold = (budget != null && budget.alertThreshold > 0 && budget.alertThreshold <= 100)
+                ? budget.alertThreshold : 80;
         progress.spentCents = spent;
         progress.remainingCents = progress.budgetCents - spent;
         if (progress.budgetCents <= 0) {
@@ -3480,10 +4054,18 @@ final class TransactionStore extends SQLiteOpenHelper {
     }
 
     private Budget findCurrentBudget(SQLiteDatabase db, String category, long nowMillis, boolean total) {
-        String where = "period='month' AND start_at<=? AND end_at>? AND "
-                + (total ? "(category IS NULL OR category='' OR category=?)" : "category=?");
-        String[] args = new String[]{String.valueOf(nowMillis), String.valueOf(nowMillis), category};
-        try (Cursor cursor = db.query("budgets", null, where, args, null, null, "start_at DESC", "1")) {
+        String catCond = total ? "(category IS NULL OR category='' OR category=?)" : "category=?";
+        String whereCur = "period='month' AND start_at<=? AND end_at>? AND " + catCond;
+        String[] argsCur = new String[]{String.valueOf(nowMillis), String.valueOf(nowMillis), category};
+        Budget found = queryOneBudget(db, whereCur, argsCur);
+        if (found != null) return found;
+        // 跨月自动沿用最近一次设置的月度预算，直到用户主动修改或删除
+        String whereLatest = "period='month' AND " + catCond;
+        return queryOneBudget(db, whereLatest, new String[]{category});
+    }
+
+    private Budget queryOneBudget(SQLiteDatabase db, String where, String[] args) {
+        try (Cursor cursor = db.query("budgets", null, where, args, null, null, "start_at DESC, id DESC", "1")) {
             if (cursor.moveToFirst()) {
                 Budget budget = new Budget();
                 budget.id = cursor.getLong(cursor.getColumnIndexOrThrow("id"));
@@ -3568,6 +4150,7 @@ final class TransactionStore extends SQLiteOpenHelper {
         long dailyAllowanceCents;
         int daysLeft;
         int percent;
+        int alertThreshold = 80;
         boolean overBudget;
     }
 
@@ -3829,6 +4412,10 @@ final class TransactionStore extends SQLiteOpenHelper {
             return right;
         }
         return left + " " + right;
+    }
+
+    private static String safeStr(String value) {
+        return value == null ? "" : value;
     }
 
     private static boolean containsAny(String text, String... values) {

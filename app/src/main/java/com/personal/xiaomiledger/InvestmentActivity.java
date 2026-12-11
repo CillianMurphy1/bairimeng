@@ -10,14 +10,19 @@ import android.text.InputType;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
+import android.widget.AdapterView;
+import android.widget.ArrayAdapter;
 import android.widget.Button;
 import android.widget.CheckBox;
 import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
+import android.widget.Spinner;
 import android.widget.Switch;
 import android.widget.TextView;
 import android.widget.Toast;
+import android.text.Editable;
+import android.text.TextWatcher;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Date;
@@ -133,22 +138,28 @@ public class InvestmentActivity extends Activity {
         hero.addView(topRow);
         hero.addView(Ui.spacer(this, 8));
 
-        hero.addView(Ui.text(this, "¥ " + PaymentParser.formatMoney(totalVal), 32, Color.WHITE, Typeface.BOLD));
+        boolean fundHidden = PrefsManager.isAccountBalanceHidden(this, TransactionStore.INVESTMENT_FUND_ACCOUNT);
+        boolean goldHidden = PrefsManager.isAccountBalanceHidden(this, TransactionStore.INVESTMENT_GOLD_ACCOUNT);
+        boolean anyHidden = fundHidden || goldHidden;
+
+        hero.addView(Ui.text(this, anyHidden ? "****" : ("¥ " + PaymentParser.formatMoney(totalVal)),
+                32, Color.WHITE, Typeface.BOLD));
         hero.addView(Ui.spacer(this, 6));
 
         String profitSign = totalProfit >= 0 ? "+" : "-";
-        TextView profitTv = Ui.text(this,
-                "持仓浮动盈亏 " + profitSign + "¥" + PaymentParser.formatMoney(Math.abs(totalProfit)),
-                13, Color.argb(235, 255, 255, 255), Typeface.BOLD);
+        String profitLine = anyHidden
+                ? "持仓浮动盈亏 ****"
+                : ("持仓浮动盈亏 " + profitSign + "¥" + PaymentParser.formatMoney(Math.abs(totalProfit)));
+        TextView profitTv = Ui.text(this, profitLine, 13, Color.argb(235, 255, 255, 255), Typeface.BOLD);
         hero.addView(profitTv);
         hero.addView(Ui.spacer(this, 14));
 
         LinearLayout split = Ui.row(this);
-        split.addView(heroMetric("京东基金", "¥ " + PaymentParser.formatMoney(fundVal)));
+        split.addView(heroMetric("京东基金", fundHidden ? "****" : ("¥ " + PaymentParser.formatMoney(fundVal))));
         View div = new View(this);
         div.setBackgroundColor(Color.argb(55, 255, 255, 255));
         split.addView(div, new LinearLayout.LayoutParams(Ui.dp(this, 1), Ui.dp(this, 26)));
-        split.addView(heroMetric("黄金交易池", "¥ " + PaymentParser.formatMoney(goldVal)));
+        split.addView(heroMetric("黄金交易池", goldHidden ? "****" : ("¥ " + PaymentParser.formatMoney(goldVal))));
         hero.addView(split);
 
         long lastSync = InvestmentQuoteClient.getLastSyncTime(this);
@@ -205,27 +216,32 @@ public class InvestmentActivity extends Activity {
             card.addView(titleRow);
             card.addView(Ui.spacer(this, 8));
 
+            boolean goldHidden = PrefsManager.isAccountBalanceHidden(this, TransactionStore.INVESTMENT_GOLD_ACCOUNT);
             long poolVal = g.grossValueCents();
             long profit = g.profitCents();
             double pct = g.profitPct();
             int profitColor = profit >= 0 ? Ui.WARNING : Ui.SUCCESS; // 中国金融习惯：红涨绿跌
 
             LinearLayout metrics = Ui.row(this);
-            metrics.addView(miniStat("交易池克重", String.format(Locale.CHINA, "%.4fg", g.quantity), Ui.INK));
+            metrics.addView(miniStat("交易池克重", goldHidden ? "****" : String.format(Locale.CHINA, "%.4fg", g.quantity), Ui.INK));
             metrics.addView(miniStat("单笔均价", String.format(Locale.CHINA, "%.2f", g.avgCost), Ui.INK));
-            metrics.addView(miniStat("交易池市值", "¥" + PaymentParser.formatMoney(poolVal), Ui.INK));
+            metrics.addView(miniStat("交易池市值", goldHidden ? "****" : ("¥" + PaymentParser.formatMoney(poolVal)), Ui.INK));
             metrics.addView(miniStat("浮动盈亏",
-                    String.format(Locale.CHINA, "%s%.2f\n(%s%.2f%%)",
+                    goldHidden ? "****" : String.format(Locale.CHINA, "%s%.2f\n(%s%.2f%%)",
                             profit >= 0 ? "+" : "-", Math.abs(profit) / 100.0,
                             pct >= 0 ? "+" : "", pct),
-                    profitColor));
+                    goldHidden ? Ui.INK : profitColor));
             card.addView(metrics);
             card.addView(Ui.spacer(this, 6));
 
             List<TransactionStore.GoldLot> openLots = store.openGoldLots(g.id);
+            long realizedProfit = store.totalGoldRealizedProfitCents(g.id);
+            String realizedStr = goldHidden
+                    ? "****"
+                    : ((realizedProfit >= 0 ? "+" : "-") + "¥" + PaymentParser.formatMoney(Math.abs(realizedProfit)));
             String feeInfo = String.format(Locale.CHINA,
-                    "买卖联动「浙商银行」· 卖出按最低价单笔核销重算均价 · 日期 %s",
-                    g.priceDate == null ? "-" : g.priceDate);
+                    "买金不计支出（浙商→交易池）· 卖金匹配买入单笔核算收益计入收入 · 已落袋 %s · 日期 %s",
+                    realizedStr, g.priceDate == null ? "-" : g.priceDate);
             card.addView(Ui.text(this, feeInfo, 11, Ui.MUTED, Typeface.NORMAL));
             card.addView(Ui.spacer(this, 8));
 
@@ -301,13 +317,14 @@ public class InvestmentActivity extends Activity {
         card.addView(titleRow);
         card.addView(Ui.spacer(this, 8));
 
+        boolean yuebaoHidden = PrefsManager.isAccountBalanceHidden(this, TransactionStore.ALIPAY_BALANCE_ACCOUNT);
         LinearLayout metrics = Ui.row(this);
-        metrics.addView(miniStat("余额宝本金", "¥" + PaymentParser.formatMoney(principalCents), Ui.INK));
+        metrics.addView(miniStat("余额宝本金", yuebaoHidden ? "****" : ("¥" + PaymentParser.formatMoney(principalCents)), Ui.INK));
         metrics.addView(miniStat("每万份收益",
                 yuebao.lastPrice > 0 ? String.format(Locale.CHINA, "%.4f元", yuebao.lastPrice) : "待同步",
                 Ui.INK));
-        metrics.addView(miniStat("预估日收益", "+¥" + PaymentParser.formatMoney(estDailyCents), Ui.WARNING));
-        metrics.addView(miniStat("已自动结算", "+¥" + PaymentParser.formatMoney(cumulativeCents), Ui.SUCCESS));
+        metrics.addView(miniStat("预估日收益", yuebaoHidden ? "****" : ("+¥" + PaymentParser.formatMoney(estDailyCents)), Ui.WARNING));
+        metrics.addView(miniStat("已自动结算", yuebaoHidden ? "****" : ("+¥" + PaymentParser.formatMoney(cumulativeCents)), Ui.SUCCESS));
         card.addView(metrics);
         card.addView(Ui.spacer(this, 6));
 
@@ -434,25 +451,28 @@ public class InvestmentActivity extends Activity {
             left.addView(nameTv);
             left.addView(Ui.spacer(this, 4));
 
+            boolean fundHidden = PrefsManager.isAccountBalanceHidden(this, TransactionStore.INVESTMENT_FUND_ACCOUNT);
             String dailyStr = String.format(Locale.CHINA, "%s%.2f%%",
                     f.dailyChangePct >= 0 ? "+" : "", f.dailyChangePct);
-            String sub = String.format(Locale.CHINA, "%s · 净值 %.4f (%s) · %.2f份",
-                    f.code, f.lastPrice, dailyStr, f.quantity);
+            String sub = fundHidden
+                    ? String.format(Locale.CHINA, "%s · 净值 %.4f (%s) · ****份", f.code, f.lastPrice, dailyStr)
+                    : String.format(Locale.CHINA, "%s · 净值 %.4f (%s) · %.2f份", f.code, f.lastPrice, dailyStr, f.quantity);
             left.addView(Ui.text(this, sub, 11, Ui.MUTED, Typeface.NORMAL));
             row.addView(left, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
 
             LinearLayout right = new LinearLayout(this);
             right.setOrientation(LinearLayout.VERTICAL);
             right.setGravity(Gravity.END);
-            right.addView(Ui.text(this, "¥ " + PaymentParser.formatMoney(f.grossValueCents()), 15, Ui.INK, Typeface.BOLD));
+            right.addView(Ui.text(this, fundHidden ? "****" : ("¥ " + PaymentParser.formatMoney(f.grossValueCents())),
+                    15, Ui.INK, Typeface.BOLD));
             right.addView(Ui.spacer(this, 3));
             long profit = f.profitCents();
             double pct = f.profitPct();
             int pColor = profit >= 0 ? Ui.WARNING : Ui.SUCCESS;
-            String pText = String.format(Locale.CHINA, "%s%.2f (%s%.2f%%)",
+            String pText = fundHidden ? "****" : String.format(Locale.CHINA, "%s%.2f (%s%.2f%%)",
                     profit >= 0 ? "+" : "-", Math.abs(profit) / 100.0,
                     pct >= 0 ? "+" : "", pct);
-            right.addView(Ui.text(this, pText, 11, pColor, Typeface.BOLD));
+            right.addView(Ui.text(this, pText, 11, fundHidden ? Ui.MUTED : pColor, Typeface.BOLD));
             row.addView(right);
 
             card.addView(row);
@@ -603,6 +623,9 @@ public class InvestmentActivity extends Activity {
         box.addView(priceInput);
 
         final EditText actualBankInput;
+        final Spinner lotSpinner;
+        final List<TransactionStore.GoldLot> openLotsForSell;
+        final TextView sellPreviewTv;
         if (!isBuy) {
             box.addView(Ui.spacer(this, 10));
             box.addView(Ui.text(this, "实际回款到「浙商银行」金额（元，可选）", 12, Ui.INK_SUB, Typeface.BOLD));
@@ -610,8 +633,74 @@ public class InvestmentActivity extends Activity {
                     "留空则直接按 克重 × 单价 统计（不重复扣手续费）",
                     "", InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_DECIMAL);
             box.addView(actualBankInput);
+
+            openLotsForSell = store.openGoldLots(gold.id);
+            box.addView(Ui.spacer(this, 10));
+            box.addView(Ui.text(this, "匹配买入订单（用于核算本次卖金利润）", 12, Ui.INK_SUB, Typeface.BOLD));
+            List<String> lotLabels = new ArrayList<>();
+            lotLabels.add("自动匹配最低价单笔（推荐）");
+            SimpleDateFormat lotDf = new SimpleDateFormat("MM-dd", Locale.CHINA);
+            for (TransactionStore.GoldLot lot : openLotsForSell) {
+                String dStr = lot.boughtAt > 0 ? (" · " + lotDf.format(new Date(lot.boughtAt))) : "";
+                lotLabels.add(String.format(Locale.CHINA, "%s · %.2f 元/克%s",
+                        TransactionStore.formatGrams(lot.grams), lot.unitPrice, dStr));
+            }
+            lotSpinner = new Spinner(this);
+            ArrayAdapter<String> lotAdapter = new ArrayAdapter<>(this, android.R.layout.simple_spinner_item, lotLabels);
+            lotAdapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+            lotSpinner.setAdapter(lotAdapter);
+            lotSpinner.setBackground(Ui.strokeBg(this, Ui.PAPER_LIGHT, 10, Ui.BORDER));
+            box.addView(lotSpinner);
+
+            box.addView(Ui.spacer(this, 8));
+            sellPreviewTv = Ui.text(this, "输入卖出克重后，自动核算匹配成本与预计平仓收益…", 12, Ui.MUTED, Typeface.NORMAL);
+            sellPreviewTv.setBackground(Ui.bg(this, Ui.CHIP_BG, 10));
+            sellPreviewTv.setPadding(Ui.dp(this, 10), Ui.dp(this, 8), Ui.dp(this, 10), Ui.dp(this, 8));
+            box.addView(sellPreviewTv);
+
+            Runnable updateSellPreview = () -> {
+                double gVal = parseDouble(gramsInput.getText().toString(), 0);
+                double pVal = parseDouble(priceInput.getText().toString(), gold.lastPrice);
+                double abVal = parseDouble(actualBankInput.getText().toString(), -1.0);
+                if (gVal <= 0 || pVal <= 0) {
+                    sellPreviewTv.setText("输入卖出克重后，自动核算匹配成本与预计平仓收益…");
+                    sellPreviewTv.setTextColor(Ui.MUTED);
+                    return;
+                }
+                long bankCents = Math.round((abVal > 0 ? abVal : gVal * pVal) * 100.0);
+                int selIdx = lotSpinner.getSelectedItemPosition();
+                long prefId = (selIdx > 0 && selIdx - 1 < openLotsForSell.size())
+                        ? openLotsForSell.get(selIdx - 1).id : 0L;
+                TransactionStore.GoldSellPreview pv = store.previewGoldSell(gold.id, gVal, bankCents, prefId);
+                if (!pv.ok) {
+                    sellPreviewTv.setText("⚠️ " + pv.errorMessage);
+                    sellPreviewTv.setTextColor(Ui.WARNING);
+                } else {
+                    String sign = pv.realizedProfitCents >= 0 ? "+" : "-";
+                    sellPreviewTv.setText("✓ 匹配：" + pv.matchedLotDesc
+                            + "\n买入成本 ¥" + PaymentParser.formatMoney(pv.matchedCostCents)
+                            + " · 平仓利润 " + sign + "¥" + PaymentParser.formatMoney(Math.abs(pv.realizedProfitCents))
+                            + "（将计入收入）");
+                    sellPreviewTv.setTextColor(pv.realizedProfitCents >= 0 ? Ui.SUCCESS : Ui.WARNING);
+                }
+            };
+            TextWatcher previewWatcher = new TextWatcher() {
+                @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+                @Override public void onTextChanged(CharSequence s, int start, int before, int count) {}
+                @Override public void afterTextChanged(Editable s) { updateSellPreview.run(); }
+            };
+            gramsInput.addTextChangedListener(previewWatcher);
+            priceInput.addTextChangedListener(previewWatcher);
+            actualBankInput.addTextChangedListener(previewWatcher);
+            lotSpinner.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+                @Override public void onItemSelected(AdapterView<?> parent, View view, int position, long id) { updateSellPreview.run(); }
+                @Override public void onNothingSelected(AdapterView<?> parent) {}
+            });
         } else {
             actualBankInput = null;
+            lotSpinner = null;
+            openLotsForSell = null;
+            sellPreviewTv = null;
         }
 
         box.addView(Ui.spacer(this, 10));
@@ -620,8 +709,8 @@ public class InvestmentActivity extends Activity {
         syncBankCheck.setTextSize(13);
         syncBankCheck.setTextColor(Ui.INK);
         syncBankCheck.setText(isBuy
-                ? "同步从「浙商银行」扣除买入金额"
-                : "同步回款到「浙商银行」（直接统计，不扣手续费）");
+                ? "同步从「浙商银行」转入黄金交易池（不计支出）"
+                : "同步回款到「浙商银行」（平仓利润自动计入收入）");
         box.addView(syncBankCheck);
 
         new AlertDialog.Builder(this)
@@ -636,6 +725,13 @@ public class InvestmentActivity extends Activity {
                         Toast.makeText(this, "请输入有效的克重和单价", Toast.LENGTH_SHORT).show();
                         return;
                     }
+                    long preferredLotId = 0L;
+                    if (!isBuy && lotSpinner != null && openLotsForSell != null) {
+                        int selIdx = lotSpinner.getSelectedItemPosition();
+                        if (selIdx > 0 && selIdx - 1 < openLotsForSell.size()) {
+                            preferredLotId = openLotsForSell.get(selIdx - 1).id;
+                        }
+                    }
                     boolean syncBank = syncBankCheck.isChecked();
                     if (syncBank) {
                         double bankYuan = (!isBuy && actualBank > 0) ? actualBank : (grams * price);
@@ -643,26 +739,33 @@ public class InvestmentActivity extends Activity {
                         String note = (isBuy ? "手动买入 " : "手动卖出 ") + gold.name + " " + TransactionStore.formatGrams(grams);
                         TransactionStore.GoldTradeResult res = store.applyGoldTradeTransaction(
                                 gold.id, "浙商银行", isBuy, bankCents, grams, "手动买卖金", note,
-                                "", System.currentTimeMillis(), "");
+                                "", System.currentTimeMillis(), "", false, preferredLotId);
                         if (!res.success) {
                             Toast.makeText(this, res.errorMessage, Toast.LENGTH_LONG).show();
                             return;
                         }
                         LedgerWidgetProvider.updateAllWidgets(this);
-                        Toast.makeText(this, res.duplicate
-                                ? "已合并同笔黄金交易，未重复扣款"
-                                : (isBuy ? "已从浙商银行转入黄金交易池并重算均价" : "已扣减交易池克重并同步回款至浙商银行"),
-                                Toast.LENGTH_SHORT).show();
+                        String toastMsg;
+                        if (res.duplicate) {
+                            toastMsg = "已合并同笔黄金交易，未重复扣款";
+                        } else if (isBuy) {
+                            toastMsg = "已从浙商银行转入黄金交易池（不计支出）并重算均价";
+                        } else {
+                            String sign = res.realizedProfitCents >= 0 ? "+" : "-";
+                            toastMsg = "已平仓回款至浙商银行，利润 " + sign + "¥"
+                                    + PaymentParser.formatMoney(Math.abs(res.realizedProfitCents)) + " 已计入收入";
+                        }
+                        Toast.makeText(this, toastMsg, Toast.LENGTH_LONG).show();
                         render();
                         return;
                     }
-                    boolean ok = store.recordGoldTrade(gold.id, isBuy, grams, price, false, actualBank);
+                    boolean ok = store.recordGoldTrade(gold.id, isBuy, grams, price, false, actualBank, preferredLotId);
                     if (!ok) {
                         Toast.makeText(this, "当前黄金持仓不足，卖出已取消", Toast.LENGTH_LONG).show();
                         return;
                     }
                     LedgerWidgetProvider.updateAllWidgets(this);
-                    String msg = isBuy ? "已记录买入并重算交易池均价" : "已记录卖出并更新交易池克重";
+                    String msg = isBuy ? "已记录买入并重算交易池均价" : "已记录卖出并核算平仓利润计入收入";
                     Toast.makeText(this, msg, Toast.LENGTH_SHORT).show();
                     render();
                 })
@@ -717,33 +820,55 @@ public class InvestmentActivity extends Activity {
                     double qty = parseDouble(qtyInput.getText().toString(), -1);
                     double cost = parseDouble(costInput.getText().toString(), -1);
                     double feePct = parseDouble(feeInput.getText().toString(), 0);
-                    if (code.isEmpty() || name.isEmpty() || qty < 0 || cost < 0) {
-                        Toast.makeText(this, "请完整填写代码、名称、数量与成本", Toast.LENGTH_SHORT).show();
+                    if (code.isEmpty() || name.isEmpty() || qty < 0 || cost < 0 || feePct < 0 || feePct > 100) {
+                        Toast.makeText(this, "请完整填写代码、名称、数量、成本，且赎回费率需在 0~100% 之间", Toast.LENGTH_LONG).show();
                         return;
                     }
-                    InvestmentHolding h = isEdit ? existing : new InvestmentHolding();
-                    h.assetType = assetType;
-                    h.code = code;
-                    h.name = name;
-                    h.quantity = qty;
-                    h.avgCost = cost;
-                    h.feeRate = Math.max(0.0, feePct / 100.0);
-                    if (!isEdit) {
-                        h.lastPrice = cost;
-                        h.priceDate = "";
+                    Runnable commitSave = () -> {
+                        InvestmentHolding h = isEdit ? existing : new InvestmentHolding();
+                        h.assetType = assetType;
+                        h.code = code;
+                        h.name = name;
+                        h.quantity = qty;
+                        h.avgCost = cost;
+                        h.feeRate = Math.max(0.0, Math.min(1.0, feePct / 100.0));
+                        if (!isEdit) {
+                            h.lastPrice = cost;
+                            h.priceDate = "";
+                        }
+                        store.upsertInvestment(h);
+                        LedgerWidgetProvider.updateAllWidgets(this);
+                        render();
+                    };
+                    boolean goldBasisChanged = isEdit && isGold
+                            && (Math.abs(existing.quantity - qty) > 0.0001 || Math.abs(existing.avgCost - cost) > 0.0001);
+                    if (goldBasisChanged) {
+                        new AlertDialog.Builder(this)
+                                .setTitle("确认重置黄金持仓基线")
+                                .setMessage("修改持仓克重或均价会清空现有单笔持仓明细并重置核销基线（建议优先通过「单笔持仓明细」逐笔修改）。确定继续覆盖吗？")
+                                .setPositiveButton("确认覆盖", (cd, cw) -> commitSave.run())
+                                .setNegativeButton("取消", null)
+                                .show();
+                    } else {
+                        commitSave.run();
                     }
-                    store.upsertInvestment(h);
-                    LedgerWidgetProvider.updateAllWidgets(this);
-                    render();
                 })
                 .setNegativeButton("取消", null);
 
         if (isEdit) {
             builder.setNeutralButton("删除", (d, w) -> {
-                store.deleteInvestment(existing.id);
-                LedgerWidgetProvider.updateAllWidgets(this);
-                Toast.makeText(this, "已删除持仓", Toast.LENGTH_SHORT).show();
-                render();
+                new AlertDialog.Builder(this)
+                        .setTitle("确认删除持仓")
+                        .setMessage("删除「" + existing.name + "」将同步清除其关联持仓明细"
+                                + (isGold ? "及黄金平仓记录" : "") + "，确认删除？")
+                        .setPositiveButton("删除", (cd, cw) -> {
+                            store.deleteInvestment(existing.id);
+                            LedgerWidgetProvider.updateAllWidgets(this);
+                            Toast.makeText(this, "已删除持仓", Toast.LENGTH_SHORT).show();
+                            render();
+                        })
+                        .setNegativeButton("取消", null)
+                        .show();
             });
         }
         builder.show();

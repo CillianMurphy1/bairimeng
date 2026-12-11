@@ -177,8 +177,9 @@ final class InvestmentQuoteClient {
 
     static String moneyFundTemplate(String fundTemplate) {
         String tpl = templateOrDefault(fundTemplate, DEFAULT_FUND_API);
-        if (tpl.contains("pageSize=1") && !tpl.contains("pageSize=10") && !tpl.contains("pageSize=15")) {
-            return tpl.replaceFirst("(?i)pageSize=1(?=&|$)", "pageSize=15");
+        String lower = tpl.toLowerCase(Locale.US);
+        if (lower.contains("pagesize=1") && !lower.contains("pagesize=10") && !lower.contains("pagesize=15")) {
+            return tpl.replaceFirst("(?i)(?<=pageSize=)1(?=&|$)", "15");
         }
         return tpl;
     }

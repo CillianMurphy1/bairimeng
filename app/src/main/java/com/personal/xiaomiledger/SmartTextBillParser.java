@@ -22,7 +22,7 @@ final class SmartTextBillParser {
     private static final Pattern NUMBER_PATTERN = Pattern.compile(
             "(?:人民币|RMB|CNY|￥|¥)?\\s*([0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\\.([0-9]{1,2}))?(?![0-9,.])\\s*元?");
     private static final Pattern TRANSFER_PATTERN = Pattern.compile(
-            "(?:从)?([^\\s,，。0-9]{2,12}?)(?:转给|转到|转至|提现到|提现至|充值到|充值至|充值|转)([^\\s,，。0-9]{2,12})");
+            "(?:从)?([^\\s,，。0-9]{2,12}?)(?:转出到|转出至|转入到|转入至|转入|转给|转到|转至|提现到|提现至|充值到|充值至|充值|转)([^\\s,，。0-9]{2,12})");
 
     static final class ParsedBill {
         String type = "expense"; // expense | income | transfer | refund
@@ -49,55 +49,63 @@ final class SmartTextBillParser {
         if (text.isEmpty()) return bill;
         bill.note = text;
 
-        // 1. 若粘贴的是完整银行短信或微信/支付宝通知文本，优先尝试通知解析器
-        String probePkg = "com.android.mms";
-        if (text.contains("微信支付") || text.contains("微信红包")) {
-            probePkg = "com.tencent.mm";
-        } else if (text.contains("支付宝") && containsAny(text, "支付成功", "付款成功", "付款给", "交易成功", "退款到账")) {
-            probePkg = "com.eg.android.AlipayGphone";
-        }
-        ParsedPayment smsPayment = PaymentParser.parseRawText(probePkg, text, now);
-        if (smsPayment != null && smsPayment.amountCents > 0) {
-            bill.type = smsPayment.type;
-            bill.amountCents = smsPayment.amountCents;
-            bill.accountName = store != null
-                    ? store.inferAccount(smsPayment.rawText, smsPayment.sourceApp)
-                    : ClassificationRules.inferAccount(smsPayment.rawText, smsPayment.sourceApp);
-            bill.merchant = smsPayment.merchant == null ? "" : smsPayment.merchant;
-            bill.category = ClassificationRules.inferCategory(text, smsPayment.sourceApp, bill.merchant, bill.type);
-            applyCustomRuleAndMealTag(context, bill, text);
-            bill.valid = true;
-            return bill;
-        }
-
-        // 2. 解析相对时间（今天/昨天/前天 + 早上/中午/下午/晚上）
+        // 1. 先解析相对时间（今天/昨天/前天 + 早上/中午/下午/晚上），保证无论自然语言还是带时间前缀的文本都不会丢日期
         bill.occurredAt = resolveTime(text, now);
-
-        // 3. 解析金额（跳过日期/尾号数字）
-        Long cents = extractNaturalAmount(text);
-        if (cents == null || cents <= 0) {
-            return bill;
-        }
-        bill.amountCents = cents;
 
         List<String> cashAccounts = store != null ? store.cashAccountNames(false) : defaultCashAccounts();
 
-        // 4. 检查转账句式（如 "交行转招行 2000" / "微信零钱提现到招商银行 500"）
-        Matcher transferMatcher = TRANSFER_PATTERN.matcher(text);
-        if (transferMatcher.find()) {
-            String from = matchAccountAlias(transferMatcher.group(1), cashAccounts);
-            String to = matchAccountAlias(transferMatcher.group(2), cashAccounts);
-            if (from != null && to != null && !from.equals(to)) {
-                bill.type = "transfer";
-                bill.accountName = from;
-                bill.targetAccountName = to;
-                bill.category = "转账";
-                bill.confirmTag = "转账";
-                bill.merchant = to;
+        // 2. 优先识别自然语言转账句式（如 "昨天中行转出到招行 2000" / "招行转入余额宝 1000"），防止被银行短信解析器抢跑拆成普通收支
+        Long naturalCents = extractNaturalAmount(text);
+        if (naturalCents != null && naturalCents > 0) {
+            Matcher transferMatcher = TRANSFER_PATTERN.matcher(text);
+            if (transferMatcher.find()) {
+                String from = matchAccountAlias(transferMatcher.group(1), cashAccounts);
+                String to = matchAccountAlias(transferMatcher.group(2), cashAccounts);
+                if (from != null && to != null && !from.equals(to)) {
+                    bill.type = "transfer";
+                    bill.amountCents = naturalCents;
+                    bill.accountName = from;
+                    bill.targetAccountName = to;
+                    bill.category = "转账";
+                    bill.confirmTag = TransactionStore.ALIPAY_BALANCE_ACCOUNT.equals(to) ? "转入余额宝"
+                            : (TransactionStore.ALIPAY_BALANCE_ACCOUNT.equals(from) ? "余额宝转出" : "转账");
+                    bill.merchant = to;
+                    bill.valid = true;
+                    return bill;
+                }
+            }
+        }
+
+        // 3. 仅当输入具备完整粘贴银行短信/微信/支付宝通知特征（且非口语自然语言）时，优先走通知解析器
+        if (looksLikeStructuredNotice(text)) {
+            String probePkg = "com.android.mms";
+            if (text.contains("微信支付") || text.contains("微信红包")) {
+                probePkg = "com.tencent.mm";
+            } else if (text.contains("支付宝") && containsAny(text, "支付成功", "付款成功", "付款给", "交易成功", "退款到账")) {
+                probePkg = "com.eg.android.AlipayGphone";
+            }
+            ParsedPayment smsPayment = PaymentParser.parseRawText(probePkg, text, bill.occurredAt);
+            if (smsPayment != null && smsPayment.amountCents > 0) {
+                bill.type = smsPayment.type;
+                bill.amountCents = smsPayment.amountCents;
+                bill.accountName = store != null
+                        ? store.inferAccount(smsPayment.rawText, smsPayment.sourceApp)
+                        : ClassificationRules.inferAccount(smsPayment.rawText, smsPayment.sourceApp);
+                String m = smsPayment.merchant == null ? "" : smsPayment.merchant;
+                if (m.isEmpty()) m = extractMerchantSnippet(text);
+                bill.merchant = m;
+                bill.category = ClassificationRules.inferCategory(text, smsPayment.sourceApp, bill.merchant, bill.type);
+                applyCustomRuleAndMealTag(context, bill, text);
                 bill.valid = true;
                 return bill;
             }
         }
+
+        // 4. 校验金额（跳过日期/尾号数字）
+        if (naturalCents == null || naturalCents <= 0) {
+            return bill;
+        }
+        bill.amountCents = naturalCents;
 
         // 5. 解析收支类型
         if (containsAny(text, "退款", "退回", "退货")) {
@@ -159,8 +167,9 @@ final class SmartTextBillParser {
             int start = m.start(1);
             int end = m.end(2) >= 0 ? m.end(2) : m.end(1);
             String before = text.substring(Math.max(0, start - 6), start);
+            String beforeClean = before.replace("余额宝", "").replace("支付宝余额", "");
             String after = text.substring(end, Math.min(text.length(), end + 3));
-            if (containsAny(before, "尾号", "卡号", "单号", "第", "余额")
+            if (containsAny(beforeClean, "尾号", "卡号", "单号", "第", "余额")
                     || after.startsWith("年") || after.startsWith("月") || after.startsWith("日")
                     || after.startsWith("号") || after.startsWith("点") || after.startsWith("时")
                     || after.startsWith("分") || after.startsWith(":") || after.startsWith("：")
@@ -221,16 +230,24 @@ final class SmartTextBillParser {
             }
         }
         if (best != null) return best;
-        // 常见口语简称
-        if (containsAny(lower, "招行", "招商")) return pickExistingOrDefault("招商银行", cashAccounts);
-        if (containsAny(lower, "中行", "中国银行")) return pickExistingOrDefault("中国银行", cashAccounts);
-        if (containsAny(lower, "交行", "交通银行")) return pickExistingOrDefault("交通银行", cashAccounts);
-        if (containsAny(lower, "浙商")) return pickExistingOrDefault("浙商银行", cashAccounts);
+        // 常见口语简称 + 复用全量 21 家银行别名表
+        String bankMatch = ClassificationRules.matchBankInText(text);
+        if (bankMatch != null) return pickExistingOrDefault(bankMatch, cashAccounts);
         if (containsAny(lower, "长安通", "交通卡", "地铁卡")) return pickExistingOrDefault("长安通互联互通卡", cashAccounts);
         if (containsAny(lower, "微信", "零钱")) return pickExistingOrDefault("微信零钱", cashAccounts);
         if (containsAny(lower, "支付宝", "余额宝", "花呗")) return pickExistingOrDefault("支付宝余额", cashAccounts);
         if (containsAny(lower, "京东金融")) return pickExistingOrDefault("京东金融", cashAccounts);
         return null;
+    }
+
+    private static boolean looksLikeStructuredNotice(String text) {
+        if (text == null || text.isEmpty()) return false;
+        if (containsAny(text, "昨天", "前天", "昨晚", "昨早", "昨午", "今早", "中午", "刚才", "刚刚")) {
+            return false;
+        }
+        return containsAny(text, "尾号", "【", "您账户", "您尾号", "借记卡", "储蓄卡", "信用卡",
+                "支付成功", "付款成功", "交易成功", "退款到账", "微信支付", "微信红包",
+                "人民币", "快捷支付", "动账提醒", "账户余额", "当前余额");
     }
 
     private static String pickExistingOrDefault(String preferred, List<String> cashAccounts) {

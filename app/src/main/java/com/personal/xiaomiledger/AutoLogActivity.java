@@ -309,7 +309,7 @@ public class AutoLogActivity extends Activity {
     }
 
     private boolean isDerivedInvestmentAccount(String name) {
-        return "黄金交易池".equals(name) || "京东基金".equals(name);
+        return TransactionStore.isDerivedInvestmentAccount(name);
     }
 
     private String statusLabel(String status) {

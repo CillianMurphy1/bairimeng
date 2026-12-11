@@ -201,7 +201,9 @@ public class SmartCenterActivity extends Activity {
                 row.setPadding(0, Ui.dp(this, 10), 0, Ui.dp(this, 10));
                 LinearLayout info = new LinearLayout(this);
                 info.setOrientation(LinearLayout.VERTICAL);
-                String typeTag = "income".equals(rule.type) ? "收入" : ("expense".equals(rule.type) ? "支出" : "通用");
+                String typeTag = "income".equals(rule.type) ? "收入"
+                        : ("expense".equals(rule.type) ? "支出"
+                        : ("refund".equals(rule.type) ? "退款" : "通用"));
                 info.addView(Ui.text(this, "「" + rule.keyword + "」→ " + rule.category + " / " + rule.purposeTag, 14, Ui.INK, Typeface.BOLD));
                 info.addView(Ui.spacer(this, 2));
                 info.addView(Ui.text(this, typeTag + " · " + (rule.autoConfirm ? "高置信免确认入账" : "仅预填分类"), 12, Ui.MUTED, Typeface.NORMAL));

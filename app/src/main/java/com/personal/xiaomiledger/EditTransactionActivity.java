@@ -103,9 +103,19 @@ public class EditTransactionActivity extends Activity {
     static Intent intentForLogRecovery(Context context, AutoRecordLog log) {
         Intent intent = new Intent(context, EditTransactionActivity.class);
         String raw = log.rawText == null ? "" : log.rawText;
-        boolean income = raw.contains("卖金") || raw.contains("赎回") || raw.contains("卖出")
-                || raw.contains("入账") || raw.contains("到账") || raw.contains("收入")
-                || raw.contains("退款") || raw.contains("充值");
+        String recoveredType;
+        if (PaymentParser.isExplicitRefundNotice(raw) || raw.contains("退款")) {
+            recoveredType = "refund";
+        } else {
+            String bankDir = PaymentParser.detectBankType(raw);
+            if ("income".equals(bankDir) || "expense".equals(bankDir) || "refund".equals(bankDir)) {
+                recoveredType = bankDir;
+            } else {
+                boolean income = raw.contains("卖金") || raw.contains("赎回") || raw.contains("卖出")
+                        || raw.contains("入账") || raw.contains("收入");
+                recoveredType = income ? "income" : "expense";
+            }
+        }
         long amountCents = log.amountCents;
         if (amountCents <= 0 && raw.length() > 0) {
             Long recovered = (raw.contains("黄金") || raw.contains("买金") || raw.contains("卖金") || raw.contains("积存金"))
@@ -115,7 +125,7 @@ public class EditTransactionActivity extends Activity {
                 amountCents = recovered;
             }
         }
-        intent.putExtra(EXTRA_TYPE, income ? "income" : "expense");
+        intent.putExtra(EXTRA_TYPE, recoveredType);
         intent.putExtra(EXTRA_AMOUNT_CENTS, amountCents);
         intent.putExtra(EXTRA_SOURCE_APP, log.sourceApp == null ? "" : log.sourceApp);
         intent.putExtra(EXTRA_RAW_TEXT, raw);
@@ -157,13 +167,17 @@ public class EditTransactionActivity extends Activity {
     }
 
     private void buildUi() {
+        android.widget.FrameLayout frame = new android.widget.FrameLayout(this);
+        frame.setBackgroundColor(Ui.pageBgColor(this));
         ScrollView scrollView = new ScrollView(this);
-        scrollView.setBackgroundColor(Ui.pageBgColor(this));
+        scrollView.setBackgroundColor(Color.TRANSPARENT);
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setPadding(Ui.dp(this, 20), Ui.statusBarHeight(this) + Ui.dp(this, 16), Ui.dp(this, 20), Ui.dp(this, 24));
-        Ui.applyBottomNavInset(root, 24);
+        root.setPadding(Ui.dp(this, 20), Ui.statusBarHeight(this) + Ui.dp(this, 16), Ui.dp(this, 20), Ui.dp(this, 76));
+        Ui.applyBottomNavInset(root, 76);
         scrollView.addView(root);
+        frame.addView(scrollView, new android.widget.FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
         String title = getIntent().getStringExtra(EXTRA_TITLE);
         if (title == null || title.length() == 0) {
@@ -193,7 +207,7 @@ public class EditTransactionActivity extends Activity {
         card.addView(label("金额"));
         card.addView(amountInput);
 
-        typeSpinner = spinner(new String[]{"支出", "收入", "内部转账（不计收支）"});
+        typeSpinner = spinner(new String[]{"支出", "收入", "内部转账（不计收支）", "退款（按分类冲减支出）"});
         card.addView(label("类型"));
         card.addView(typeSpinner);
 
@@ -238,7 +252,7 @@ public class EditTransactionActivity extends Activity {
         card.addView(syncTargetBalanceCheck, targetCheckLp);
 
         syncGoldPoolCheck = new CheckBox(this);
-        syncGoldPoolCheck.setText("联动更新「黄金交易池」（浙商买卖金自动按整克增减，不扣手续费）");
+        syncGoldPoolCheck.setText("转为「黄金交易池」买金/卖金（买金不计支出，卖金核销并统计收益入收入）");
         syncGoldPoolCheck.setTextSize(13);
         syncGoldPoolCheck.setTextColor(Ui.ACCENT);
         syncGoldPoolCheck.setChecked(false);
@@ -318,10 +332,10 @@ public class EditTransactionActivity extends Activity {
             @Override
             public void onItemSelected(AdapterView<?> parent, android.view.View view, int position, long id) {
                 updateTransferUiVisibility();
-                if (position == 0 || position == 1) {
-                    String targetType = position == 1 ? "income" : "expense";
+                if (position == 0 || position == 1 || position == 3) {
+                    String targetType = position == 1 ? "income" : (position == 3 ? "refund" : "expense");
                     if (!targetType.equals(currentCategoryType)) {
-                        setCategoryOptions(targetType, "");
+                        setCategoryOptions(targetType, position == 3 ? desiredCategory : "");
                     }
                 }
             }
@@ -377,7 +391,7 @@ public class EditTransactionActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 Ui.dp(this, 48)));
 
-        // ── undo bar ──
+        // ── undo bar（固定悬浮于底部，删除后无需滚动即可直接撤销） ──
         undoBar = new LinearLayout(this);
         undoBar.setOrientation(LinearLayout.HORIZONTAL);
         undoBar.setGravity(Gravity.CENTER_VERTICAL);
@@ -391,11 +405,13 @@ public class EditTransactionActivity extends Activity {
         undoBtn.setPadding(Ui.dp(this, 14), Ui.dp(this, 6), Ui.dp(this, 14), Ui.dp(this, 6));
         undoBtn.setOnClickListener(v -> undoDelete());
         undoBar.addView(undoBtn);
-        root.addView(undoBar, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT));
+        android.widget.FrameLayout.LayoutParams undoLp = new android.widget.FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM);
+        undoLp.setMargins(Ui.dp(this, 16), 0, Ui.dp(this, 16), Ui.dp(this, 16));
+        frame.addView(undoBar, undoLp);
+        Ui.applyBottomMarginInset(undoBar, 16);
 
-        setContentView(scrollView);
+        setContentView(frame);
     }
 
     private TextView label(String text) {
@@ -447,17 +463,19 @@ public class EditTransactionActivity extends Activity {
             amountInput.setText(PaymentParser.formatMoney(amountCents));
         }
         String type = intent.getStringExtra(EXTRA_TYPE);
-        boolean isIncome = "income".equals(type) || "refund".equals(type);
+        boolean isRefund = "refund".equals(type);
+        boolean isIncome = "income".equals(type);
         String sourceApp = intent.getStringExtra(EXTRA_SOURCE_APP);
         sourceInput.setText(sourceApp == null ? "" : sourceApp);
         String merchant = intent.getStringExtra(EXTRA_MERCHANT);
         merchantInput.setText(merchant == null ? "" : merchant);
         String rawText = intent.getStringExtra(EXTRA_RAW_TEXT);
         noteInput.setText(rawText == null ? "" : rawText);
+        String catType = isRefund ? "refund" : (isIncome ? "income" : "expense");
         String inferredCat = ClassificationRules.inferCategory(rawText, sourceApp, merchant, isIncome ? "income" : "expense");
-        desiredCategory = inferredCat == null ? "" : inferredCat;
-        setCategoryOptions(isIncome ? "income" : "expense", desiredCategory);
-        typeSpinner.setSelection(isIncome ? 1 : 0);
+        desiredCategory = isRefund ? (inferredCat == null || "其它".equals(inferredCat) ? "退款" : inferredCat) : (inferredCat == null ? "" : inferredCat);
+        setCategoryOptions(catType, desiredCategory);
+        typeSpinner.setSelection("transfer".equals(type) ? 2 : (isRefund ? 3 : (isIncome ? 1 : 0)));
         String account = store.inferAccount(rawText, sourceApp);
         if ("未确认账户".equals(account)) {
             account = store.inferAccount(merchant, sourceApp);
@@ -466,9 +484,6 @@ public class EditTransactionActivity extends Activity {
         selectSpinner(accountSpinner, account);
         syncGoldPoolCheck.setChecked(looksLikeGoldContext(rawText, sourceApp, merchant));
         goldCheckInitialized = true;
-        if ("transfer".equals(type)) {
-            typeSpinner.setSelection(2);
-        }
         updateTransferUiVisibility();
         updateGoldPoolCheckVisibility();
         deleteButton.setVisibility(View.GONE);
@@ -624,7 +639,9 @@ public class EditTransactionActivity extends Activity {
 
     private void updateGoldPoolCheckVisibility() {
         if (syncGoldPoolCheck == null || accountSpinner == null) return;
-        if (editingTransaction != null || isTransferSelected()) {
+        boolean isEditingConvertible = editingTransaction != null
+                && ("expense".equals(editingTransaction.type) || "income".equals(editingTransaction.type));
+        if ((editingTransaction != null && !isEditingConvertible) || isTransferSelected() || typeSpinner.getSelectedItemPosition() == 3) {
             syncGoldPoolCheck.setVisibility(View.GONE);
             return;
         }
@@ -639,10 +656,12 @@ public class EditTransactionActivity extends Activity {
     private void fillFromTransaction(Transaction transaction) {
         amountInput.setText(PaymentParser.formatMoney(transaction.amountCents));
         boolean transfer = "transfer".equals(transaction.type);
-        boolean income = "income".equals(transaction.type) || "refund".equals(transaction.type);
+        boolean refund = "refund".equals(transaction.type);
+        boolean income = "income".equals(transaction.type);
         desiredCategory = transaction.category == null ? "" : transaction.category;
-        setCategoryOptions(income ? "income" : "expense", desiredCategory);
-        typeSpinner.setSelection(transfer ? 2 : (income ? 1 : 0));
+        String catType = refund ? "refund" : (income ? "income" : "expense");
+        setCategoryOptions(catType, desiredCategory);
+        typeSpinner.setSelection(transfer ? 2 : (refund ? 3 : (income ? 1 : 0)));
         sourceInput.setText(transaction.sourceApp == null ? "" : transaction.sourceApp);
         merchantInput.setText(transaction.merchant == null ? "" : transaction.merchant);
         noteInput.setText(transaction.note == null ? "" : transaction.note);
@@ -661,7 +680,7 @@ public class EditTransactionActivity extends Activity {
             accountSpinner.setEnabled(!lockedGold);
             targetAccountSpinner.setEnabled(!lockedGold);
             categorySpinner.setEnabled(false);
-        } else if ("refund".equals(transaction.type)) {
+        } else if (refund) {
             selectSpinner(categorySpinner, desiredCategory);
             typeSpinner.setEnabled(false);
         } else if ("adjustment".equals(transaction.type)) {
@@ -708,7 +727,8 @@ public class EditTransactionActivity extends Activity {
 
         String selectedAccount = String.valueOf(accountSpinner.getSelectedItem());
         int typePos = typeSpinner.getSelectedItemPosition();
-        String selectedType = typePos == 2 ? "transfer" : (typePos == 1 ? "income" : "expense");
+        String selectedType = typePos == 2 ? "transfer"
+                : (typePos == 3 ? "refund" : (typePos == 1 ? "income" : "expense"));
         String sourceApp = sourceInput.getText().toString().trim();
         String note = noteInput.getText().toString().trim();
 
@@ -728,6 +748,8 @@ public class EditTransactionActivity extends Activity {
                 boolean syncTarget = syncTargetBalanceCheck == null || syncTargetBalanceCheck.isChecked();
                 if (store.updateTransactionToTransfer(editingTransaction.id, selectedAccount, targetAccount,
                         cents, sourceApp, merchantText, note, syncTarget)) {
+                    NotificationHelper.cancelSmartConfirm(this, editingTransaction);
+                    PaymentAccessibilityService.dismissSmartConfirm(editingTransaction.id);
                     AutoSaveManager.refreshWidgets(this);
                     Toast.makeText(this, "已转为内部转账（不再计入本月收支）", Toast.LENGTH_SHORT).show();
                     finish();
@@ -743,17 +765,27 @@ public class EditTransactionActivity extends Activity {
             transferTx.targetAccountName = targetAccount;
             transferTx.category = (editingTransaction != null && editingTransaction.category != null
                     && !editingTransaction.category.isEmpty()) ? editingTransaction.category : "转账";
-            String transferTag = TransactionStore.ALIPAY_BALANCE_ACCOUNT.equals(targetAccount)
-                    ? "转入余额宝"
-                    : (TransactionStore.ALIPAY_BALANCE_ACCOUNT.equals(selectedAccount) ? "余额宝转出" : "转账");
+            boolean isGoldTx = editingTransaction != null && store.isGoldTradeTransaction(editingTransaction.id);
+            String transferTag;
+            if (isGoldTx && editingTransaction.confirmTag != null && !editingTransaction.confirmTag.isEmpty()) {
+                transferTag = editingTransaction.confirmTag;
+            } else {
+                transferTag = TransactionStore.ALIPAY_BALANCE_ACCOUNT.equals(targetAccount)
+                        ? "转入余额宝"
+                        : (TransactionStore.ALIPAY_BALANCE_ACCOUNT.equals(selectedAccount) ? "余额宝转出" : "转账");
+            }
             transferTx.confirmTag = transferTag;
-            transferTx.tags = transferTag;
+            transferTx.tags = (isGoldTx && editingTransaction.tags != null && !editingTransaction.tags.isEmpty())
+                    ? editingTransaction.tags : transferTag;
             transferTx.amountCents = cents;
             transferTx.sourceApp = sourceApp.isEmpty() ? "手动" : sourceApp;
             transferTx.merchant = merchantText.isEmpty() ? targetAccount : merchantText;
             transferTx.note = note;
             transferTx.rawText = editingTransaction == null ? getIntent().getStringExtra(EXTRA_RAW_TEXT) : editingTransaction.rawText;
             transferTx.notificationKey = editingTransaction == null ? getIntent().getStringExtra(EXTRA_NOTIFICATION_KEY) : editingTransaction.notificationKey;
+            transferTx.bookId = editingTransaction == null ? 1 : editingTransaction.bookId;
+            transferTx.reimbursement = editingTransaction != null && editingTransaction.reimbursement;
+            transferTx.refundOriginalId = editingTransaction == null ? 0 : editingTransaction.refundOriginalId;
             transferTx.occurredAt = editingTransaction == null
                     ? getIntent().getLongExtra(EXTRA_OCCURRED_AT, System.currentTimeMillis())
                     : editingTransaction.occurredAt;
@@ -762,11 +794,16 @@ public class EditTransactionActivity extends Activity {
             transferTx.confirmedAt = transferTx.createdAt;
             if (editingTransaction != null) {
                 if (store.update(transferTx)) {
+                    NotificationHelper.cancelSmartConfirm(this, editingTransaction);
+                    PaymentAccessibilityService.dismissSmartConfirm(editingTransaction.id);
                     AutoSaveManager.refreshWidgets(this);
-                    Toast.makeText(this, "已修改内部转账，余额已同步", Toast.LENGTH_SHORT).show();
+                    Toast.makeText(this, isGoldTx ? "已修改黄金交易，持仓与平仓收益已重算" : "已修改内部转账，余额已同步", Toast.LENGTH_SHORT).show();
                     finish();
                 } else {
-                    Toast.makeText(this, "修改失败（若为卖金账单，请核对黄金持仓克重是否足够）", Toast.LENGTH_LONG).show();
+                    String err = store.isPreRebaseGoldTrade(editingTransaction.id)
+                            ? "该笔黄金交易早于手动重置的持仓基线，不可修改金额，请通过「单笔持仓明细」调整"
+                            : "修改失败（若为卖金账单，请核对黄金持仓克重是否足够）";
+                    Toast.makeText(this, err, Toast.LENGTH_LONG).show();
                 }
             } else {
                 long result = store.insert(transferTx);
@@ -784,12 +821,31 @@ public class EditTransactionActivity extends Activity {
             return;
         }
 
-        if (editingTransaction == null
-                && syncGoldPoolCheck != null
+        if (syncGoldPoolCheck != null
                 && syncGoldPoolCheck.getVisibility() == View.VISIBLE
                 && syncGoldPoolCheck.isChecked()
                 && "浙商银行".equals(selectedAccount)) {
             boolean isBuy = "expense".equals(selectedType);
+            if (editingTransaction != null) {
+                double explicitGrams = AutoSaveManager.extractExplicitGoldGrams(note);
+                TransactionStore.GoldTradeResult res = store.convertTransactionToGoldTrade(
+                        editingTransaction.id, isBuy, explicitGrams, 0L);
+                if (!res.success) {
+                    Toast.makeText(this, res.errorMessage, Toast.LENGTH_LONG).show();
+                    return;
+                }
+                NotificationHelper.cancelSmartConfirm(this, editingTransaction);
+                PaymentAccessibilityService.dismissSmartConfirm(editingTransaction.id);
+                AutoSaveManager.refreshWidgets(this);
+                String gramLabel = TransactionStore.formatGrams(res.grams);
+                String profitMsg = (!isBuy && res.realizedProfitCents != 0L)
+                        ? (" · 收益 " + (res.realizedProfitCents >= 0 ? "+" : "-")
+                        + "¥" + PaymentParser.formatMoney(Math.abs(res.realizedProfitCents)) + " 已计入收入")
+                        : (isBuy ? "（不计入支出）" : "");
+                Toast.makeText(this, "已转为" + (isBuy ? "买金 " : "卖金 ") + gramLabel + profitMsg, Toast.LENGTH_LONG).show();
+                finish();
+                return;
+            }
             long occurredAt = getIntent().getLongExtra(EXTRA_OCCURRED_AT, System.currentTimeMillis());
             String rawText = getIntent().getStringExtra(EXTRA_RAW_TEXT);
             String notifKey = getIntent().getStringExtra(EXTRA_NOTIFICATION_KEY);
@@ -806,15 +862,19 @@ public class EditTransactionActivity extends Activity {
                 return;
             }
             String gramLabel = TransactionStore.formatGrams(res.grams);
+            String profitMsg = (!isBuy && res.realizedProfitCents != 0L)
+                    ? ("，收益 " + (res.realizedProfitCents >= 0 ? "+" : "-")
+                    + "¥" + PaymentParser.formatMoney(Math.abs(res.realizedProfitCents)) + " 已计入收入")
+                    : (isBuy ? "（资产转换，不计支出）" : "");
             store.logAutoRecord(res.duplicate ? "duplicate" : "saved",
                     sourceApp.length() > 0 ? sourceApp : "浙商银行",
                     note.length() > 0 ? note : rawText,
-                    (res.duplicate ? "已合并黄金交易 " : (isBuy ? "手动确认买金 " : "手动确认卖金 ")) + gramLabel,
+                    (res.duplicate ? "已合并黄金交易 " : (isBuy ? "手动确认买金 " : "手动确认卖金 ")) + gramLabel + profitMsg,
                     cents, res.transactionId, "浙商银行", dedupeKey == null ? "" : dedupeKey);
             AutoSaveManager.refreshWidgets(this);
             Toast.makeText(this, res.duplicate
                     ? "已合并同笔黄金交易，未重复扣款"
-                    : "已同步浙商银行与黄金交易池（" + (isBuy ? "+" : "-") + gramLabel + "）", Toast.LENGTH_SHORT).show();
+                    : "已同步浙商银行与黄金交易池（" + (isBuy ? "+" : "-") + gramLabel + "）" + profitMsg, Toast.LENGTH_LONG).show();
             finish();
             return;
         }
@@ -851,11 +911,42 @@ public class EditTransactionActivity extends Activity {
         transaction.occurredAt = editingTransaction == null
                 ? getIntent().getLongExtra(EXTRA_OCCURRED_AT, System.currentTimeMillis())
                 : editingTransaction.occurredAt;
-        transaction.createdAt = System.currentTimeMillis();
+        long now = System.currentTimeMillis();
+        transaction.createdAt = editingTransaction == null ? now : editingTransaction.createdAt;
+        transaction.confirmStatus = Transaction.CONFIRM_CONFIRMED;
+        transaction.confirmedAt = now;
+        if (editingTransaction != null) {
+            transaction.bookId = editingTransaction.bookId;
+            transaction.reimbursement = editingTransaction.reimbursement;
+            transaction.refundOriginalId = editingTransaction.refundOriginalId;
+            String oldCat = editingTransaction.category == null ? "" : editingTransaction.category;
+            String newCat = transaction.category == null ? "" : transaction.category;
+            String oldTag = editingTransaction.confirmTag == null ? "" : editingTransaction.confirmTag;
+            if ("refund".equals(transaction.type)) {
+                transaction.confirmTag = "退款";
+                transaction.tags = (editingTransaction.tags != null && !editingTransaction.tags.isEmpty())
+                        ? editingTransaction.tags : "退款";
+            } else if (!newCat.equals(oldCat)) {
+                transaction.confirmTag = newCat;
+                transaction.tags = (editingTransaction.tags == null || editingTransaction.tags.isEmpty()
+                        || editingTransaction.tags.equals(oldTag)) ? newCat : editingTransaction.tags;
+            } else {
+                transaction.confirmTag = oldTag.isEmpty() ? newCat : oldTag;
+                transaction.tags = editingTransaction.tags == null ? transaction.confirmTag : editingTransaction.tags;
+            }
+        } else {
+            transaction.confirmTag = "refund".equals(transaction.type) ? "退款" : transaction.category;
+            transaction.tags = transaction.confirmTag;
+        }
 
         if (editingTransaction != null) {
             if (store.update(transaction)) {
+                NotificationHelper.cancelSmartConfirm(this, editingTransaction);
+                PaymentAccessibilityService.dismissSmartConfirm(editingTransaction.id);
                 store.learnFromEdit(transaction);
+                if ("expense".equals(transaction.type)) {
+                    AutoSaveManager.checkBudgetAlerts(this, store, transaction);
+                }
                 AutoSaveManager.refreshWidgets(this);
                 Toast.makeText(this, "已修改，账户余额与关联持仓已同步", Toast.LENGTH_SHORT).show();
             } else {
@@ -867,9 +958,13 @@ public class EditTransactionActivity extends Activity {
             if (result == -1) {
                 Toast.makeText(this, "这条通知已经保存过了", Toast.LENGTH_SHORT).show();
             } else {
+                transaction.id = result;
                 store.logAutoRecord("saved", transaction.sourceApp, transaction.rawText,
                         "已保存：" + transaction.category + " / " + transaction.accountName,
                         transaction.amountCents, result, transaction.accountName, "");
+                if ("expense".equals(transaction.type)) {
+                    AutoSaveManager.checkBudgetAlerts(this, store, transaction);
+                }
                 AutoSaveManager.refreshWidgets(this);
                 Toast.makeText(this, "已保存", Toast.LENGTH_SHORT).show();
             }
@@ -898,14 +993,18 @@ public class EditTransactionActivity extends Activity {
     }
 
     private String[] categoryValues(String type, String extraIfMissing) {
-        List<String> values = new ArrayList<>(store.categoryNames(type));
+        String queryType = "income".equals(type) ? "income" : "expense";
+        List<String> values = new ArrayList<>(store.categoryNames(queryType));
         if (values.isEmpty()) {
-            String[] defaults = "income".equals(type)
-                    ? new String[]{"工资", "生活费", "收红包", "外快", "股票基金", "其它"}
+            String[] defaults = "income".equals(queryType)
+                    ? new String[]{"工资", "生活费", "收红包", "外快", "股票基金", TransactionStore.GOLD_PROFIT_CATEGORY, "其它"}
                     : new String[]{"三餐", "零食", "衣服", "交通", "旅行", "日用品", "医疗", "娱乐", "其它"};
             for (String item : defaults) {
                 values.add(item);
             }
+        }
+        if ("refund".equals(type) && !values.contains("退款")) {
+            values.add("退款");
         }
         if (extraIfMissing != null && extraIfMissing.length() > 0 && !values.contains(extraIfMissing)) {
             values.add(extraIfMissing);
@@ -924,11 +1023,17 @@ public class EditTransactionActivity extends Activity {
 
     private void performDelete() {
         if (editingTransaction == null) return;
+        if (store.isPreRebaseGoldTrade(editingTransaction.id)) {
+            Toast.makeText(this, "该笔黄金交易早于手动重置的持仓基线，不可直接删除，请通过「单笔持仓明细」调整", Toast.LENGTH_LONG).show();
+            return;
+        }
         deletedTransaction = store.delete(editingTransaction.id);
         if (deletedTransaction == null) {
             Toast.makeText(this, "删除失败", Toast.LENGTH_SHORT).show();
             return;
         }
+        NotificationHelper.cancelSmartConfirm(this, editingTransaction);
+        PaymentAccessibilityService.dismissSmartConfirm(editingTransaction.id);
         AutoSaveManager.refreshWidgets(this);
         saveButton.setEnabled(false);
         saveButton.setAlpha(0.5f);

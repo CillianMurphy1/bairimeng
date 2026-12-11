@@ -227,7 +227,7 @@ final class Ui {
             view.setBackground(new RippleDrawable(
                     ColorStateList.valueOf(Color.argb(24, 42, 123, 246)),
                     null,
-                    null));
+                    new ColorDrawable(Color.WHITE)));
         }
     }
 
@@ -326,15 +326,19 @@ final class Ui {
             case "生活费": return "💰";
             case "外快": return "✨";
             case "股票基金": return "📈";
+            case "黄金收益": case "买金": case "卖金": case "卖金收益": case "卖金亏损": return "🪙";
             case "转账": return "⇄";
             case "退款": return "↩️";
             case "平账": return "⚖️";
-            default: return "🏷️";
+            default:
+                if (category.startsWith("买金") || category.startsWith("卖金")) return "🪙";
+                return "🏷️";
         }
     }
 
     static int categoryPastelBg(String category) {
         if (category == null) return CHIP_BG;
+        if (category.startsWith("买金") || category.startsWith("卖金")) return PENDING_BG;
         switch (category) {
             case "三餐": case "早餐": case "午餐": case "晚餐": case "夜宵":
                 return Color.rgb(255, 243, 224); // warm peach
@@ -350,8 +354,10 @@ final class Ui {
                 return Color.rgb(220, 252, 231); // mint green
             case "学习": case "电器数码":
                 return Color.rgb(237, 233, 254); // lavender
-            case "工资": case "生活费": case "收红包": case "外快": case "股票基金": case "退款":
+            case "工资": case "生活费": case "收红包": case "外快": case "股票基金": case "黄金收益": case "卖金收益": case "退款":
                 return INCOME_BG;
+            case "卖金亏损":
+                return EXPENSE_BG;
             case "发红包": case "请客送礼":
                 return EXPENSE_BG;
             case "转账":

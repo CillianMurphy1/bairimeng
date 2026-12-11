@@ -28,10 +28,12 @@ final class Transaction {
     long confirmedAt = 0L;
 
     // 内存态快照：用于删除黄金账单后在「撤销」时原子恢复 gold_trades 与持仓
+    long goldTradeId = 0L;
     long goldHoldingId = 0L;
     String goldDirection = "";
     double goldGrams = 0.0;
     double goldPrevAvgCost = 0.0;
     String goldDedupeKey = "";
     String goldMatchedSources = "";
+    long goldPreferredLotId = 0L;
 }

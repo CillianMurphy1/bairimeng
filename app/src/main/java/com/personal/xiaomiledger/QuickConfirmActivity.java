@@ -183,9 +183,8 @@ public class QuickConfirmActivity extends Activity {
         sheet.addView(suggestHeader);
         sheet.addView(Ui.spacer(this, 10));
 
-        // 智能推荐标签网格（3列，一键确认）
+        // 智能推荐标签网格（3列，一键确认；直接挂载避免与外层 sheetScroll 双层 ScrollView 嵌套冲突）
         List<SmartPurposePredictor.PurposeSuggestion> suggestions = SmartPurposePredictor.predict(this, store, tx);
-        ScrollView gridScroll = new ScrollView(this);
         GridLayout grid = new GridLayout(this);
         grid.setColumnCount(3);
         int count = Math.min(suggestions.size(), 12);
@@ -224,10 +223,8 @@ public class QuickConfirmActivity extends Activity {
             lp.setMargins(Ui.dp(this, 4), Ui.dp(this, 4), Ui.dp(this, 4), Ui.dp(this, 4));
             grid.addView(chip, lp);
         }
-        gridScroll.addView(grid);
-        LinearLayout.LayoutParams scrollLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        sheet.addView(gridScroll, scrollLp);
+        sheet.addView(grid, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         sheet.addView(Ui.spacer(this, 12));
 
         // 备注输入行
@@ -263,7 +260,22 @@ public class QuickConfirmActivity extends Activity {
             transferBtn.setOnClickListener(v -> showConvertToTransferDialog());
             sheet.addView(transferBtn, new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-            sheet.addView(Ui.spacer(this, 10));
+            sheet.addView(Ui.spacer(this, 8));
+
+            if ("浙商银行".equals(tx.accountName)) {
+                boolean isBuy = "expense".equals(tx.type);
+                TextView goldBtn = Ui.text(this,
+                        isBuy ? "🪙 这是买金（浙商 → 黄金交易池 · 不计支出）"
+                                : "🪙 这是卖金（匹配买入订单 · 利润计入收入）",
+                        13, Ui.PENDING_AMBER, Typeface.BOLD);
+                goldBtn.setGravity(Gravity.CENTER);
+                goldBtn.setBackground(Ui.strokeBg(this, Ui.PENDING_BG, 12, Ui.PENDING_BORDER));
+                goldBtn.setPadding(Ui.dp(this, 12), Ui.dp(this, 10), Ui.dp(this, 12), Ui.dp(this, 10));
+                goldBtn.setOnClickListener(v -> showConvertToGoldDialog(isBuy));
+                sheet.addView(goldBtn, new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+                sheet.addView(Ui.spacer(this, 8));
+            }
         }
 
         // 底部操作栏：忽略(冲回余额) / 修改详情 / 稍后
@@ -330,6 +342,12 @@ public class QuickConfirmActivity extends Activity {
                         tx.merchant, tx.type, category, tag, true));
             }
             cancelNotifications();
+            if ("expense".equals(tx.type)) {
+                Transaction updated = store.transactionById(tx.id);
+                if (updated != null) {
+                    AutoSaveManager.checkBudgetAlerts(this, store, updated);
+                }
+            }
             LedgerWidgetProvider.updateAllWidgets(this);
             Toast.makeText(this, saveRule
                     ? ("已确认 · " + tag + "（已记住该商户自动归类）")
@@ -337,6 +355,53 @@ public class QuickConfirmActivity extends Activity {
         }
         if (continueQueue && advanceToNextPending()) return;
         finish();
+    }
+
+    private void showConvertToGoldDialog(final boolean isBuy) {
+        if (tx == null) return;
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(Ui.dp(this, 20), Ui.dp(this, 12), Ui.dp(this, 20), Ui.dp(this, 4));
+        box.addView(Ui.text(this, "交易金额：¥" + PaymentParser.formatMoney(tx.amountCents), 14, Ui.INK, Typeface.BOLD));
+        box.addView(Ui.spacer(this, 8));
+        EditText gramsInput = new EditText(this);
+        gramsInput.setHint("黄金克重（留空则按当前金价自动推算）");
+        gramsInput.setInputType(android.text.InputType.TYPE_CLASS_NUMBER | android.text.InputType.TYPE_NUMBER_FLAG_DECIMAL);
+        double detected = AutoSaveManager.extractExplicitGoldGrams(tx.rawText);
+        if (detected > 0) gramsInput.setText(String.valueOf(detected));
+        box.addView(gramsInput);
+        box.addView(Ui.spacer(this, 6));
+        box.addView(Ui.text(this,
+                isBuy ? "买金将作为「浙商银行 → 黄金交易池」内部转换，不计入本月支出。"
+                        : "卖金将自动匹配持仓买入成本，实际平仓利润计入本月「黄金收益」收入。",
+                12, Ui.MUTED, Typeface.NORMAL));
+        new AlertDialog.Builder(this)
+                .setTitle(isBuy ? "转为买金交易" : "转为卖金平仓交易")
+                .setView(box)
+                .setPositiveButton("确定转换", (d, w) -> {
+                    double grams = 0.0;
+                    String gStr = gramsInput.getText().toString().trim();
+                    if (!gStr.isEmpty()) {
+                        try { grams = Double.parseDouble(gStr); } catch (NumberFormatException ignored) {}
+                    }
+                    TransactionStore.GoldTradeResult res = store.convertTransactionToGoldTrade(tx.id, isBuy, grams, 0L);
+                    if (!res.success) {
+                        Toast.makeText(this, res.errorMessage, Toast.LENGTH_LONG).show();
+                        return;
+                    }
+                    cancelNotifications();
+                    LedgerWidgetProvider.updateAllWidgets(this);
+                    String gramLabel = TransactionStore.formatGrams(res.grams);
+                    String profitMsg = (!isBuy && res.realizedProfitCents != 0L)
+                            ? (" · 收益 " + (res.realizedProfitCents >= 0 ? "+" : "-")
+                            + "¥" + PaymentParser.formatMoney(Math.abs(res.realizedProfitCents)) + " 已计入收入")
+                            : (isBuy ? "（不计支出）" : "");
+                    Toast.makeText(this, "已转为" + (isBuy ? "买金 " : "卖金 ") + gramLabel + profitMsg, Toast.LENGTH_LONG).show();
+                    if (continueQueue && advanceToNextPending()) return;
+                    finish();
+                })
+                .setNegativeButton("取消", null)
+                .show();
     }
 
     private void showConvertToTransferDialog() {

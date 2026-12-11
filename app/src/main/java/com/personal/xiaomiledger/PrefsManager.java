@@ -176,6 +176,18 @@ final class PrefsManager {
         prefs(ctx).edit().remove(KEY_AVATAR_PATH).apply();
     }
 
+    // ── last manual account ──
+    private static final String KEY_LAST_MANUAL_ACCOUNT = "last_manual_account";
+
+    static String getLastManualAccount(Context ctx) {
+        return prefs(ctx).getString(KEY_LAST_MANUAL_ACCOUNT, "");
+    }
+
+    static void setLastManualAccount(Context ctx, String accountName) {
+        if (accountName == null || accountName.trim().isEmpty() || "未确认账户".equals(accountName)) return;
+        prefs(ctx).edit().putString(KEY_LAST_MANUAL_ACCOUNT, accountName.trim()).apply();
+    }
+
     // ── balance visibility ──
     private static final String KEY_HIDDEN_BALANCES = "hidden_balances";
 

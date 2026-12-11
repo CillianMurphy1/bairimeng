@@ -17,17 +17,24 @@ import android.widget.Button;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 import android.widget.Toast;
+import java.text.ParseException;
+import java.text.SimpleDateFormat;
 import java.util.Arrays;
+import java.util.Date;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 public class PaymentAccessibilityService extends AccessibilityService {
     private static final Set<String> TARGET_PACKAGES = new HashSet<>(Arrays.asList(
-            "com.tencent.mm", "com.eg.android.AlipayGphone", "com.taobao.taobao"));
+            "com.tencent.mm", "com.eg.android.AlipayGphone", "com.taobao.taobao", "com.unionpay"));
     private static final Pattern ORDER_REF_PATTERN = Pattern.compile("(?:交易单号|订单号|商户单号)[:：\\s]*([a-zA-Z0-9-]{4,})");
+    private static final Pattern UNIONPAY_TX_TIME_PATTERN = Pattern.compile(
+            "交易时间[:：\\s]*(\\d{4}-\\d{2}-\\d{2}\\s+\\d{2}:\\d{2}:\\d{2})");
+    private static final long UNIONPAY_FRESH_DETAIL_WINDOW_MS = 90_000L;
     private static volatile PaymentAccessibilityService activeService;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private WindowManager windowManager;
@@ -49,6 +56,8 @@ public class PaymentAccessibilityService extends AccessibilityService {
                 && eventType != AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED) return;
         String pkg = event.getPackageName().toString();
         if (!TARGET_PACKAGES.contains(pkg)) return;
+        String pkgSourceLabel = PaymentParser.sourceNameForPackage(pkg);
+        if (SmartRuleStore.isBlockedSource(this, pkg, pkgSourceLabel)) return;
         AccessibilityNodeInfo root = getRootInActiveWindow();
         if (root == null) return;
         String raw;
@@ -72,6 +81,7 @@ public class PaymentAccessibilityService extends AccessibilityService {
         lastContextRaw = "";
         ParsedPayment payment = PaymentParser.parseRawText(pkg, raw, now);
         if (payment == null) return;
+        if (SmartRuleStore.isBlockedSource(this, pkg, payment.sourceApp)) return;
         payment = PaymentContextStore.enrichBankPayment(this, payment);
         PaymentContextStore.rememberIfUseful(this, pkg, payment.rawText, now, true);
         String identity = pkg + "|" + payment.type + "|" + payment.amountCents;
@@ -93,10 +103,7 @@ public class PaymentAccessibilityService extends AccessibilityService {
             if (AutoSaveManager.shouldDeferWalletPayment(store, payment)) {
                 boolean isPrimary = RecentPaymentGate.registerPendingWalletReminder(this, payment);
                 if (isPrimary) {
-                    final ParsedPayment deferred = payment;
-                    mainHandler.postDelayed(() -> AutoSaveManager.finishDeferredWalletPayment(
-                            getApplicationContext(), deferred, "金额或账户待补全"),
-                            RecentPaymentGate.WALLET_DEFER_MS);
+                    AutoSaveManager.scheduleDeferredWalletPayment(this, payment, "金额或账户待补全");
                 }
                 return;
             }
@@ -167,8 +174,17 @@ public class PaymentAccessibilityService extends AccessibilityService {
         shell.addView(card, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         TextView title = Ui.text(this, "已自动入账 · 确认用途", 15, Ui.MUTED, Typeface.BOLD);
         card.addView(title);
-        String verb = ("income".equals(tx.type) || "refund".equals(tx.type)) ? "+" : "−";
-        TextView amount = Ui.text(this, verb + " ¥" + PaymentParser.formatMoney(tx.amountCents), 30, Ui.INK, Typeface.BOLD);
+        String amtDisplay;
+        if ("income".equals(tx.type)) {
+            amtDisplay = tx.amountCents >= 0
+                    ? ("+ ¥" + PaymentParser.formatMoney(tx.amountCents))
+                    : ("− ¥" + PaymentParser.formatMoney(Math.abs(tx.amountCents)));
+        } else if ("refund".equals(tx.type)) {
+            amtDisplay = "+ ¥" + PaymentParser.formatMoney(tx.amountCents);
+        } else {
+            amtDisplay = "− ¥" + PaymentParser.formatMoney(tx.amountCents);
+        }
+        TextView amount = Ui.text(this, amtDisplay, 30, Ui.INK, Typeface.BOLD);
         amount.setPadding(0, dp(8), 0, dp(4));
         card.addView(amount);
         String merchant = tx.merchant == null || tx.merchant.isEmpty() ? tx.sourceApp : tx.merchant;
@@ -268,7 +284,7 @@ public class PaymentAccessibilityService extends AccessibilityService {
     }
 
     private void appendNodeText(AccessibilityNodeInfo node, StringBuilder builder, int depth) {
-        if (node == null || depth > 12 || builder.length() > 5000) return;
+        if (node == null || depth > 18 || builder.length() > 5000) return;
         if (node.getText() != null) builder.append(' ').append(node.getText());
         if (node.getContentDescription() != null) builder.append(' ').append(node.getContentDescription());
         for (int i = 0; i < node.getChildCount(); i++) {
@@ -288,18 +304,45 @@ public class PaymentAccessibilityService extends AccessibilityService {
         if (containsAny(raw, "松开刷新", "扫一扫", "收付款", "基金详情", "收益明细", "资金明细", "余额宝体验金")) {
             return false;
         }
-        boolean paymentDone = containsAny(raw, "支付成功", "付款成功", "交易成功", "已支付", "扣款成功",
+        boolean paymentDone = containsAny(raw, "支付成功", "付款成功", "消费成功", "交易成功",
+                "交易完成", "付款完成", "支付完成", "已支付", "扣款成功",
                 "收款到账", "到账成功", "转账成功", "你已收款", "已收款", "资金已存入零钱");
         boolean transferDone = containsAny(raw, "转入成功", "成功转入", "已转入余额宝", "余额宝转入成功",
                 "转出成功", "成功转出", "已转出", "转出申请已提交", "提现申请已提交", "已提交转出申请",
                 "提现成功", "充值成功", "存入成功");
-        if (!paymentDone && !transferDone) {
+        boolean freshUnionPayDetail = "com.unionpay".equals(pkg)
+                && isFreshUnionPayDetailScreen(raw, System.currentTimeMillis());
+        if (!paymentDone && !transferDone && !freshUnionPayDetail) {
             return false;
         }
         boolean hasCurrencyOrAmount = containsAny(raw, "¥", "￥", "元", "人民币", "RMB", "CNY")
                 || "com.taobao.taobao".equals(pkg)
+                || ("com.unionpay".equals(pkg) && raw.matches(".*\\d+\\.\\d{2}.*"))
                 || (transferDone && raw.matches(".*\\d+(?:\\.\\d{1,2})?.*"));
         return hasCurrencyOrAmount && !containsAny(raw, "验证码", "登录", "密码", "银行卡号");
+    }
+
+    /**
+     * 云闪付在部分商户扫码/NFC 支付后会直接跳转「银联交易详情」页；
+     * 仅当页面中的「交易时间」距离当前不超过 90 秒时才视为刚完成的实付结果，
+     * 避免用户日后翻看历史账单详情时重复入账。
+     */
+    static boolean isFreshUnionPayDetailScreen(String raw, long nowMillis) {
+        if (raw == null || raw.isEmpty()) return false;
+        if (!raw.contains("交易详情")) return false;
+        if (!raw.contains("消费") && !raw.contains("付款") && !raw.contains("退款")) return false;
+        Matcher m = UNIONPAY_TX_TIME_PATTERN.matcher(raw);
+        if (!m.find()) return false;
+        SimpleDateFormat fmt = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.CHINA);
+        fmt.setLenient(false);
+        try {
+            Date parsed = fmt.parse(m.group(1));
+            if (parsed == null) return false;
+            long diff = nowMillis - parsed.getTime();
+            return diff >= -30_000L && diff <= UNIONPAY_FRESH_DETAIL_WINDOW_MS;
+        } catch (ParseException ignored) {
+            return false;
+        }
     }
 
     private boolean containsAny(String raw, String... words) {

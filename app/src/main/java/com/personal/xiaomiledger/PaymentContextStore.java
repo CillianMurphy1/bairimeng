@@ -41,8 +41,8 @@ final class PaymentContextStore {
         if (!fromResult && containsAny(raw, "松开刷新", "扫一扫", "收付款", "基金详情", "收益明细", "资金明细")) {
             return;
         }
-        if (!containsAny(raw, "支付", "付款", "收款", "到账", "退款", "红包", "付款方式", "支付方式",
-                "资金来源", "余额宝", "转入", "转出", "提现", "充值")) return;
+        if (!containsAny(raw, "支付", "付款", "消费", "收款", "到账", "退款", "红包", "付款方式", "支付方式",
+                "卡号", "交易详情", "资金来源", "余额宝", "转入", "转出", "提现", "充值")) return;
 
         String account;
         try (TransactionStore store = new TransactionStore(context)) {
@@ -136,7 +136,7 @@ final class PaymentContextStore {
 
         String bankAccount = resolveBankAccount(context, payment);
         String selected = "";
-        for (String platform : new String[]{"微信", "支付宝"}) {
+        for (String platform : new String[]{"微信", "支付宝", "云闪付"}) {
             if (!matchesBankToWalletContext(prefs, platform, payment, bankAccount)) continue;
             if (!selected.isEmpty()) return payment; // Ambiguous same-amount contexts: keep bank evidence intact.
             selected = platform;
@@ -297,9 +297,15 @@ final class PaymentContextStore {
 
         // 银行隐藏金额通知（如中国银行“您有1条消息 借记卡动账提醒”，无金额且无“微信/财付通”字样）：
         // 在 30 秒内可直接配对同一笔未标明付款方式的微信/支付宝已支付通知，借用其金额与方向！
+        // 但若钱包缓存的是提现/转出/余额宝转入/零钱充值，则绝不能当成普通消费填充（交由内部转账逻辑处理）。
         if (payment.amountCents <= 0) {
+            if (containsAny(cachedRaw, "提现", "转出成功", "成功转出", "转出到", "转出至",
+                    "转出申请", "余额宝转出", "零钱转出", "转入余额宝", "余额宝转入", "零钱充值", "转入零钱")) {
+                return false;
+            }
             boolean resultScreen = cachedFromResult
-                    || containsAny(cachedRaw, "支付成功", "付款成功", "交易成功", "已支付", "退款到账", "已退款");
+                    || containsAny(cachedRaw, "支付成功", "付款成功", "消费成功", "交易成功", "交易完成",
+                    "付款完成", "支付完成", "已支付", "银联交易详情", "退款到账", "已退款");
             if (age > ZERO_AMOUNT_BANK_WINDOW_MS || !resultScreen) return false;
             return sameBank || "未确认账户".equals(cachedAccount)
                     || (RecentPaymentGate.isWalletAccountForPlatform(cachedAccount, platform) && !cachedFromResult);
@@ -386,6 +392,7 @@ final class PaymentContextStore {
     private static String platform(String pkg) {
         if ("com.tencent.mm".equals(pkg)) return "微信";
         if ("com.eg.android.AlipayGphone".equals(pkg)) return "支付宝";
+        if ("com.unionpay".equals(pkg)) return "云闪付";
         return "";
     }
 

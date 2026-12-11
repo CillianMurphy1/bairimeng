@@ -110,8 +110,13 @@ final class PaymentParser {
 
     private static final Pattern AMOUNT_PATTERN = Pattern.compile(
             "(?:人民币|RMB|CNY|￥|¥)?\\s*([0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\\.([0-9]{1,2}))?(?![0-9,.])\\s*元?");
-    private static final Pattern LABELED_AMOUNT_PATTERN = Pattern.compile(
-            "(?:实付|实付款|支付金额|付款金额|订单金额|合计|共计|扣款金额|消费金额|交易金额|支出金额|入账金额|到账金额|退款金额|转入金额|转出金额|提现金额|充值金额|转入成功|成功转入|转出成功|转出申请已提交|提现成功|提现申请已提交)[:：\\s]*(?:人民币|RMB|CNY|￥|¥)?\\s*([0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\\.([0-9]{1,2}))?(?![0-9,.])\\s*元?");
+    // 明确实付/实际交易金额标签（优先级高于页面中的“订单金额/原价/合计”，避免云闪付/淘宝有优惠立减时错取原价）
+    private static final Pattern ACTUAL_LABELED_AMOUNT_PATTERN = Pattern.compile(
+            "(?:实付金额|实付款|实付|实际支付|实际付款|实扣金额|实扣|支付金额|付款金额|扣款金额|消费金额|交易金额|支出金额|入账金额|到账金额|退款金额|转入金额|转出金额|提现金额|充值金额|转入成功|成功转入|转出成功|转出申请已提交|提现成功|提现申请已提交)[:：\\s\\-−]*(?:人民币|RMB|CNY|￥|¥)?\\s*([0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\\.([0-9]{1,2}))?(?![0-9,.])\\s*元?");
+    private static final Pattern FALLBACK_LABELED_AMOUNT_PATTERN = Pattern.compile(
+            "(?:订单金额|商品金额|合计|共计|总计|应付)[:：\\s]*(?:人民币|RMB|CNY|￥|¥)?\\s*([0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\\.([0-9]{1,2}))?(?![0-9,.])\\s*元?");
+    private static final Pattern UNIONPAY_HEADLINE_MERCHANT = Pattern.compile(
+            "(?:银联交易详情|交易详情|付款成功|支付成功|消费成功|交易成功|支付完成|付款完成|交易完成)\\s+(?:完成\\s+)?([^\\n¥￥0-9]{2,28}?)\\s*(?:-|−)?\\s*(?:¥|￥|人民币|RMB|CNY)\\s*[0-9]");
     private static final Pattern BANK_AMOUNT_PATTERN = Pattern.compile(
             "(?:消费|支出|扣款|付款|支付|转出|取现|缴费|借记|入账|到账|转入|收款|收到|存入|贷记|来账|退款|充值|增加|金额|买入|买金|购金|购买|卖金|卖出|赎回|打款|资金)[^0-9￥¥]{0,24}(?:人民币|RMB|CNY|￥|¥)?\\s*([0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\\.([0-9]{1,2}))?(?![0-9,.])\\s*元?");
     private static final Pattern GOLD_AMOUNT_PATTERN = Pattern.compile(
@@ -283,6 +288,8 @@ final class PaymentParser {
             if (taobaoTitle.length() > 0) {
                 parsed.merchant = taobaoTitle;
             }
+        } else if ("com.unionpay".equals(packageName) && parsed.merchant.isEmpty()) {
+            parsed.merchant = findUnionPayMerchant(raw);
         } else if (parsed.merchant.isEmpty() && merchantApp) {
             parsed.merchant = parsed.sourceApp;
         }
@@ -353,6 +360,8 @@ final class PaymentParser {
             if (taobaoTitle.length() > 0) {
                 merchant = taobaoTitle;
             }
+        } else if ("com.unionpay".equals(packageName) && merchant.isEmpty()) {
+            merchant = findUnionPayMerchant(raw);
         } else if (merchant.isEmpty() && merchantApp) {
             merchant = srcName;
         }
@@ -395,13 +404,17 @@ final class PaymentParser {
         if (containsAny(raw, "到账", "入账", "收到转账", "转账已收款", "已收款", "转入", "收入", "收款到账", "红包已到账", "存入成功", "充值成功")) {
             return "income";
         }
-        if (containsAny(raw, "支付", "付款", "消费", "扣款", "支出", "已付", "交易成功", "扫码", "动账提醒", "车费已扣", "已自动扣款", "转出", "提现")) {
+        if (containsAny(raw, "支付", "付款", "消费", "扣款", "支出", "已付", "交易成功", "交易完成",
+                "扫码", "动账提醒", "动账通知", "交易提醒", "车费已扣", "已自动扣款", "转出", "提现")) {
             return "expense";
         }
         return null;
     }
 
-    private static String detectBankType(String raw) {
+    static String detectBankType(String raw) {
+        if (raw == null || raw.isEmpty()) {
+            return null;
+        }
         String goldType = detectGoldTradeType(raw);
         if (goldType != null) {
             return goldType;
@@ -409,16 +422,26 @@ final class PaymentParser {
         if (isExplicitRefundNotice(raw)) {
             return "refund";
         }
-        // 排除对手方标签（如“收款方/入账账户”），且银行卡通知里的“充值”（话费/交通卡/饭卡充值）属于支出而非银行入账
-        String cleaned = raw.replaceAll("(?:收款|入账|转入)(?:方|人|账户|账号|银行|商户)", "");
-        if (containsAny(cleaned,
-                "入账", "到账", "收款", "收入", "转入", "收到", "贷记", "来账", "存入")
+        // 排除对手方标签、转出目标描述（如“转入余额宝/转入他行/存入余额宝”）与预计到账提示，避免把银行转出误判为收入
+        // 注意：仅剔除明确带“预计/2小时内/次日/快速/普通/约X小时/到账时间”的修饰短语，绝不剥离单独出现的“到账/实时到账”
+        String cleaned = raw
+                .replace("借记卡", "")
+                .replaceAll("(?:收款|入账|转入|付款|支出|转出)(?:方|人|账户|账号|银行|商户)", "")
+                .replaceAll("(?:转入|存入|充值至|充值到)(?:余额宝|零钱通|零钱|他行|他人|支付宝|微信|[\\u4e00-\\u9fa5]{1,8}银行|招行|中行|交行|工行|农行|建行|浙商|邮储)", "")
+                .replaceAll("(?:预计(?:[\\u4e00-\\u9fa50-9]{0,6})?|2小时内|两小时内|次日|快速|普通|约[0-9]{1,2}(?:分钟|小时)内?)到账(?:时间)?|到账时间", "");
+        boolean hasExplicitOutflow = containsAny(cleaned,
+                "扣款", "消费", "支出", "付款", "支付", "转出", "借记", "快捷支付", "取现", "缴费", "支取");
+        boolean hasExplicitSelfInflow = containsAny(cleaned,
+                "入账", "收款", "收入", "收到", "贷记", "来账", "代发工资", "工资入账", "结息")
                 || (cleaned.contains("增加") && hasBankIdentity(raw)
-                && (containsAny(raw, "余额", "账户", "尾号", "存款", "活期") || findBankAmount(raw) != null))) {
+                && (containsAny(raw, "余额", "账户", "尾号", "存款", "活期") || findBankAmount(raw) != null));
+        if (hasExplicitOutflow && !hasExplicitSelfInflow) {
+            return "expense";
+        }
+        if (hasExplicitSelfInflow || containsAny(cleaned, "到账", "转入", "存入")) {
             return "income";
         }
-        if (containsAny(cleaned,
-                "扣款", "消费", "支出", "付款", "支付", "转出", "借记", "快捷支付", "取现", "缴费")) {
+        if (hasExplicitOutflow) {
             return "expense";
         }
         if (containsAny(cleaned, "动账提醒", "动账", "账户变动", "交易提醒")) {
@@ -658,7 +681,10 @@ final class PaymentParser {
                 && containsAny(raw, "领取", "查收", "查看", "避免失效", "失效", "获", "最高")) {
             return true;
         }
-        if (containsAny(raw, "优惠", "特惠", "权益", "活动", "卡券", "充值券", "话费券", "流量", "获赠", "赠送", "礼包", "红包雨", "抽奖")
+        // 真实已完成的消费/动账/银联详情常附带“银联优惠-¥1.00 + 点击展开更多/点击查看详情”，绝不能误当成促销广告拦截
+        boolean completedTx = hasExplicitCompletedTransactionSignal(raw);
+        if (!completedTx
+                && containsAny(raw, "优惠", "特惠", "权益", "活动", "卡券", "充值券", "话费券", "流量", "获赠", "赠送", "礼包", "红包雨", "抽奖")
                 && containsAny(raw, "领取", "点击", "链接", "http", "回复", "退订", "用券", "可享", "参与", "规则", "到期")) {
             return true;
         }
@@ -669,9 +695,30 @@ final class PaymentParser {
         return containsAny(raw, "充值30元到账35元", "充30元到账35元", "充值可享", "充值优惠", "用券充值");
     }
 
+    private static boolean hasExplicitCompletedTransactionSignal(String raw) {
+        if (raw == null || raw.isEmpty()) return false;
+        if (containsAny(raw, "邀你", "抽奖", "红包雨", "领券中心", "可享", "最高减", "满减活动", "活动规则")) {
+            return false;
+        }
+        if (containsAny(raw, "支付成功", "付款成功", "消费成功", "交易成功", "交易完成", "付款完成", "支付完成",
+                "扣款成功", "动账提醒", "动账通知", "消费提醒", "银联交易详情", "实付", "实付款",
+                "已支付", "已消费", "已扣款", "退款成功", "退款到账", "原路退回")) {
+            return true;
+        }
+        return containsAny(raw, "消费", "支出", "付款", "支付")
+                && containsAny(raw, "交易时间", "交易类别", "卡号", "尾号", "交易金额", "消费金额", "扣款金额", "订单金额");
+    }
+
     static Long findPreferredAmount(String raw) {
-        Long labeled = findLabeledAmount(raw);
-        return labeled != null ? labeled : findAmount(raw);
+        Long actualLabeled = findActualLabeledAmount(raw);
+        if (actualLabeled != null) {
+            return actualLabeled;
+        }
+        Long direct = findAmount(raw);
+        if (direct != null) {
+            return direct;
+        }
+        return findFallbackLabeledAmount(raw);
     }
 
     private static Long findAmount(String raw) {
@@ -683,7 +730,7 @@ final class PaymentParser {
             if (!containsAny(token, "元", "￥", "¥", "人民币", "RMB", "CNY")) {
                 continue;
             }
-            if (isInvalidAmountContext(raw, numStart, numEnd)) {
+            if (isInvalidAmountContext(raw, numStart, numEnd, true)) {
                 continue;
             }
             Long cents = centsFromGroups(matcher.group(1), matcher.group(2));
@@ -695,11 +742,32 @@ final class PaymentParser {
     }
 
     private static Long findLabeledAmount(String raw) {
-        Matcher matcher = LABELED_AMOUNT_PATTERN.matcher(raw);
+        Long actual = findActualLabeledAmount(raw);
+        return actual != null ? actual : findFallbackLabeledAmount(raw);
+    }
+
+    private static Long findActualLabeledAmount(String raw) {
+        Matcher matcher = ACTUAL_LABELED_AMOUNT_PATTERN.matcher(raw);
         while (matcher.find()) {
             int numStart = matcher.start(1);
             int numEnd = matcher.end(2) >= 0 ? matcher.end(2) : matcher.end(1);
-            if (isInvalidAmountContext(raw, numStart, numEnd)) {
+            if (isInvalidAmountContext(raw, numStart, numEnd, false)) {
+                continue;
+            }
+            Long cents = centsFromGroups(matcher.group(1), matcher.group(2));
+            if (cents != null) {
+                return cents;
+            }
+        }
+        return null;
+    }
+
+    private static Long findFallbackLabeledAmount(String raw) {
+        Matcher matcher = FALLBACK_LABELED_AMOUNT_PATTERN.matcher(raw);
+        while (matcher.find()) {
+            int numStart = matcher.start(1);
+            int numEnd = matcher.end(2) >= 0 ? matcher.end(2) : matcher.end(1);
+            if (isInvalidAmountContext(raw, numStart, numEnd, false)) {
                 continue;
             }
             Long cents = centsFromGroups(matcher.group(1), matcher.group(2));
@@ -721,12 +789,19 @@ final class PaymentParser {
             }
             return centsFromGroups(goldMatcher.group(1), goldMatcher.group(2));
         }
-        Matcher labeledMatcher = LABELED_AMOUNT_PATTERN.matcher(raw);
+        Matcher labeledMatcher = ACTUAL_LABELED_AMOUNT_PATTERN.matcher(raw);
         while (labeledMatcher.find()) {
             if (isInvalidGoldAmountContext(raw, labeledMatcher.start(1), labeledMatcher.end())) {
                 continue;
             }
             return centsFromGroups(labeledMatcher.group(1), labeledMatcher.group(2));
+        }
+        Matcher fallbackMatcher = FALLBACK_LABELED_AMOUNT_PATTERN.matcher(raw);
+        while (fallbackMatcher.find()) {
+            if (isInvalidGoldAmountContext(raw, fallbackMatcher.start(1), fallbackMatcher.end())) {
+                continue;
+            }
+            return centsFromGroups(fallbackMatcher.group(1), fallbackMatcher.group(2));
         }
         Matcher matcher = AMOUNT_PATTERN.matcher(raw);
         while (matcher.find()) {
@@ -788,12 +863,23 @@ final class PaymentParser {
     }
 
     private static final Pattern INVALID_AMOUNT_PREFIX = Pattern.compile(
-            "(?:尾号|卡号|账号|账户号|订单号|交易单号|商户单号|流水号|单号|编号|(?<!转入|退回|存入|到账)余额|剩余|可用|限额|额度|授信|第)[:：\\s*为约共达近有]*(?:(?:人民币|RMB|CNY|￥|¥)\\s*)?$");
+            "(?:尾号|卡号|账号|账户号|订单号|交易单号|商户单号|流水号|单号|编号|(?<!转入|退回|存入|到账)余额|剩余|可用|限额|额度|授信|第|"
+                    + "银联优惠|已优惠|共优惠|优惠|立减|满减|随机减|直减|折扣|已省|抵扣|券抵|红包抵扣|积分抵扣)"
+                    + "[:：\\s*为约共达近有\\-−]*(?:(?:人民币|RMB|CNY|￥|¥)\\s*)?$");
+    private static final Pattern ORIGINAL_ORDER_AMOUNT_PREFIX = Pattern.compile(
+            "(?:订单金额|商品金额|原价|应付)[:：\\s\\-−]*(?:(?:人民币|RMB|CNY|￥|¥)\\s*)?$");
 
     private static boolean isInvalidAmountContext(String raw, int numStart, int numEnd) {
+        return isInvalidAmountContext(raw, numStart, numEnd, false);
+    }
+
+    private static boolean isInvalidAmountContext(String raw, int numStart, int numEnd, boolean skipOriginalOrderPrice) {
         String before = raw.substring(Math.max(0, numStart - 16), numStart);
         String after = raw.substring(numEnd, Math.min(raw.length(), numEnd + 4));
         if (INVALID_AMOUNT_PREFIX.matcher(before).find()) {
+            return true;
+        }
+        if (skipOriginalOrderPrice && ORIGINAL_ORDER_AMOUNT_PREFIX.matcher(before).find()) {
             return true;
         }
         if (after.length() > 0) {
@@ -865,6 +951,21 @@ final class PaymentParser {
         return "";
     }
 
+    private static String findUnionPayMerchant(String raw) {
+        if (raw == null || raw.isEmpty()) return "";
+        Matcher m = UNIONPAY_HEADLINE_MERCHANT.matcher(raw);
+        if (m.find()) {
+            String candidate = cleanMerchant(m.group(1))
+                    .replaceAll("^(?:完成|返回|云闪付APP|云闪付|银联|消费|付款|支付|实付)\\s*", "")
+                    .trim();
+            if (candidate.length() >= 2
+                    && !containsAny(candidate, "云闪付", "银行卡", "银联交易", "支付成功", "付款成功", "交易详情", "优惠")) {
+                return candidate;
+            }
+        }
+        return "";
+    }
+
     private static String findTransitMerchant(String raw) {
         if (raw == null) {
             return "";
@@ -908,7 +1009,7 @@ final class PaymentParser {
             case "com.sdu.didi.psnger":
                 return "滴滴出行";
             case "com.chinamworld.main":
-                return containsAny(raw, "建设银行", "建行") ? "建设银行" : "中国银行";
+                return containsAny(raw, "中国银行", "中行") ? "中国银行" : "建设银行";
             case "com.chinamworld.bocmbci":
                 return "中国银行";
             case "com.bankcomm.Bankcomm":

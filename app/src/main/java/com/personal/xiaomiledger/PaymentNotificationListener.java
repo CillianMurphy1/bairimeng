@@ -1,20 +1,22 @@
 package com.personal.xiaomiledger;
 
-import android.os.Handler;
-import android.os.Looper;
 import android.service.notification.NotificationListenerService;
 import android.service.notification.StatusBarNotification;
 import java.util.ArrayList;
 import java.util.List;
 
 public class PaymentNotificationListener extends NotificationListenerService {
-    private final Handler mainHandler = new Handler(Looper.getMainLooper());
 
     @Override
     public void onListenerConnected() {
         super.onListenerConnected();
         LedgerKeepAliveService.ensureRunning(this);
-        StatusBarNotification[] notifications = getActiveNotifications();
+        StatusBarNotification[] notifications;
+        try {
+            notifications = getActiveNotifications();
+        } catch (RuntimeException ignored) {
+            return;
+        }
         if (notifications == null || notifications.length == 0) return;
         // 扫描状态栏已有通知时按“非零银行/其他 -> 钱包 -> 0金额银行”三轮处理，
         // 确保同时挂在通知栏的“微信支付 已支付¥XX”与“中国银行 借记卡动账提醒”能直接合并为一笔银行账单。
@@ -43,12 +45,6 @@ public class PaymentNotificationListener extends NotificationListenerService {
     @Override
     public void onNotificationPosted(StatusBarNotification sbn) {
         handleNotification(sbn, false);
-    }
-
-    @Override
-    public void onDestroy() {
-        mainHandler.removeCallbacksAndMessages(null);
-        super.onDestroy();
     }
 
     private void handleNotification(StatusBarNotification sbn, boolean fromActiveScan) {
@@ -81,10 +77,7 @@ public class PaymentNotificationListener extends NotificationListenerService {
             if (!fromActiveScan && AutoSaveManager.shouldDeferWalletPayment(store, payment)) {
                 boolean isPrimary = RecentPaymentGate.registerPendingWalletReminder(this, payment);
                 if (isPrimary) {
-                    final ParsedPayment deferred = payment;
-                    mainHandler.postDelayed(() -> AutoSaveManager.finishDeferredWalletPayment(
-                            getApplicationContext(), deferred, "金额或账户待补全，已发出提醒"),
-                            RecentPaymentGate.WALLET_DEFER_MS);
+                    AutoSaveManager.scheduleDeferredWalletPayment(this, payment, "金额或账户待补全，已发出提醒");
                 }
                 return;
             }
@@ -94,10 +87,7 @@ public class PaymentNotificationListener extends NotificationListenerService {
                 String bankAccount = store.inferAccount(payment.rawText, payment.sourceApp);
                 boolean isPrimary = RecentPaymentGate.registerPendingZeroAmountBank(this, payment, bankAccount);
                 if (isPrimary) {
-                    final ParsedPayment deferredBank = payment;
-                    mainHandler.postDelayed(() -> AutoSaveManager.finishDeferredZeroAmountBank(
-                            getApplicationContext(), deferredBank),
-                            RecentPaymentGate.ZERO_AMOUNT_BANK_DEFER_MS);
+                    AutoSaveManager.scheduleDeferredZeroAmountBank(this, payment);
                 }
                 return;
             }

@@ -25,6 +25,7 @@ import java.util.List;
 import java.util.Locale;
 
 public class AddBillActivity extends Activity {
+    static final String EXTRA_OCCURRED_AT = "occurred_at";
     private static final String STATE_TYPE = "state_type";
     private static final String STATE_CATEGORY = "state_category";
     private static final String STATE_AMOUNT = "state_amount";
@@ -67,11 +68,15 @@ public class AddBillActivity extends Activity {
             type = initialMode;
             category = defaultCategory(type);
         }
+        long intentDate = getIntent().getLongExtra(EXTRA_OCCURRED_AT, 0L);
+        if (intentDate > 0L) {
+            selectedDateMillis = intentDate;
+        }
         if (savedInstanceState != null) {
             type = savedInstanceState.getString(STATE_TYPE, type);
             category = savedInstanceState.getString(STATE_CATEGORY, category);
             amountText = savedInstanceState.getString(STATE_AMOUNT, "0");
-            selectedDateMillis = savedInstanceState.getLong(STATE_DATE, 0L);
+            selectedDateMillis = savedInstanceState.getLong(STATE_DATE, selectedDateMillis);
             savedAccountName = savedInstanceState.getString(STATE_ACCOUNT, "");
             savedFromAccount = savedInstanceState.getString(STATE_FROM_ACCOUNT, "");
             savedToAccount = savedInstanceState.getString(STATE_TO_ACCOUNT, "");
@@ -83,8 +88,34 @@ public class AddBillActivity extends Activity {
                 noteInput.setText(savedNote);
             }
             selectSpinnerValue(accountSpinner, savedAccountName);
+        } else {
+            pickDefaultManualAccount();
         }
         renderMode();
+    }
+
+    private void pickDefaultManualAccount() {
+        if (accountSpinner == null || accountSpinner.getCount() <= 1) return;
+        String lastUsed = PrefsManager.getLastManualAccount(this);
+        if (!lastUsed.isEmpty()) {
+            for (int i = 0; i < accountSpinner.getCount(); i++) {
+                if (lastUsed.equals(String.valueOf(accountSpinner.getItemAtPosition(i)))) {
+                    accountSpinner.setSelection(i);
+                    return;
+                }
+            }
+        }
+        String[] preferred = {"微信零钱", "支付宝余额", "中国银行", "招商银行"};
+        for (String p : preferred) {
+            for (int i = 0; i < accountSpinner.getCount(); i++) {
+                if (p.equals(String.valueOf(accountSpinner.getItemAtPosition(i)))) {
+                    accountSpinner.setSelection(i);
+                    return;
+                }
+            }
+        }
+        // 默认选中第一个真实资金账户（跳过 index 0「未确认账户」），避免资产余额漏扣
+        accountSpinner.setSelection(1);
     }
 
     @Override
@@ -493,7 +524,7 @@ public class AddBillActivity extends Activity {
     }
 
     private void refreshAmount() {
-        amountView.setText(amountText.contains(".") || amountText.contains("+") ? amountText : amountText + ".0");
+        amountView.setText(amountText.contains(".") || amountText.contains("+") ? amountText : amountText + ".00");
     }
 
     private void save(boolean finishAfterSave) {
@@ -505,6 +536,7 @@ public class AddBillActivity extends Activity {
         String note = noteInput.getText().toString().trim();
         long occurredAt = selectedDateMillis > 0 ? selectedDateMillis : System.currentTimeMillis();
         long result;
+        Transaction savedExpenseTx = null;
         if ("transfer".equals(type)) {
             if (fromSpinner.getSelectedItem() == null || toSpinner.getSelectedItem() == null) {
                 Toast.makeText(this, "请先添加至少两个资金账户", Toast.LENGTH_SHORT).show();
@@ -532,10 +564,20 @@ public class AddBillActivity extends Activity {
             tx.occurredAt = occurredAt;
             tx.createdAt = System.currentTimeMillis();
             result = store.insert(tx);
+            if (result != -1) {
+                PrefsManager.setLastManualAccount(this, tx.accountName);
+                if ("expense".equals(tx.type)) {
+                    tx.id = result;
+                    savedExpenseTx = tx;
+                }
+            }
         }
         if (result == -1) {
             Toast.makeText(this, "保存失败，请检查账户", Toast.LENGTH_SHORT).show();
         } else {
+            if (savedExpenseTx != null) {
+                AutoSaveManager.checkBudgetAlerts(this, store, savedExpenseTx);
+            }
             AutoSaveManager.refreshWidgets(this);
             if (finishAfterSave) {
                 Toast.makeText(this, "已保存", Toast.LENGTH_SHORT).show();
@@ -573,29 +615,7 @@ public class AddBillActivity extends Activity {
 
     private String iconFor(String value) {
         if (value == null || value.isEmpty()) return "🗂️";
-        if (value.contains("三餐") || value.contains("餐")) return "🍚";
-        if (value.contains("零食")) return "🍪";
-        if (value.contains("衣服") || value.contains("美妆")) return "👗";
-        if (value.contains("交通") || value.contains("汽车") || value.contains("加油")) return "🚗";
-        if (value.contains("旅行")) return "✈️";
-        if (value.contains("孩子")) return "👶";
-        if (value.contains("宠物")) return "🐶";
-        if (value.contains("话费") || value.contains("网费")) return "📱";
-        if (value.contains("烟酒")) return "🍷";
-        if (value.contains("学习")) return "📚";
-        if (value.contains("日用")) return "🧴";
-        if (value.contains("住房") || value.contains("水电煤")) return "🏠";
-        if (value.contains("医疗")) return "💊";
-        if (value.contains("红包")) return "🧧";
-        if (value.contains("娱乐")) return "🎮";
-        if (value.contains("请客") || value.contains("送礼")) return "🎁";
-        if (value.contains("电器") || value.contains("数码")) return "🖥️";
-        if (value.contains("运动")) return "⚽";
-        if (value.contains("工资")) return "💰";
-        if (value.contains("生活费")) return "🏦";
-        if (value.contains("外快")) return "💸";
-        if (value.contains("股票") || value.contains("基金")) return "📈";
-        if (value.contains("其它")) return "🗂️";
-        return value.substring(0, 1);
+        String emoji = Ui.categoryEmoji(value);
+        return "🏷️".equals(emoji) ? value.substring(0, 1) : emoji;
     }
 }

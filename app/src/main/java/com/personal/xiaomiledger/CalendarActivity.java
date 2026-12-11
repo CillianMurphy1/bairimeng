@@ -213,11 +213,11 @@ public class CalendarActivity extends Activity {
         long end = cal.getTimeInMillis();
 
         long income = store.sumBetween("income", start, end);
-        long expense = store.sumBetween("expense", start, end);
+        long expense = store.netExpenseBetween(start, end);
         long balance = income - expense;
 
-        summaryRow.addView(summaryChip("收入", PaymentParser.formatMoney(income), Ui.SUCCESS, Ui.INCOME_BG));
-        summaryRow.addView(summaryChip("支出", PaymentParser.formatMoney(expense), Ui.WARNING, Ui.EXPENSE_BG));
+        summaryRow.addView(summaryChip("收入", TransactionStore.formatMoneySigned(income), Ui.SUCCESS, Ui.INCOME_BG));
+        summaryRow.addView(summaryChip("支出", TransactionStore.formatMoneySigned(expense), Ui.WARNING, Ui.EXPENSE_BG));
         summaryRow.addView(summaryChip("结余", TransactionStore.formatMoneySigned(balance), Ui.INK, Ui.CHIP_BG));
     }
 
@@ -253,18 +253,26 @@ public class CalendarActivity extends Activity {
         long monthEnd = cal.getTimeInMillis();
 
         List<Transaction> txns = store.between(monthStart, monthEnd);
-        Map<Integer, long[]> daySums = new HashMap<>(); // day -> [income, expense]
+        Map<Integer, long[]> daySums = new HashMap<>(); // day -> [income, netExpense, hasIncomeActivity, hasExpenseOrRefundActivity]
+        Calendar tc = Calendar.getInstance();
         for (Transaction tx : txns) {
-            Calendar tc = Calendar.getInstance();
             tc.setTimeInMillis(tx.occurredAt);
             int day = tc.get(Calendar.DAY_OF_MONTH);
             long[] sums = daySums.get(day);
             if (sums == null) {
-                sums = new long[2];
+                sums = new long[4];
                 daySums.put(day, sums);
             }
-            if ("income".equals(tx.type) || "refund".equals(tx.type)) sums[0] += tx.amountCents;
-            else if ("expense".equals(tx.type)) sums[1] += tx.amountCents;
+            if ("income".equals(tx.type)) {
+                sums[0] += tx.amountCents;
+                sums[2] = 1;
+            } else if ("expense".equals(tx.type)) {
+                sums[1] += tx.amountCents;
+                sums[3] = 1;
+            } else if ("refund".equals(tx.type)) {
+                sums[1] -= tx.amountCents;
+                sums[3] = 1;
+            }
         }
 
         int totalCells = firstDayOfWeek + daysInMonth;
@@ -287,11 +295,16 @@ public class CalendarActivity extends Activity {
             cell.setGravity(Gravity.CENTER_HORIZONTAL);
             cell.setPadding(0, Ui.dp(this, 2), 0, Ui.dp(this, 2));
 
-            TextView dayNum = Ui.text(this, String.valueOf(day), 15, Ui.INK, isToday ? Typeface.BOLD : Typeface.NORMAL);
+            boolean isSelected = selectedDay != null && selectedDay == day;
+            TextView dayNum = Ui.text(this, String.valueOf(day), 15, Ui.INK,
+                    (isToday || isSelected) ? Typeface.BOLD : Typeface.NORMAL);
             dayNum.setGravity(Gravity.CENTER);
-            if (isToday) {
-                dayNum.setBackground(Ui.bg(this, Ui.ACCENT_GOLD, 999));
+            if (isSelected) {
+                dayNum.setBackground(Ui.bg(this, Ui.ACCENT, 999));
                 dayNum.setTextColor(Color.WHITE);
+            } else if (isToday) {
+                dayNum.setBackground(Ui.strokeBg(this, Ui.ACCENT_SOFT, 999, Ui.ACCENT));
+                dayNum.setTextColor(Ui.ACCENT_DARK);
             }
             cell.addView(dayNum, new LinearLayout.LayoutParams(Ui.dp(this, 36), Ui.dp(this, 36)));
 
@@ -300,13 +313,14 @@ public class CalendarActivity extends Activity {
             dots.setOrientation(LinearLayout.HORIZONTAL);
             dots.setGravity(Gravity.CENTER);
             if (sums != null) {
-                if (sums[0] > 0) dots.addView(dot(Ui.SUCCESS));
-                if (sums[1] > 0) dots.addView(dot(Ui.WARNING));
+                if (sums[2] > 0) dots.addView(dot(Ui.SUCCESS));
+                if (sums[3] > 0) dots.addView(dot(Ui.WARNING));
             }
             cell.addView(dots, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, Ui.dp(this, 10)));
 
             cell.setOnClickListener(v -> {
                 selectedDay = d;
+                buildCalendarGrid();
                 showDayDetail(d);
             });
             cell.setClickable(true);
@@ -367,31 +381,41 @@ public class CalendarActivity extends Activity {
         long dayEnd = cal.getTimeInMillis();
 
         List<Transaction> txns = store.between(dayStart, dayEnd);
+        long incomeSum = 0, grossExpenseSum = 0, refundSum = 0;
+        for (Transaction tx : txns) {
+            if ("income".equals(tx.type)) incomeSum += tx.amountCents;
+            else if ("expense".equals(tx.type)) grossExpenseSum += tx.amountCents;
+            else if ("refund".equals(tx.type)) refundSum += tx.amountCents;
+        }
+        long netExpenseSum = grossExpenseSum - refundSum;
+
+        final long chosenDayMillis = dayStart + 12L * 3600L * 1000L;
+        LinearLayout summary = Ui.row(this);
+        summary.setPadding(0, Ui.dp(this, 4), 0, Ui.dp(this, 8));
+        summary.addView(Ui.text(this, "收 " + TransactionStore.formatMoneySigned(incomeSum), 15, Ui.SUCCESS, Typeface.BOLD));
+        summary.addView(Ui.text(this, "  支 " + TransactionStore.formatMoneySigned(netExpenseSum), 15, Ui.WARNING, Typeface.BOLD));
+        if (refundSum > 0) {
+            summary.addView(Ui.text(this, "  (退 " + PaymentParser.formatMoney(refundSum) + ")", 12, Ui.MUTED, Typeface.NORMAL));
+        }
+        TextView editBtn = Ui.text(this, "+ 记一笔", 14, Ui.ACCENT, Typeface.BOLD);
+        editBtn.setGravity(Gravity.END);
+        editBtn.setOnClickListener(v -> {
+            Intent addIntent = new Intent(this, AddBillActivity.class);
+            addIntent.putExtra(AddBillActivity.EXTRA_OCCURRED_AT, chosenDayMillis);
+            startActivity(addIntent);
+        });
+        LinearLayout.LayoutParams elp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1);
+        elp.gravity = Gravity.END | Gravity.CENTER_VERTICAL;
+        summary.addView(editBtn, elp);
+        dayList.addView(summary);
+
         if (txns.isEmpty()) {
-            TextView empty = Ui.text(this, day + "日没有账单", 14, Ui.MUTED, Typeface.NORMAL);
+            TextView empty = Ui.text(this, day + "日没有账单，点右上角可补记", 14, Ui.MUTED, Typeface.NORMAL);
             empty.setGravity(Gravity.CENTER);
             empty.setPadding(0, Ui.dp(this, 12), 0, 0);
             dayList.addView(empty);
             return;
         }
-
-        long incomeSum = 0, expenseSum = 0;
-        for (Transaction tx : txns) {
-            if ("income".equals(tx.type) || "refund".equals(tx.type)) incomeSum += tx.amountCents;
-            else if ("expense".equals(tx.type)) expenseSum += tx.amountCents;
-        }
-
-        LinearLayout summary = Ui.row(this);
-        summary.setPadding(0, Ui.dp(this, 4), 0, Ui.dp(this, 8));
-        summary.addView(Ui.text(this, "收 " + PaymentParser.formatMoney(incomeSum), 15, Ui.SUCCESS, Typeface.BOLD));
-        summary.addView(Ui.text(this, "  支 " + PaymentParser.formatMoney(expenseSum), 15, Ui.WARNING, Typeface.BOLD));
-        TextView editBtn = Ui.text(this, "记一笔", 14, Ui.ACCENT, Typeface.BOLD);
-        editBtn.setGravity(Gravity.CENTER);
-        editBtn.setOnClickListener(v -> startActivity(new Intent(this, AddBillActivity.class)));
-        LinearLayout.LayoutParams elp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1);
-        elp.gravity = Gravity.END | Gravity.CENTER_VERTICAL;
-        summary.addView(editBtn, elp);
-        dayList.addView(summary);
 
         for (Transaction tx : txns) {
             dayList.addView(dayBillRow(tx));
@@ -420,6 +444,13 @@ public class CalendarActivity extends Activity {
         row.addView(Ui.text(this, billAmount(tx), 16, billColor(tx), Typeface.BOLD));
 
         row.setOnClickListener(v -> {
+            if (TransactionStore.isGoldProfitTransaction(tx)) {
+                long sellTxId = TransactionStore.goldParentSellTxId(tx);
+                if (sellTxId > 0) {
+                    startActivity(EditTransactionActivity.intentForTransaction(this, sellTxId));
+                }
+                return;
+            }
             if (tx.confirmStatus == Transaction.CONFIRM_PENDING) {
                 startActivity(QuickConfirmActivity.intentForTransaction(this, tx.id));
             } else if ("income".equals(tx.type) || "expense".equals(tx.type)
@@ -439,6 +470,7 @@ public class CalendarActivity extends Activity {
             return "转账";
         }
         if ("adjustment".equals(tx.type)) return "平账";
+        if ("refund".equals(tx.type)) return "退款 · " + safe(tx.category);
         return safe(tx.category);
     }
 
@@ -452,25 +484,34 @@ public class CalendarActivity extends Activity {
     private String billAmount(Transaction tx) {
         if ("transfer".equals(tx.type)) return "转 " + PaymentParser.formatMoney(tx.amountCents);
         if ("adjustment".equals(tx.type)) return "调 " + PaymentParser.formatMoney(tx.amountCents);
-        return (("income".equals(tx.type) || "refund".equals(tx.type)) ? "+" : "-") + PaymentParser.formatMoney(tx.amountCents);
+        if ("income".equals(tx.type)) {
+            return tx.amountCents >= 0
+                    ? ("+" + PaymentParser.formatMoney(tx.amountCents))
+                    : TransactionStore.formatMoneySigned(tx.amountCents);
+        }
+        if ("refund".equals(tx.type)) return "+" + PaymentParser.formatMoney(tx.amountCents);
+        return "-" + PaymentParser.formatMoney(tx.amountCents);
     }
 
     private String billIcon(Transaction tx) {
-        if ("income".equals(tx.type) || "refund".equals(tx.type)) return "收";
+        if ("income".equals(tx.type)) return "收";
+        if ("refund".equals(tx.type)) return "退";
         if ("transfer".equals(tx.type)) return "转";
         if ("adjustment".equals(tx.type)) return "调";
         return "支";
     }
 
     private int billColor(Transaction tx) {
-        if ("income".equals(tx.type) || "refund".equals(tx.type)) return Ui.SUCCESS;
+        if ("income".equals(tx.type)) return tx.amountCents >= 0 ? Ui.SUCCESS : Ui.WARNING;
+        if ("refund".equals(tx.type)) return Ui.SUCCESS;
         if ("transfer".equals(tx.type)) return Ui.TRANSFER;
         if ("adjustment".equals(tx.type)) return Ui.MUTED;
         return Ui.WARNING;
     }
 
     private int billBg(Transaction tx) {
-        if ("income".equals(tx.type) || "refund".equals(tx.type)) return Ui.INCOME_BG;
+        if ("income".equals(tx.type)) return tx.amountCents >= 0 ? Ui.INCOME_BG : Ui.EXPENSE_BG;
+        if ("refund".equals(tx.type)) return Ui.INCOME_BG;
         if ("transfer".equals(tx.type)) return Ui.TRANSFER_BG;
         if ("adjustment".equals(tx.type)) return Ui.ADJUST_BG;
         return Ui.EXPENSE_BG;

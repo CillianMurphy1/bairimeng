@@ -121,6 +121,7 @@ final class SmartPurposePredictor {
         if (store != null) {
             for (TransactionStore.SmartHabit habit : store.querySmartHabits(key, slot, bucket)) {
                 if (habit.hitCount <= 0 || safe(habit.purposeTag).isEmpty() || safe(habit.category).isEmpty()) continue;
+                if (!isCompatibleHabitType(habit, income)) continue;
                 boolean exactMerchant = hasExplicitMerchant(tx.merchant, tx.sourceApp) && key.equals(habit.merchantKey);
                 boolean generic = safe(habit.merchantKey).isEmpty();
                 if (!exactMerchant && !generic) continue;
@@ -254,9 +255,10 @@ final class SmartPurposePredictor {
         boolean income = "income".equals(payment.type) || "refund".equals(payment.type);
 
         // 1. 精确 (merchantKey, timeSlot, amountBucket)：命中 >= 2 且一致率 >= 75%
+        List<TransactionStore.SmartHabit> merchantHabits = store.queryMerchantHabits(key);
         TransactionStore.SmartHabit bestExact = null;
         long totalExact = 0;
-        for (TransactionStore.SmartHabit habit : store.queryMerchantHabits(key)) {
+        for (TransactionStore.SmartHabit habit : merchantHabits) {
             if (!isCompatibleHabitType(habit, income)) continue;
             if (habit.timeSlot == slot && habit.amountBucket == bucket) {
                 totalExact += Math.max(0, habit.hitCount);
@@ -271,7 +273,7 @@ final class SmartPurposePredictor {
         Map<String, Long> tagHits = new LinkedHashMap<>();
         Map<String, TransactionStore.SmartHabit> sampleByKey = new LinkedHashMap<>();
         long totalMerchant = 0;
-        for (TransactionStore.SmartHabit habit : store.queryMerchantHabits(key)) {
+        for (TransactionStore.SmartHabit habit : merchantHabits) {
             if (!isCompatibleHabitType(habit, income) || habit.hitCount <= 0) continue;
             String pair = habit.category + "|" + habit.purposeTag;
             long prev = tagHits.containsKey(pair) ? tagHits.get(pair) : 0L;
@@ -301,9 +303,11 @@ final class SmartPurposePredictor {
 
     private static boolean isIncomeCategoryOrTag(String category, String tag) {
         return "工资".equals(category) || "生活费".equals(category) || "收红包".equals(category)
-                || "外快".equals(category) || "股票基金".equals(category) || "退款".equals(category)
+                || "外快".equals(category) || "股票基金".equals(category)
+                || TransactionStore.GOLD_PROFIT_CATEGORY.equals(category) || "退款".equals(category)
                 || "工资".equals(tag) || "生活费".equals(tag) || "收红包".equals(tag)
-                || "外快".equals(tag) || "退款".equals(tag);
+                || "外快".equals(tag) || "退款".equals(tag)
+                || "卖金收益".equals(tag) || "卖金亏损".equals(tag);
     }
 
     private static PurposeSuggestion suggestionFromHabit(TransactionStore.SmartHabit habit, String reason) {

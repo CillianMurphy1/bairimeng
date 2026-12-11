@@ -14,13 +14,24 @@ import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
+import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 public class SearchActivity extends Activity {
+    private static final String FILTER_ALL = "all";
+    private static final String FILTER_EXPENSE = "expense";
+    private static final String FILTER_INCOME = "income";
+    private static final String FILTER_TRANSFER = "transfer";
+    private static final String FILTER_REFUND = "refund";
+
     private TransactionStore store;
     private LinearLayout list;
     private LinearLayout summary;
+    private LinearLayout filterBar;
     private EditText searchInput;
+    private String typeFilter = FILTER_ALL;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -90,7 +101,14 @@ public class SearchActivity extends Activity {
         searchButton.setBackground(Ui.bg(this, Ui.ACCENT, 14));
         searchButton.setOnClickListener(v -> refresh(searchInput.getText().toString()));
         root.addView(searchButton, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 48)));
-        root.addView(Ui.spacer(this, 12));
+        root.addView(Ui.spacer(this, 10));
+
+        filterBar = Ui.row(this);
+        filterBar.setBackground(Ui.strokeBg(this, Ui.PANEL, 14, Ui.LINE));
+        filterBar.setPadding(Ui.dp(this, 4), Ui.dp(this, 4), Ui.dp(this, 4), Ui.dp(this, 4));
+        root.addView(filterBar, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        renderFilterBar();
+        root.addView(Ui.spacer(this, 10));
 
         summary = Ui.card(this);
         root.addView(summary);
@@ -101,10 +119,43 @@ public class SearchActivity extends Activity {
         setContentView(scroll);
     }
 
+    private void renderFilterBar() {
+        if (filterBar == null) return;
+        filterBar.removeAllViews();
+        String[][] items = {
+                {FILTER_ALL, "总账"},
+                {FILTER_EXPENSE, "支出"},
+                {FILTER_INCOME, "收入"},
+                {FILTER_TRANSFER, "转账"},
+                {FILTER_REFUND, "退款"}
+        };
+        for (String[] item : items) {
+            final String code = item[0];
+            boolean active = code.equals(typeFilter);
+            int activeBg = FILTER_EXPENSE.equals(code) ? Ui.WARNING
+                    : (FILTER_INCOME.equals(code) ? Ui.SUCCESS
+                    : (FILTER_TRANSFER.equals(code) ? Ui.TRANSFER
+                    : (FILTER_REFUND.equals(code) ? Ui.ACCENT_DARK : Ui.ACCENT)));
+            TextView pill = Ui.text(this, item[1], 13, active ? Color.WHITE : Ui.INK_SUB,
+                    active ? Typeface.BOLD : Typeface.NORMAL);
+            pill.setGravity(Gravity.CENTER);
+            pill.setBackground(active ? Ui.bg(this, activeBg, 10) : null);
+            pill.setPadding(0, Ui.dp(this, 7), 0, Ui.dp(this, 7));
+            pill.setOnClickListener(v -> {
+                if (!code.equals(typeFilter)) {
+                    typeFilter = code;
+                    renderFilterBar();
+                    refresh(searchInput == null ? "" : searchInput.getText().toString());
+                }
+            });
+            filterBar.addView(pill, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        }
+    }
+
     private void refresh(String query) {
-        List<Transaction> transactions = store.search(query, 200);
-        renderSummary(transactions);
-        renderList(transactions);
+        List<Transaction> filtered = store.search(query, FILTER_ALL.equals(typeFilter) ? null : typeFilter, 200);
+        renderSummary(filtered);
+        renderList(filtered);
     }
 
     private void renderSummary(List<Transaction> transactions) {
@@ -117,21 +168,24 @@ public class SearchActivity extends Activity {
         summary.addView(header);
         summary.addView(Ui.spacer(this, 12));
 
-        long expense = 0, income = 0, adjustment = 0, transfer = 0;
+        long grossExpense = 0, refund = 0, income = 0, adjustment = 0, transfer = 0;
         for (Transaction tx : transactions) {
-            if ("income".equals(tx.type) || "refund".equals(tx.type)) income += tx.amountCents;
-            else if ("expense".equals(tx.type)) expense += tx.amountCents;
+            if ("income".equals(tx.type)) income += tx.amountCents;
+            else if ("expense".equals(tx.type)) grossExpense += tx.amountCents;
+            else if ("refund".equals(tx.type)) refund += tx.amountCents;
             else if ("adjustment".equals(tx.type)) adjustment += tx.amountCents;
             else if ("transfer".equals(tx.type)) transfer += tx.amountCents;
         }
+        long netExpense = grossExpense - refund;
 
         LinearLayout row = Ui.row(this);
-        row.addView(metric("总支出", PaymentParser.formatMoney(expense), Ui.WARNING));
-        row.addView(metric("总收入", PaymentParser.formatMoney(income), Ui.SUCCESS));
-        row.addView(metric("结余", TransactionStore.formatMoneySigned(income - expense), Ui.INK));
+        row.addView(metric("净支出", TransactionStore.formatMoneySigned(netExpense), Ui.WARNING));
+        row.addView(metric("总收入", TransactionStore.formatMoneySigned(income), income >= 0 ? Ui.SUCCESS : Ui.WARNING));
+        row.addView(metric("结余", TransactionStore.formatMoneySigned(income - netExpense), Ui.INK));
         summary.addView(row);
-        if (adjustment > 0) summary.addView(Ui.text(this, "平账/调整：" + PaymentParser.formatMoney(adjustment), 14, Ui.MUTED, Typeface.NORMAL));
-        if (transfer > 0) summary.addView(Ui.text(this, "转账：" + PaymentParser.formatMoney(transfer), 14, Ui.MUTED, Typeface.NORMAL));
+        if (refund > 0) summary.addView(Ui.text(this, "退款冲减支出：" + PaymentParser.formatMoney(refund), 13, Ui.ACCENT_DARK, Typeface.NORMAL));
+        if (adjustment > 0) summary.addView(Ui.text(this, "平账/调整：" + PaymentParser.formatMoney(adjustment), 13, Ui.MUTED, Typeface.NORMAL));
+        if (transfer > 0) summary.addView(Ui.text(this, "内部转账：" + PaymentParser.formatMoney(transfer), 13, Ui.MUTED, Typeface.NORMAL));
     }
 
     private TextView metric(String label, String value, int color) {
@@ -149,19 +203,27 @@ public class SearchActivity extends Activity {
             list.addView(empty);
             return;
         }
+        Map<String, Long> dayNetExpenseMap = new HashMap<>();
+        for (Transaction tx : transactions) {
+            String d = TransactionStore.formatDate(tx.occurredAt);
+            Long prev = dayNetExpenseMap.get(d);
+            long cur = prev == null ? 0L : prev;
+            if ("expense".equals(tx.type)) dayNetExpenseMap.put(d, cur + tx.amountCents);
+            else if ("refund".equals(tx.type)) dayNetExpenseMap.put(d, cur - tx.amountCents);
+        }
         String currentDate = "";
         LinearLayout dayCard = null;
-        long dayExpense = 0;
         for (int i = 0; i < transactions.size(); i++) {
             Transaction tx = transactions.get(i);
             String date = TransactionStore.formatDate(tx.occurredAt);
             if (!date.equals(currentDate)) {
                 currentDate = date;
-                dayExpense = dayExpense(transactions, date);
+                Long dayExpObj = dayNetExpenseMap.get(date);
+                long dayExpense = dayExpObj == null ? 0L : dayExpObj;
                 dayCard = Ui.card(this);
                 LinearLayout header = Ui.row(this);
                 header.addView(Ui.text(this, date, 18, Ui.INK, Typeface.BOLD), new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
-                TextView sum = Ui.text(this, dayExpense > 0 ? "支 ¥" + PaymentParser.formatMoney(dayExpense) : "", 15, Ui.INK, Typeface.BOLD);
+                TextView sum = Ui.text(this, dayExpense != 0 ? "支 ¥" + TransactionStore.formatMoneySigned(dayExpense) : "", 15, Ui.INK, Typeface.BOLD);
                 sum.setGravity(Gravity.END);
                 header.addView(sum);
                 dayCard.addView(header);
@@ -175,14 +237,6 @@ public class SearchActivity extends Activity {
                 }
             }
         }
-    }
-
-    private long dayExpense(List<Transaction> transactions, String date) {
-        long sum = 0;
-        for (Transaction tx : transactions) {
-            if (date.equals(TransactionStore.formatDate(tx.occurredAt)) && "expense".equals(tx.type)) sum += tx.amountCents;
-        }
-        return sum;
     }
 
     private LinearLayout billRow(Transaction tx) {
@@ -207,6 +261,13 @@ public class SearchActivity extends Activity {
     }
 
     private void openTransaction(Transaction tx) {
+        if (TransactionStore.isGoldProfitTransaction(tx)) {
+            long sellTxId = TransactionStore.goldParentSellTxId(tx);
+            if (sellTxId > 0) {
+                startActivity(EditTransactionActivity.intentForTransaction(this, sellTxId));
+            }
+            return;
+        }
         if (tx.confirmStatus == Transaction.CONFIRM_PENDING) {
             startActivity(QuickConfirmActivity.intentForTransaction(this, tx.id));
             return;
@@ -226,6 +287,7 @@ public class SearchActivity extends Activity {
             if (tx.category != null && !tx.category.isEmpty() && !"转账".equals(tx.category)) return tx.category;
             return "转账";
         }
+        if ("refund".equals(tx.type)) return "退款 · " + safe(tx.category);
         return safe(tx.category);
     }
 
@@ -237,25 +299,34 @@ public class SearchActivity extends Activity {
     private String amount(Transaction tx) {
         if ("adjustment".equals(tx.type)) return "调 " + PaymentParser.formatMoney(tx.amountCents);
         if ("transfer".equals(tx.type)) return "转 " + PaymentParser.formatMoney(tx.amountCents);
-        return (("income".equals(tx.type) || "refund".equals(tx.type)) ? "+" : "-") + PaymentParser.formatMoney(tx.amountCents);
+        if ("income".equals(tx.type)) {
+            return tx.amountCents >= 0
+                    ? ("+" + PaymentParser.formatMoney(tx.amountCents))
+                    : TransactionStore.formatMoneySigned(tx.amountCents);
+        }
+        if ("refund".equals(tx.type)) return "+" + PaymentParser.formatMoney(tx.amountCents);
+        return "-" + PaymentParser.formatMoney(tx.amountCents);
     }
 
     private String billIcon(Transaction tx) {
-        if ("income".equals(tx.type) || "refund".equals(tx.type)) return "收";
+        if ("income".equals(tx.type)) return "收";
+        if ("refund".equals(tx.type)) return "退";
         if ("transfer".equals(tx.type)) return "转";
         if ("adjustment".equals(tx.type)) return "调";
         return "支";
     }
 
     private int billColor(Transaction tx) {
-        if ("income".equals(tx.type) || "refund".equals(tx.type)) return Ui.SUCCESS;
+        if ("income".equals(tx.type)) return tx.amountCents >= 0 ? Ui.SUCCESS : Ui.WARNING;
+        if ("refund".equals(tx.type)) return Ui.SUCCESS;
         if ("transfer".equals(tx.type)) return Ui.TRANSFER;
         if ("adjustment".equals(tx.type)) return Ui.MUTED;
         return Ui.WARNING;
     }
 
     private int billBg(Transaction tx) {
-        if ("income".equals(tx.type) || "refund".equals(tx.type)) return Ui.INCOME_BG;
+        if ("income".equals(tx.type)) return tx.amountCents >= 0 ? Ui.INCOME_BG : Ui.EXPENSE_BG;
+        if ("refund".equals(tx.type)) return Ui.INCOME_BG;
         if ("transfer".equals(tx.type)) return Ui.TRANSFER_BG;
         if ("adjustment".equals(tx.type)) return Ui.ADJUST_BG;
         return Ui.EXPENSE_BG;

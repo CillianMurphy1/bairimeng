@@ -42,6 +42,7 @@ public class SettingsActivity extends Activity {
     private ImageView avatarPreview;
     private EditText displayNameInput;
     private EditText signatureInput;
+    private LinearLayout pageView;
     private EditText notifyNameInput;
     private Button notificationPermBtn;
     private Button accessibilityPermBtn;
@@ -59,11 +60,16 @@ public class SettingsActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        Ui.applyBackground(this);
+        if (pageView != null) {
+            pageView.setBackgroundColor(Ui.pageBgColor(this));
+        }
         refreshPermissionStatus();
     }
 
     private void buildUi() {
-        LinearLayout page = new LinearLayout(this);
+        pageView = new LinearLayout(this);
+        LinearLayout page = pageView;
         page.setOrientation(LinearLayout.VERTICAL);
         page.setBackgroundColor(Ui.pageBgColor(this));
         page.addView(Ui.topBar(this, "设置与数据", null));
@@ -308,6 +314,9 @@ public class SettingsActivity extends Activity {
             PrefsManager.clearBackground(this);
             updateBgPreview();
             Ui.applyBackground(this);
+            if (pageView != null) {
+                pageView.setBackgroundColor(Ui.pageBgColor(this));
+            }
             Toast.makeText(this, "已恢复清新浅灰画布", Toast.LENGTH_SHORT).show();
         });
         row.addView(resetBg);
@@ -407,8 +416,9 @@ public class SettingsActivity extends Activity {
         Uri uri = data.getData();
         if (requestCode == REQ_BG) {
             final int seq = ++bgOpSeq;
+            final String bgName = "custom_bg_" + System.currentTimeMillis() + "_" + seq + ".jpg";
             new Thread(() -> {
-                String path = PrefsManager.saveImageToPrivate(getApplicationContext(), uri, "custom_bg_" + seq + ".jpg");
+                String path = PrefsManager.saveImageToPrivate(getApplicationContext(), uri, bgName);
                 runOnUiThread(() -> {
                     if (seq != bgOpSeq) {
                         if (path != null) new java.io.File(path).delete();
@@ -421,6 +431,9 @@ public class SettingsActivity extends Activity {
                         if (!oldPath.isEmpty() && !oldPath.equals(path)) new java.io.File(oldPath).delete();
                         updateBgPreview();
                         Ui.applyBackground(this);
+                        if (pageView != null) {
+                            pageView.setBackgroundColor(Ui.pageBgColor(this));
+                        }
                         Toast.makeText(this, "已更新自定义背景", Toast.LENGTH_SHORT).show();
                     } else {
                         Toast.makeText(this, "背景图片读取失败", Toast.LENGTH_SHORT).show();
@@ -429,8 +442,9 @@ public class SettingsActivity extends Activity {
             }, "save-bg").start();
         } else if (requestCode == REQ_AVATAR) {
             final int seq = ++avatarOpSeq;
+            final String avatarName = "custom_avatar_" + System.currentTimeMillis() + "_" + seq + ".jpg";
             new Thread(() -> {
-                String path = PrefsManager.saveImageToPrivate(getApplicationContext(), uri, "custom_avatar_" + seq + ".jpg");
+                String path = PrefsManager.saveImageToPrivate(getApplicationContext(), uri, avatarName);
                 runOnUiThread(() -> {
                     if (seq != avatarOpSeq) {
                         if (path != null) new java.io.File(path).delete();
@@ -473,7 +487,7 @@ public class SettingsActivity extends Activity {
         String sig = signatureInput.getText().toString().trim();
         String notify = notifyNameInput.getText().toString().trim();
         if (!name.isEmpty()) PrefsManager.setDisplayName(this, name);
-        if (!sig.isEmpty()) PrefsManager.setSignature(this, sig);
+        PrefsManager.setSignature(this, sig);
         if (!notify.isEmpty()) PrefsManager.setNotifyName(this, notify);
     }
 }

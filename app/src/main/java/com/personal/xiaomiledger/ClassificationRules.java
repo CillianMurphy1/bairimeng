@@ -33,6 +33,8 @@ final class ClassificationRules {
 
     private static final Pattern PAYMENT_METHOD_FIELD = Pattern.compile(
             "(?:支付方式|付款方式|扣款方式|支付账户|扣款账户|付款账户|支付渠道|资金来源|转出至|转出到|提现至|提现到|到账银行|到账账户|收款银行|收款账户|退回至|退回账户|退款去向)[:：\\s]+([^\\n]{1,48})");
+    private static final Pattern CARD_BANK_FIELD = Pattern.compile(
+            "(?:卡号|付款卡|扣款卡|支付卡|交易卡)[:：\\s]+([^\\n]{1,48})");
     private static final Pattern PAYMENT_METHOD_STOP = Pattern.compile(
             "(?:收款方|商户名称|商户|商家|店铺|商品|交易时间|支付时间|付款时间|交易单号|商户单号|订单号|当前状态|账单分类|"
                     + "完成|查看订单|查看详情|实付|支付金额|付款金额|优惠|零钱通收益|体验零钱通|开通零钱通|开启零钱通|余额宝收益|立减|满减|¥|￥)");
@@ -150,6 +152,15 @@ final class ClassificationRules {
             String fromMethod = inferAccountFromFragment(normalize(methodField), src, true);
             if (fromMethod != null) {
                 return fromMethod;
+            }
+        }
+        // 云闪付/银行详情页常见「卡号 中国银行银联储蓄卡[0722]」：命中具体银行名时优先返回，避免被页底广告银行干扰
+        Matcher cardMatcher = CARD_BANK_FIELD.matcher(raw);
+        if (cardMatcher.find()) {
+            String slice = PAYMENT_METHOD_STOP.split(cardMatcher.group(1), 2)[0];
+            String cardBank = matchBankInText(normalize(stripAccountNoise(slice)));
+            if (cardBank != null) {
+                return cardBank;
             }
         }
 

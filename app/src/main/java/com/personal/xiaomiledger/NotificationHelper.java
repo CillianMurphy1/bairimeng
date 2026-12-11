@@ -155,7 +155,7 @@ final class NotificationHelper {
         }
         String label = (transaction.confirmTag != null && !transaction.confirmTag.isEmpty())
                 ? transaction.confirmTag : transaction.category;
-        String text = "已自动记账：" + verb + " " + PaymentParser.formatMoney(transaction.amountCents)
+        String text = "已自动记账：" + verb + " " + TransactionStore.formatMoneySigned(transaction.amountCents)
                 + " 元 · " + accountText + " · " + label;
         if (extraHint != null && !extraHint.trim().isEmpty()) {
             text = text + " · " + extraHint.trim();

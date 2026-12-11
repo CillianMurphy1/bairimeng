@@ -124,23 +124,38 @@ public class StatsActivity extends Activity {
         body.addView(monthBar);
 
         long[] range = monthRange();
-        long expense = store.sumBetween("expense", range[0], range[1]);
+        long expense = store.netExpenseBetween(range[0], range[1]);
+        long refundTotal = store.refundSumBetween(range[0], range[1]);
         long income = store.sumBetween("income", range[0], range[1]);
 
         // 总览卡片
         LinearLayout summary = Ui.card(this);
         LinearLayout metrics = Ui.row(this);
-        metrics.addView(metric("支出", PaymentParser.formatMoney(expense), Ui.WARNING));
-        metrics.addView(metric("收入", PaymentParser.formatMoney(income), Ui.SUCCESS));
+        metrics.addView(metric("净支出", TransactionStore.formatMoneySigned(expense), Ui.WARNING));
+        metrics.addView(metric("收入", TransactionStore.formatMoneySigned(income), income >= 0 ? Ui.SUCCESS : Ui.WARNING));
         metrics.addView(metric("结余", TransactionStore.formatMoneySigned(income - expense), Ui.INK));
         summary.addView(metrics);
+        if (refundTotal > 0) {
+            summary.addView(Ui.spacer(this, 8));
+            TextView refundNote = Ui.text(this,
+                    "已按同分类冲减本月退款 ¥" + PaymentParser.formatMoney(refundTotal),
+                    12, Ui.MUTED, Typeface.NORMAL);
+            refundNote.setGravity(Gravity.CENTER);
+            summary.addView(refundNote);
+        }
         body.addView(summary);
 
-        // 统计全部分类支出（含历史/自定义/空分类）并降序排列
+        // 统计全部分类净支出（已按同分类扣除退款；保留跨月/超额退款后的负净值分类）
         List<CategoryStat> stats = new ArrayList<>();
+        List<CategoryStat> netRefundCats = new ArrayList<>();
+        long chartTotal = 0L;
         for (Map.Entry<String, Long> entry : store.expenseByCategoryBetween(range[0], range[1]).entrySet()) {
-            if (entry.getValue() != null && entry.getValue() > 0) {
+            if (entry.getValue() == null || entry.getValue() == 0L) continue;
+            if (entry.getValue() > 0) {
                 stats.add(new CategoryStat(entry.getKey(), entry.getValue()));
+                chartTotal += entry.getValue();
+            } else {
+                netRefundCats.add(new CategoryStat(entry.getKey(), entry.getValue()));
             }
         }
         Collections.sort(stats, new Comparator<CategoryStat>() {
@@ -149,28 +164,47 @@ public class StatsActivity extends Activity {
                 return Long.compare(b.amountCents, a.amountCents);
             }
         });
+        Collections.sort(netRefundCats, new Comparator<CategoryStat>() {
+            @Override
+            public int compare(CategoryStat a, CategoryStat b) {
+                return Long.compare(a.amountCents, b.amountCents);
+            }
+        });
 
         // 环形图表 + 排行卡片
         LinearLayout chartCard = Ui.card(this);
-        chartCard.addView(Ui.text(this, "支出分类构成", 16, Ui.INK, Typeface.BOLD));
+        chartCard.addView(Ui.text(this, "净支出分类构成", 16, Ui.INK, Typeface.BOLD));
         chartCard.addView(Ui.spacer(this, 12));
 
-        if (stats.isEmpty()) {
-            TextView empty = Ui.text(this, "本月还没有支出数据", 14, Ui.MUTED, Typeface.NORMAL);
+        if (stats.isEmpty() && netRefundCats.isEmpty()) {
+            TextView empty = Ui.text(this, "本月还没有净支出数据", 14, Ui.MUTED, Typeface.NORMAL);
             empty.setGravity(Gravity.CENTER);
             empty.setPadding(0, Ui.dp(this, 28), 0, Ui.dp(this, 24));
             chartCard.addView(empty);
         } else {
-            DonutChartView donut = new DonutChartView(this, stats, expense);
-            LinearLayout.LayoutParams dLp = new LinearLayout.LayoutParams(Ui.dp(this, 190), Ui.dp(this, 190));
-            dLp.gravity = Gravity.CENTER_HORIZONTAL;
-            chartCard.addView(donut, dLp);
-            chartCard.addView(Ui.spacer(this, 14));
+            if (!stats.isEmpty()) {
+                DonutChartView donut = new DonutChartView(this, stats, chartTotal);
+                LinearLayout.LayoutParams dLp = new LinearLayout.LayoutParams(Ui.dp(this, 190), Ui.dp(this, 190));
+                dLp.gravity = Gravity.CENTER_HORIZONTAL;
+                chartCard.addView(donut, dLp);
+                chartCard.addView(Ui.spacer(this, 14));
 
-            for (int i = 0; i < stats.size(); i++) {
-                CategoryStat st = stats.get(i);
-                int color = CHART_COLORS[i % CHART_COLORS.length];
-                chartCard.addView(categoryRow(st.name, st.amountCents, expense, color));
+                for (int i = 0; i < stats.size(); i++) {
+                    CategoryStat st = stats.get(i);
+                    int color = CHART_COLORS[i % CHART_COLORS.length];
+                    chartCard.addView(categoryRow(st.name, st.amountCents, chartTotal, color));
+                }
+            }
+            if (!netRefundCats.isEmpty()) {
+                if (!stats.isEmpty()) {
+                    chartCard.addView(Ui.spacer(this, 8));
+                    chartCard.addView(Ui.line(this));
+                    chartCard.addView(Ui.spacer(this, 8));
+                }
+                chartCard.addView(Ui.text(this, "退款净冲减分类（本月退款超出该类支出）", 12, Ui.ACCENT_DARK, Typeface.BOLD));
+                for (CategoryStat st : netRefundCats) {
+                    chartCard.addView(negativeCategoryRow(st.name, st.amountCents));
+                }
             }
         }
         body.addView(chartCard);
@@ -245,6 +279,28 @@ public class StatsActivity extends Activity {
         bar.addView(new View(this), new LinearLayout.LayoutParams(0, Ui.dp(this, 6), 100 - fillWeight));
         box.addView(bar);
         return box;
+    }
+
+    private LinearLayout negativeCategoryRow(String name, long negativeValue) {
+        LinearLayout row = Ui.row(this);
+        row.setPadding(0, Ui.dp(this, 9), 0, Ui.dp(this, 9));
+        TextView icon = Ui.text(this, Ui.categoryEmoji(name), 15, Ui.INK, Typeface.NORMAL);
+        icon.setGravity(Gravity.CENTER);
+        icon.setBackground(Ui.bg(this, Ui.categoryPastelBg(name), 999));
+        row.addView(icon, new LinearLayout.LayoutParams(Ui.dp(this, 32), Ui.dp(this, 32)));
+
+        TextView nameTv = Ui.text(this, name, 14, Ui.INK, Typeface.BOLD);
+        LinearLayout.LayoutParams nLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1);
+        nLp.setMargins(Ui.dp(this, 10), 0, 0, 0);
+        row.addView(nameTv, nLp);
+
+        TextView tagTv = Ui.text(this, "退款冲减  ", 12, Ui.ACCENT_DARK, Typeface.NORMAL);
+        row.addView(tagTv);
+
+        TextView amount = Ui.text(this, "-¥" + PaymentParser.formatMoney(Math.abs(negativeValue)),
+                14, Ui.SUCCESS, Typeface.BOLD);
+        row.addView(amount);
+        return row;
     }
 
     /**

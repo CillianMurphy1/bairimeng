@@ -1,0 +1,316 @@
+package com.personal.xiaomiledger;
+
+import org.junit.Test;
+import java.util.Calendar;
+import static org.junit.Assert.*;
+
+public class LedgerCoreLogicTest {
+
+    @Test
+    public void detectBankType_handlesTransferOutWithArrivalWordsAsExpense() {
+        assertEquals("expense", PaymentParser.detectBankType("招商银行 支出1000.00元 转入余额宝"));
+        assertEquals("expense", PaymentParser.detectBankType("中国银行 跨行转出5000.00元，预计实时到账"));
+        assertEquals("expense", PaymentParser.detectBankType("招商银行 支出2000.00元 转入他行"));
+        assertEquals("expense", PaymentParser.detectBankType("中国银行 您尾号1234借记卡支出1000.00元 存入余额宝"));
+        assertEquals("expense", PaymentParser.detectBankType("中国银行 快捷支付35.00元 收款方招商银行"));
+    }
+
+    @Test
+    public void detectBankType_handlesRealBankInflowsAndRefunds() {
+        assertEquals("income", PaymentParser.detectBankType("招商银行 尾号1234借记卡收入500.00元"));
+        assertEquals("income", PaymentParser.detectBankType("招商银行 入账1000.00元 支付宝提现"));
+        assertEquals("income", PaymentParser.detectBankType("中国银行 收到跨行转账500.00元 付款人张三"));
+        assertEquals("income", PaymentParser.detectBankType("中国银行 转入500.00元 付款人张三"));
+        assertEquals("income", PaymentParser.detectBankType("招商银行 动账提醒：您尾号1234账户到账500.00元"));
+        assertEquals("income", PaymentParser.detectBankType("中国银行 您尾号5678账户实时到账888.00元"));
+        assertEquals("refund", PaymentParser.detectBankType("招商银行 退款到账68.80元"));
+    }
+
+    @Test
+    public void ccbPackageMapsToConstructionBank() {
+        assertEquals("建设银行", PaymentParser.sourceNameForPackage("com.chinamworld.main"));
+        assertEquals("中国银行", PaymentParser.sourceNameForPackage("com.chinamworld.bocmbci"));
+    }
+
+    @Test
+    public void smartTextBillParser_preservesDateTransferAndMerchant() {
+        Calendar cal = Calendar.getInstance();
+        cal.set(2026, Calendar.DECEMBER, 8, 18, 0, 0);
+        cal.set(Calendar.MILLISECOND, 0);
+        long now = cal.getTimeInMillis();
+
+        // 昨天自然语言支出（带银行名 + 支出关键词，不应被 SMS 解析器抢跑丢日期和商户）
+        SmartTextBillParser.ParsedBill milkTea = SmartTextBillParser.parse(null, null, "昨天招行支出 30.5 奶茶", now);
+        assertTrue(milkTea.valid);
+        assertEquals("expense", milkTea.type);
+        assertEquals(3050L, milkTea.amountCents);
+        assertEquals("招商银行", milkTea.accountName);
+        assertTrue(milkTea.merchant.contains("奶茶"));
+        Calendar milkCal = Calendar.getInstance();
+        milkCal.setTimeInMillis(milkTea.occurredAt);
+        assertEquals(7, milkCal.get(Calendar.DAY_OF_MONTH));
+
+        // 昨天跨行转账
+        SmartTextBillParser.ParsedBill bankTransfer = SmartTextBillParser.parse(null, null, "昨天中行转出到招行 2000.00", now);
+        assertTrue(bankTransfer.valid);
+        assertEquals("transfer", bankTransfer.type);
+        assertEquals("中国银行", bankTransfer.accountName);
+        assertEquals("招商银行", bankTransfer.targetAccountName);
+        assertEquals(200000L, bankTransfer.amountCents);
+        Calendar trCal = Calendar.getInstance();
+        trCal.setTimeInMillis(bankTransfer.occurredAt);
+        assertEquals(7, trCal.get(Calendar.DAY_OF_MONTH));
+
+        // 转入余额宝
+        SmartTextBillParser.ParsedBill yuebaoTopUp = SmartTextBillParser.parse(null, null, "招行转入余额宝 1000.00", now);
+        assertTrue(yuebaoTopUp.valid);
+        assertEquals("transfer", yuebaoTopUp.type);
+        assertEquals("招商银行", yuebaoTopUp.accountName);
+        assertEquals(TransactionStore.ALIPAY_BALANCE_ACCOUNT, yuebaoTopUp.targetAccountName);
+        assertEquals(100000L, yuebaoTopUp.amountCents);
+
+        // 建行口语简称（21家银行覆盖）
+        SmartTextBillParser.ParsedBill ccbSalary = SmartTextBillParser.parse(null, null, "前天建行收到工资 8500", now);
+        assertTrue(ccbSalary.valid);
+        assertEquals("income", ccbSalary.type);
+        assertEquals("建设银行", ccbSalary.accountName);
+        assertEquals(850000L, ccbSalary.amountCents);
+        Calendar salCal = Calendar.getInstance();
+        salCal.setTimeInMillis(ccbSalary.occurredAt);
+        assertEquals(6, salCal.get(Calendar.DAY_OF_MONTH));
+
+        // 完整粘贴的银行短信仍走 SMS 通知解析器
+        SmartTextBillParser.ParsedBill sms = SmartTextBillParser.parse(null, null,
+                "【招商银行】您尾号1234借记卡于12月08日快捷支付人民币32.50元，余额1000.00元", now);
+        assertTrue(sms.valid);
+        assertEquals("expense", sms.type);
+        assertEquals(3250L, sms.amountCents);
+        assertEquals("招商银行", sms.accountName);
+    }
+
+    @Test
+    public void goldHelpersAndMoneyFundTemplate_workAsExpected() {
+        Transaction linkedProfit = new Transaction();
+        linkedProfit.notificationKey = "gold:profit:456";
+        assertTrue(TransactionStore.isGoldProfitTransaction(linkedProfit));
+        assertEquals(456L, TransactionStore.goldParentSellTxId(linkedProfit));
+
+        Transaction manualProfit = new Transaction();
+        manualProfit.notificationKey = "gold:profit:manual:1:170000:2";
+        assertTrue(TransactionStore.isGoldProfitTransaction(manualProfit));
+        assertEquals(-1L, TransactionStore.goldParentSellTxId(manualProfit));
+
+        assertTrue(TransactionStore.isDerivedInvestmentAccount("黄金交易池"));
+        assertTrue(TransactionStore.isDerivedInvestmentAccount("京东基金"));
+        assertTrue(TransactionStore.isDerivedInvestmentAccount("京东黄金"));
+        assertFalse(TransactionStore.isDerivedInvestmentAccount("浙商银行"));
+
+        assertEquals(2550L, TransactionStore.parseAdjustmentSignedDelta("平账：100.00 -> 125.50"));
+        assertEquals(-2000L, TransactionStore.parseAdjustmentSignedDelta("平账：100.00 -> 80.00"));
+
+        assertEquals(2.0, AutoSaveManager.extractExplicitGoldGrams("浙商黄金 买金 2g"), 0.0001);
+        assertEquals(0.5, AutoSaveManager.extractExplicitGoldGrams("卖金 0.5克"), 0.0001);
+
+        assertEquals("https://api.example.com?PageSize=15&code={code}",
+                InvestmentQuoteClient.moneyFundTemplate("https://api.example.com?PageSize=1&code={code}"));
+    }
+
+    @Test
+    public void goldLotMatching_computesExactMatchedCostAndRealizedProfit() {
+        java.util.List<TransactionStore.GoldLot> lots = new java.util.ArrayList<>();
+        TransactionStore.GoldLot lot1 = new TransactionStore.GoldLot(2.0, 800.0, 1000L, "买入1");
+        lot1.id = 101L;
+        TransactionStore.GoldLot lot2 = new TransactionStore.GoldLot(3.0, 850.0, 2000L, "买入2");
+        lot2.id = 102L;
+        lots.add(lot2);
+        lots.add(lot1);
+
+        // 1) 自动匹配最低价单笔：卖出 2.5g，应先核销 2g@800 + 0.5g@850 = 2025.00元
+        TransactionStore.GoldDeductionResult autoDed = TransactionStore.deductGoldLots(lots, 2.5, 0L);
+        assertTrue(autoDed.ok);
+        assertEquals(202500L, autoDed.matchedCostCents);
+        assertEquals(1, lots.size());
+        assertEquals(2.5, lots.get(0).grams, 0.0001);
+        assertEquals(850.0, lots.get(0).unitPrice, 0.0001);
+
+        // 假设实收 2200.00 元，则平仓净利润 = +175.00 元
+        assertEquals(17500L, 220000L - autoDed.matchedCostCents);
+
+        // 2) 指定优先平仓单笔：新增一笔更低价 1g@780，但显式指定平仓 lot2 (id=102, 850/g)
+        TransactionStore.GoldLot lot3 = new TransactionStore.GoldLot(1.0, 780.0, 3000L, "买入3");
+        lot3.id = 103L;
+        lots.add(lot3);
+        TransactionStore.GoldDeductionResult prefDed = TransactionStore.deductGoldLots(lots, 1.0, 102L);
+        assertTrue(prefDed.ok);
+        assertEquals(85000L, prefDed.matchedCostCents);
+        // 卖出 1g 实收 830.00 元 -> 亏损 -20.00 元
+        assertEquals(-2000L, 83000L - prefDed.matchedCostCents);
+
+        // 3) 超卖拦截：当前剩余 1.5g + 1.0g = 2.5g，卖出 3.0g 必须返回 ok=false
+        TransactionStore.GoldDeductionResult overSell = TransactionStore.deductGoldLots(lots, 3.0, 0L);
+        assertFalse(overSell.ok);
+    }
+
+    @Test
+    public void smartPurposePredictor_separatesIncomeAndExpenseDirection() {
+        Transaction incomeTx = new Transaction();
+        incomeTx.type = "income";
+        incomeTx.amountCents = 5000L;
+        incomeTx.merchant = "瑞幸咖啡";
+        incomeTx.rawText = "瑞幸咖啡 转账收入 50.00元";
+        java.util.List<SmartPurposePredictor.PurposeSuggestion> incList =
+                SmartPurposePredictor.predict(null, null, incomeTx);
+        assertFalse(incList.isEmpty());
+        for (SmartPurposePredictor.PurposeSuggestion s : incList) {
+            assertNotEquals("饮品", s.tag);
+            assertNotEquals("午餐", s.tag);
+        }
+
+        Transaction expenseTx = new Transaction();
+        expenseTx.type = "expense";
+        expenseTx.amountCents = 1800L;
+        expenseTx.merchant = "瑞幸咖啡";
+        expenseTx.rawText = "微信支付 瑞幸咖啡 18.00元";
+        java.util.List<SmartPurposePredictor.PurposeSuggestion> expList =
+                SmartPurposePredictor.predict(null, null, expenseTx);
+        assertFalse(expList.isEmpty());
+        assertEquals("饮品", expList.get(0).tag);
+    }
+
+    @Test
+    public void recentPaymentGate_channelUsesResolvedBankAndSeparatesSmsFromApp() {
+        ParsedPayment appPay = new ParsedPayment();
+        appPay.sourcePackage = "com.chinamworld.bocmbci";
+        appPay.sourceApp = "中国银行";
+        appPay.notificationKey = "notify:boc:1";
+
+        ParsedPayment smsPay = new ParsedPayment();
+        smsPay.sourcePackage = "com.android.mms";
+        smsPay.sourceApp = "银行短信";
+        smsPay.notificationKey = "notify:mms:1";
+
+        assertEquals("bank_app:中国银行", RecentPaymentGate.channel(appPay, "中国银行"));
+        assertEquals("bank_sms:中国银行", RecentPaymentGate.channel(smsPay, "中国银行"));
+        assertNotEquals(
+                RecentPaymentGate.channel(appPay, "中国银行"),
+                RecentPaymentGate.channel(smsPay, "中国银行"));
+    }
+
+    @Test
+    public void transferCompatibility_blocksConsumptionSmsAndUnrelatedZeroAmountIncome() {
+        Transaction bankToYuebao = new Transaction();
+        bankToYuebao.type = "transfer";
+        bankToYuebao.accountName = "招商银行";
+        bankToYuebao.targetAccountName = TransactionStore.ALIPAY_BALANCE_ACCOUNT;
+        bankToYuebao.amountCents = 10000L;
+        bankToYuebao.rawText = "支付宝 转入余额宝成功 100.00元 招商银行";
+
+        ParsedPayment starbucksSms = new ParsedPayment();
+        starbucksSms.type = "expense";
+        starbucksSms.amountCents = 10000L;
+        starbucksSms.sourcePackage = "com.android.mms";
+        starbucksSms.sourceApp = "招商银行";
+        starbucksSms.merchant = "星巴克";
+        starbucksSms.rawText = "【招商银行】您尾号1234在星巴克消费人民币100.00元";
+        assertTrue(AutoSaveManager.isIncompatibleWithTransfer(bankToYuebao, true, starbucksSms));
+
+        ParsedPayment matchingYuebaoSms = new ParsedPayment();
+        matchingYuebaoSms.type = "expense";
+        matchingYuebaoSms.amountCents = 10000L;
+        matchingYuebaoSms.sourcePackage = "com.android.mms";
+        matchingYuebaoSms.sourceApp = "招商银行";
+        matchingYuebaoSms.merchant = "";
+        matchingYuebaoSms.rawText = "【招商银行】您尾号1234支付宝快捷支付支出人民币100.00元";
+        assertFalse(AutoSaveManager.isIncompatibleWithTransfer(bankToYuebao, true, matchingYuebaoSms));
+
+        Transaction bankToBank = new Transaction();
+        bankToBank.type = "transfer";
+        bankToBank.accountName = "招商银行";
+        bankToBank.targetAccountName = "建设银行";
+        bankToBank.amountCents = 10000L;
+        bankToBank.rawText = "招商银行 跨行转出100.00元至建设银行";
+        assertTrue(AutoSaveManager.isIncompatibleWithTransfer(bankToBank, true, matchingYuebaoSms));
+
+        // 0 金额无关入账提醒（未指明支付宝/提现/网联渠道或明确工资入账）不应错配给支付宝提现
+        assertFalse(RecentPaymentGate.bankCompatibleWithWalletTransfer(
+                "建设银行：您尾号1234账户有一笔入账提醒，点击查看", "支付宝", "余额宝提现 100.00元", "建设银行"));
+        assertFalse(RecentPaymentGate.bankCompatibleWithWalletTransfer(
+                "建设银行：您尾号1234账户收到一笔工资入账", "支付宝", "余额宝提现 100.00元", "建设银行"));
+        // 纯隐私通用动账提示（中行“借记卡动账提醒”）和明确带支付宝/提现字样的零额提醒允许配对
+        assertTrue(RecentPaymentGate.bankCompatibleWithWalletTransfer(
+                "中国银行 您有1条消息 借记卡动账提醒", "支付宝", "余额宝提现 100.00元", "中国银行"));
+        assertTrue(RecentPaymentGate.bankCompatibleWithWalletTransfer(
+                "招商银行：您尾号1234账户收到一笔支付宝提现入账", "支付宝", "余额宝提现 100.00元", "招商银行"));
+    }
+
+    @Test
+    public void unionPayWithDiscountAndChinaBank_parsesActualPaidAmountMerchantAndFuses() {
+        String detailScreen = "银联交易详情 西安电子科技大学 -¥14.00 优惠信息 银联优惠-¥1.00 "
+                + "卡号 中国银行银联储蓄卡[0722] 交易时间 2026-12-11 12:04:58 订单金额 ¥15.00 "
+                + "交易渠道 云闪付APP 交易类别 消费 分类 医疗教育-教育学费 受理网络 银联 点击展开更多 余额查询";
+
+        assertTrue(PaymentParser.isWatchedOrBankLike("com.unionpay", detailScreen));
+        ParsedPayment parsed = PaymentParser.parseRawText("com.unionpay", detailScreen, 1796961900000L);
+        assertNotNull(parsed);
+        assertEquals("expense", parsed.type);
+        assertEquals(1400L, parsed.amountCents);
+        assertEquals("云闪付", parsed.sourceApp);
+        assertEquals("西安电子科技大学", parsed.merchant);
+        assertEquals("中国银行", ClassificationRules.inferAccount(parsed.rawText, parsed.sourceApp));
+
+        // 即使优惠金额排在实付金额前面，也必须跳过优惠金额并取真实实付 ¥14.00
+        String promoBeforeActual = "付款成功 银联优惠-¥1.00 实付 -¥14.00 订单金额 ¥15.00 中国银行储蓄卡(0722) 点击查看详情";
+        ParsedPayment promoParsed = PaymentParser.parseRawText("com.unionpay", promoBeforeActual, 1796961900000L);
+        assertNotNull(promoParsed);
+        assertEquals(1400L, promoParsed.amountCents);
+        assertEquals("中国银行", ClassificationRules.inferAccount(promoParsed.rawText, promoParsed.sourceApp));
+
+        // 仅有订单金额无单独实付金额时仍可正确回退到订单金额
+        ParsedPayment orderOnly = PaymentParser.parseRawText("com.unionpay", "支付成功 订单金额 ¥15.00 中国银行借记卡", 1796961900000L);
+        assertNotNull(orderOnly);
+        assertEquals(1500L, orderOnly.amountCents);
+
+        // 仅刚完成 90 秒内的银联交易详情页允许无障碍入账，3 小时后翻看历史账单绝不重复触发
+        Calendar freshCal = Calendar.getInstance();
+        freshCal.set(2026, Calendar.DECEMBER, 11, 12, 5, 10);
+        freshCal.set(Calendar.MILLISECOND, 0);
+        assertTrue(PaymentAccessibilityService.isFreshUnionPayDetailScreen(detailScreen, freshCal.getTimeInMillis()));
+
+        Calendar staleCal = Calendar.getInstance();
+        staleCal.set(2026, Calendar.DECEMBER, 11, 15, 34, 0);
+        staleCal.set(Calendar.MILLISECOND, 0);
+        assertFalse(PaymentAccessibilityService.isFreshUnionPayDetailScreen(detailScreen, staleCal.getTimeInMillis()));
+
+        // 云闪付消费与后续到达的中国银行“云闪付消费”短信应跨源融合为一笔，同时不误融微信消费
+        Transaction priorUnionPay = new Transaction();
+        priorUnionPay.id = 88L;
+        priorUnionPay.type = "expense";
+        priorUnionPay.amountCents = 1400L;
+        priorUnionPay.sourceApp = "云闪付";
+        priorUnionPay.accountName = "中国银行";
+        priorUnionPay.merchant = "西安电子科技大学";
+        priorUnionPay.rawText = detailScreen;
+        priorUnionPay.occurredAt = 1796961900000L;
+
+        Transaction incomingBocSms = new Transaction();
+        incomingBocSms.type = "expense";
+        incomingBocSms.amountCents = 1400L;
+        incomingBocSms.sourceApp = "中国银行";
+        incomingBocSms.accountName = "中国银行";
+        incomingBocSms.rawText = "【中国银行】您尾号0722借记卡通过云闪付消费人民币14.00元";
+        incomingBocSms.occurredAt = 1796961908000L;
+
+        ParsedPayment bocSmsPay = new ParsedPayment();
+        bocSmsPay.type = "expense";
+        bocSmsPay.amountCents = 1400L;
+        bocSmsPay.sourcePackage = "com.android.mms";
+        bocSmsPay.sourceApp = "中国银行";
+        bocSmsPay.rawText = incomingBocSms.rawText;
+        bocSmsPay.occurredAt = incomingBocSms.occurredAt;
+
+        assertNotNull(RecentPaymentGate.evaluateFusionCandidate(
+                priorUnionPay, incomingBocSms, bocSmsPay, java.util.Collections.<String>emptySet(), false));
+        assertTrue(RecentPaymentGate.bankMentionsOtherPlatform(incomingBocSms.rawText, "微信"));
+        assertFalse(RecentPaymentGate.bankMentionsOtherPlatform(incomingBocSms.rawText, "云闪付"));
+    }
+}

@@ -20,7 +20,7 @@ public final class InvestmentSyncJobService extends JobService {
         if (scheduler == null) return;
         JobInfo job = new JobInfo.Builder(JOB_ID, new ComponentName(app, InvestmentSyncJobService.class))
                 .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
-                .setOverrideDeadline(5000L)
+                .setBackoffCriteria(15L * 60L * 1000L, JobInfo.BACKOFF_POLICY_EXPONENTIAL)
                 .build();
         scheduler.schedule(job);
     }
@@ -32,12 +32,17 @@ public final class InvestmentSyncJobService extends JobService {
         }
         Context app = getApplicationContext();
         Thread t = new Thread(() -> {
+            boolean needsRetry = false;
             try {
-                InvestmentQuoteClient.syncAll(app);
+                InvestmentQuoteClient.SyncResult res = InvestmentQuoteClient.syncAll(app);
+                if (res != null && res.total > 0 && res.updated == 0 && res.failed > 0) {
+                    needsRetry = true;
+                }
             } catch (RuntimeException e) {
+                needsRetry = true;
                 Log.w("InvestmentSyncJob", "Scheduled investment sync failed", e);
             } finally {
-                jobFinished(params, false);
+                jobFinished(params, needsRetry);
             }
         }, "investment-quote-job");
         worker = t;
