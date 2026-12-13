@@ -126,6 +126,14 @@ final class PaymentContextStore {
                 .apply();
     }
 
+    static synchronized void clearUnconfirmedDraft(Context context, String platform) {
+        if (context == null || platform == null || platform.isEmpty()) return;
+        SharedPreferences prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        if (!prefs.getBoolean(platform + ".from_result", false)) {
+            prefs.edit().remove(platform + ".seen").remove(platform + ".amount").apply();
+        }
+    }
+
     static synchronized ParsedPayment enrichBankPayment(Context context, ParsedPayment payment) {
         if (payment == null) return null;
         SharedPreferences prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
@@ -310,12 +318,13 @@ final class PaymentContextStore {
                     || containsAny(cachedRaw, "支付成功", "付款成功", "消费成功", "交易成功", "交易完成",
                     "付款完成", "支付完成", "已支付", "银联交易详情", "退款到账", "已退款",
                     "确认收款", "待对方收款", "朋友收款", "转账成功", "已转账", "已发起转账", "转账已发起", "将退还给你");
-            // 微信发红包或快速点掉转账结果页时，支付密码/指纹确认弹窗已缓存精确金额与银行卡；
-            // 当真实银行 0 金额动账提醒在 20 秒内紧随到达时，银行动账本身即可证明付款已成交。
-            boolean freshConfirmSheet = !resultScreen && age <= 20_000L
+            // 微信转账/发红包时，支付密码与指纹确认弹窗常受系统 FLAG_SECURE 隔离，但前一步的“转账金额/塞钱进红包”页面
+            // 始终可读；当真实银行 0 金额动账提醒在 25 秒内紧随到达时，银行动账本身即可证明付款已成交。
+            boolean freshConfirmSheet = !resultScreen && age <= 25_000L
                     && (sameBank || "未确认账户".equals(cachedAccount))
                     && containsAny(cachedRaw, "支付密码", "请输入支付密码", "使用密码", "指纹", "面容",
-                    "确认支付", "确认付款", "立即支付", "立即付款", "塞钱进红包");
+                    "确认支付", "确认付款", "立即支付", "立即付款", "塞钱进红包",
+                    "转账金额", "转账给", "添加转账说明", "微信转账");
             if (age > ZERO_AMOUNT_BANK_WINDOW_MS || (!resultScreen && !freshConfirmSheet)) return false;
             return sameBank || "未确认账户".equals(cachedAccount)
                     || (RecentPaymentGate.isWalletAccountForPlatform(cachedAccount, platform) && !cachedFromResult);

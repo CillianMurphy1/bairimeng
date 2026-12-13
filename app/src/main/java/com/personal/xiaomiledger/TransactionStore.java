@@ -1363,6 +1363,11 @@ final class TransactionStore extends SQLiteOpenHelper {
      * 为自动识别到的退款查找最近 30 天内最匹配的原消费账单（优先同金额 + 同商户 + 同账户，且尚未关联其他退款）。
      */
     Transaction findRefundOriginalCandidate(String accountName, long amountCents, String merchant, long occurredAt) {
+        return findRefundOriginalCandidate(accountName, amountCents, merchant, occurredAt, false);
+    }
+
+    Transaction findRefundOriginalCandidate(String accountName, long amountCents, String merchant,
+                                            long occurredAt, boolean redPacketHint) {
         if (amountCents <= 0) return null;
         long now = occurredAt > 0 ? occurredAt : System.currentTimeMillis();
         long start = now - 30L * 24L * 3600L * 1000L;
@@ -1387,9 +1392,14 @@ final class TransactionStore extends SQLiteOpenHelper {
                         && (candKey.equals(cleanMerchantKey)
                         || candKey.contains(cleanMerchantKey)
                         || cleanMerchantKey.contains(candKey));
-                if (!exactAmount && !merchantMatch) continue;
+                boolean redPacketMatch = redPacketHint
+                        && ("发红包".equals(cand.category)
+                        || (cand.merchant != null && cand.merchant.contains("红包"))
+                        || (cand.rawText != null && cand.rawText.contains("红包")));
+                if (!exactAmount && !merchantMatch && !redPacketMatch) continue;
                 int score = exactAmount ? 100 : 50;
                 if (merchantMatch) score += 80;
+                if (redPacketMatch) score += 70;
                 if (accountName != null && !accountName.isEmpty() && accountName.equals(cand.accountName)) {
                     score += 40;
                 }
@@ -1400,6 +1410,21 @@ final class TransactionStore extends SQLiteOpenHelper {
             }
         }
         return bestScore >= 100 ? best : null;
+    }
+
+    boolean hasRecentRefundDuplicate(long amountCents, String accountName, long occurredAt) {
+        if (amountCents <= 0) return false;
+        long center = occurredAt > 0 ? occurredAt : System.currentTimeMillis();
+        long start = center - 48L * 3600L * 1000L;
+        long end = center + 300_000L;
+        try (Cursor c = getReadableDatabase().query(
+                "transactions", new String[]{"id"},
+                "type='refund' AND amount_cents=? AND account_name=? AND occurred_at>=? AND occurred_at<=? AND confirm_status<>2",
+                new String[]{String.valueOf(amountCents), accountName == null ? "" : accountName,
+                        String.valueOf(start), String.valueOf(end)},
+                null, null, "occurred_at DESC", "1")) {
+            return c.moveToFirst();
+        }
     }
 
     Transaction findAndEnrichRecentTransferTo(String toAccount, long amountCents, long occurredAt, String extraRaw) {

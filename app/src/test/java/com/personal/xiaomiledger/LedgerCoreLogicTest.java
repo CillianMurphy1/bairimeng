@@ -368,4 +368,124 @@ public class LedgerCoreLogicTest {
         assertEquals("王五", alipayOut.merchant);
         assertEquals("中国银行", ClassificationRules.inferAccount(alipayOut.rawText, alipayOut.sourceApp));
     }
+
+    @Test
+    public void transferAndRedPacketLifecycle_allEightScenariosWorkCleanly() {
+        // 场景1：对方接收转账 / 领取红包的状态回执绝不能误记成自己收入或二次支出
+        assertNull(PaymentParser.parseRawText("com.tencent.mm", "张三对方已收款 ¥88.00", 1796993000000L));
+        assertNull(PaymentParser.parseRawText("com.tencent.mm", "微信转账 已被接收 ¥88.00", 1796993000000L));
+        assertNull(PaymentParser.parseRawText("com.tencent.mm", "张三领取了你的红包 ¥50.00", 1796993000000L));
+
+        // 场景2：微信（银行卡）转账被对方退回 / 24h过期退还（含“未确认”和“退还”）
+        ParsedPayment bankTransferReturned = PaymentParser.parseRawText("com.tencent.mm",
+                "微信支付 转账过期退还通知 超过24小时未确认收款，已退还 ¥100.00 至中国银行", 1796993100000L);
+        assertNotNull(bankTransferReturned);
+        assertEquals("refund", bankTransferReturned.type);
+        assertEquals(10000L, bankTransferReturned.amountCents);
+        assertEquals("中国银行", ClassificationRules.inferAccount(bankTransferReturned.rawText, bankTransferReturned.sourceApp));
+
+        ParsedPayment origRouteReturn = PaymentParser.parseRawText("com.tencent.mm",
+                "微信支付 转账退还 ¥100.00 已被对方退还，资金已原路退回", 1796993100000L);
+        assertNotNull(origRouteReturn);
+        assertEquals("refund", origRouteReturn.type);
+        assertEquals(10000L, origRouteReturn.amountCents);
+
+        // 场景3 & 8：微信零钱转账退回 / 红包24h未领自动退回零钱
+        ParsedPayment walletTransferReturn = PaymentParser.parseRawText("com.tencent.mm",
+                "微信支付 转账退还通知 ¥66.00 已退还至零钱", 1796993200000L);
+        assertNotNull(walletTransferReturn);
+        assertEquals("refund", walletTransferReturn.type);
+        assertEquals(6600L, walletTransferReturn.amountCents);
+        assertEquals("微信零钱", ClassificationRules.inferAccount(walletTransferReturn.rawText, walletTransferReturn.sourceApp));
+
+        ParsedPayment redPacketAutoReturn = PaymentParser.parseRawText("com.tencent.mm",
+                "微信支付 红包退还通知 超过24小时未被领取，已自动退回零钱 ¥50.00", 1796993300000L);
+        assertNotNull(redPacketAutoReturn);
+        assertEquals("refund", redPacketAutoReturn.type);
+        assertEquals(5000L, redPacketAutoReturn.amountCents);
+        assertEquals("微信零钱", ClassificationRules.inferAccount(redPacketAutoReturn.rawText, redPacketAutoReturn.sourceApp));
+
+        // 场景4：各银行 App 直接转账给个人 -> 支出（含“转出人民币/支出人民币/入账人民币”防误删）
+        assertEquals("expense", PaymentParser.detectBankType("【招商银行】您尾号1234账户转出人民币500.00元，收款人张三，预计实时到账"));
+        assertEquals("expense", PaymentParser.detectBankType("【工商银行】您尾号1234借记卡支出人民币300.00元"));
+        assertEquals("income", PaymentParser.detectBankType("【招商银行】您尾号1234账户入账人民币500.00元，付款人李四"));
+        assertEquals("expense", PaymentParser.detectBankType("【交通银行】您尾号5678借记卡转账支出200.00元"));
+
+        // 场景5 & 7：微信发红包状态机（群普通红包总金额、零钱发红包成功、银行卡发红包成功、取消防误触、FLAG_SECURE气泡+1）
+        assertEquals(Long.valueOf(5000L), PaymentParser.extractWechatRedPacketDraftAmount(
+                "发红包 普通红包 红包个数 5 个 单个金额 10.00 元 ¥50.00 塞钱进红包"));
+
+        PaymentAccessibilityService.RedPacketTracker tracker = new PaymentAccessibilityService.RedPacketTracker();
+        long t = 1796994000000L;
+        // 零钱发红包成功路径：聊天 -> 发红包 -> 密码确认弹窗(零钱) -> 直接回聊天出现红包气泡
+        assertNull(tracker.onWechatScreen("按住 说话 表情 更多功能按钮 你好", t));
+        assertNull(tracker.onWechatScreen("发红包 单个金额 50.00 元 ¥50.00 塞钱进红包", t + 2000));
+        assertNull(tracker.onWechatScreen("请输入支付密码 微信红包 ¥50.00 付款方式 零钱", t + 4000));
+        PaymentAccessibilityService.RedPacketTracker.RedPacketEvent walletRp =
+                tracker.onWechatScreen("按住 说话 表情 更多功能按钮 恭喜发财，大吉大利 微信红包", t + 6000);
+        assertNotNull(walletRp);
+        assertEquals(5000L, walletRp.amountCents);
+        assertEquals("微信零钱", walletRp.accountHint);
+
+        // 取消路径：密码弹窗点取消退回编辑页再返回聊天 -> 绝不误触发
+        assertNull(tracker.onWechatScreen("发红包 金额 20.00 元 ¥20.00 塞钱进红包", t + 10000));
+        assertNull(tracker.onWechatScreen("请输入支付密码 微信红包 ¥20.00 付款方式 中国银行储蓄卡(0722)", t + 12000));
+        assertNull(tracker.onWechatScreen("发红包 金额 20.00 元 ¥20.00 塞钱进红包", t + 13000));
+        assertNull(tracker.onWechatScreen("按住 说话 表情 更多功能按钮 恭喜发财，大吉大利 微信红包", t + 15000));
+
+        // 银行卡发红包 + FLAG_SECURE（无确认弹窗文本，但聊天红包气泡数从 1 增至 2）
+        assertNull(tracker.onWechatScreen("发红包 金额 100.00 元 ¥100.00 塞钱进红包", t + 20000));
+        PaymentAccessibilityService.RedPacketTracker.RedPacketEvent secureRp =
+                tracker.onWechatScreen("按住 说话 表情 更多功能按钮 微信红包 恭喜发财 微信红包", t + 25000);
+        assertNotNull(secureRp);
+        assertEquals(10000L, secureRp.amountCents);
+        assertEquals("", secureRp.accountHint);
+
+        // 点开微信退款到账详情页：48小时内允许补录，历史旧单拒绝
+        Calendar nowCal = Calendar.getInstance();
+        nowCal.set(2026, Calendar.DECEMBER, 11, 21, 0, 0);
+        assertTrue(PaymentAccessibilityService.looksLikeWechatRefundResult(
+                "退款到账通知 退款金额 ¥100.00 退回零钱 退款时间 2026-12-11 20:00:00", nowCal.getTimeInMillis()));
+        assertFalse(PaymentAccessibilityService.looksLikeWechatRefundResult(
+                "退款到账通知 退款金额 ¥100.00 退回零钱 退款时间 2026-11-01 10:00:00", nowCal.getTimeInMillis()));
+
+        // v0.5.16 补强：微信“转账金额 50”（无 ¥ 符号）与“¥ 图标渲染”的纯两位小数结果页 + 跳过结果页直接回聊天的兜底状态机
+        ParsedPayment composeNoYen = PaymentParser.parsePaymentPreviewContext("com.tencent.mm",
+                "转账给 张三 转账金额 50 添加转账说明 转账", 1796995000000L);
+        assertNotNull(composeNoYen);
+        assertEquals("expense", composeNoYen.type);
+        assertEquals(5000L, composeNoYen.amountCents);
+        assertEquals("张三", composeNoYen.merchant);
+
+        ParsedPayment resultIconYen = PaymentParser.parseRawText("com.tencent.mm",
+                "待 张三 确认收款 88.00 完成", 1796995005000L);
+        assertNotNull(resultIconYen);
+        assertEquals("expense", resultIconYen.type);
+        assertEquals(8800L, resultIconYen.amountCents);
+        assertEquals("张三", resultIconYen.merchant);
+
+        PaymentAccessibilityService.FriendTransferTracker tr = new PaymentAccessibilityService.FriendTransferTracker();
+        long ft = 1796995100000L;
+        assertNull(tr.onWechatScreen("按住 说话 表情 更多功能按钮 聊天中", ft));
+        assertNull(tr.onWechatScreen("转账给 张三 转账金额 50 添加转账说明 转账", ft + 2000));
+        // FLAG_SECURE 屏蔽密码窗 + 跳过结果页直接回聊天新增“你发起了一笔转账”气泡
+        PaymentAccessibilityService.FriendTransferTracker.TransferEvent trEv =
+                tr.onWechatScreen("按住 说话 表情 更多功能按钮 ¥50.00 你发起了一笔转账 微信转账", ft + 6000);
+        assertNotNull(trEv);
+        assertFalse(trEv.cancelled);
+        assertEquals(5000L, trEv.amountCents);
+        assertEquals("张三", trEv.recipient);
+
+        // 用户在转账输入页直接返回取消 -> 返回 cancelled=true 清空草稿
+        assertNull(tr.onWechatScreen("转账给 李四 转账金额 200 添加转账说明 转账", ft + 10000));
+        PaymentAccessibilityService.FriendTransferTracker.TransferEvent cancelEv =
+                tr.onWechatScreen("按住 说话 表情 更多功能按钮 ¥50.00 你发起了一笔转账 微信转账", ft + 12000);
+        assertNotNull(cancelEv);
+        assertTrue(cancelEv.cancelled);
+
+        // 若结果页已抢先落账并调用 resetDraft()，再点“完成”回到聊天绝不重复触发
+        assertNull(tr.onWechatScreen("转账给 王五 转账金额 66 添加转账说明 转账", ft + 15000));
+        tr.resetDraft();
+        assertNull(tr.onWechatScreen("按住 说话 表情 更多功能按钮 ¥50.00 你发起了一笔转账 微信转账 ¥66.00 你发起了一笔转账 微信转账", ft + 17000));
+    }
 }

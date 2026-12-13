@@ -112,9 +112,13 @@ final class PaymentParser {
             "(?:人民币|RMB|CNY|￥|¥)?\\s*([0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\\.([0-9]{1,2}))?(?![0-9,.])\\s*元?");
     // 明确实付/实际交易金额标签（优先级高于页面中的“订单金额/原价/合计”，避免云闪付/淘宝有优惠立减时错取原价）
     private static final Pattern ACTUAL_LABELED_AMOUNT_PATTERN = Pattern.compile(
-            "(?:实付金额|实付款|实付|实际支付|实际付款|实扣金额|实扣|支付金额|付款金额|扣款金额|消费金额|交易金额|支出金额|入账金额|到账金额|退款金额|转入金额|转出金额|提现金额|充值金额|转入成功|成功转入|转出成功|转出申请已提交|提现成功|提现申请已提交)[:：\\s\\-−]*(?:人民币|RMB|CNY|￥|¥)?\\s*([0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\\.([0-9]{1,2}))?(?![0-9,.])\\s*元?");
+            "(?:实付金额|实付款|实付|实际支付|实际付款|实扣金额|实扣|支付金额|付款金额|扣款金额|消费金额|交易金额|转账金额|支出金额|入账金额|到账金额|退款金额|退还金额|转入金额|转出金额|提现金额|充值金额|转入成功|成功转入|转出成功|转出申请已提交|提现成功|提现申请已提交)[:：\\s\\-−]*(?:人民币|RMB|CNY|￥|¥)?\\s*([0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\\.([0-9]{1,2}))?(?![0-9,.])\\s*元?");
     private static final Pattern FALLBACK_LABELED_AMOUNT_PATTERN = Pattern.compile(
             "(?:订单金额|商品金额|合计|共计|总计|应付)[:：\\s]*(?:人民币|RMB|CNY|￥|¥)?\\s*([0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\\.([0-9]{1,2}))?(?![0-9,.])\\s*元?");
+    private static final Pattern RED_PACKET_SUBMIT_AMOUNT = Pattern.compile(
+            "(?:¥|￥|人民币|RMB|CNY)?\\s*([0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\\.([0-9]{1,2}))?(?![0-9,.])\\s*元?\\s*塞钱进红包");
+    private static final Pattern RED_PACKET_TOTAL_AMOUNT = Pattern.compile(
+            "总金额[:：\\s]*(?:¥|￥|人民币|RMB|CNY)?\\s*([0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\\.([0-9]{1,2}))?(?![0-9,.])\\s*元?");
     private static final Pattern UNIONPAY_HEADLINE_MERCHANT = Pattern.compile(
             "(?:银联交易详情|交易详情|付款成功|支付成功|消费成功|交易成功|支付完成|付款完成|交易完成)\\s+(?:完成\\s+)?([^\\n¥￥0-9]{2,28}?)\\s*(?:-|−)?\\s*(?:¥|￥|人民币|RMB|CNY)\\s*[0-9]");
     private static final Pattern BANK_AMOUNT_PATTERN = Pattern.compile(
@@ -263,6 +267,10 @@ final class PaymentParser {
                 ? findLabeledAmount(raw)
                 : (goldNotice ? findGoldAmount(raw)
                 : (transitCardPackage ? findAmount(raw) : ((isBankPackage(packageName) || bankMovementPackage) ? findBankAmount(raw) : findPreferredAmount(raw))));
+        if (amountCents == null && isWechatPackage(packageName)
+                && containsAny(raw, "确认收款", "对方确认", "转账成功", "已转账", "转账金额", "塞钱进红包")) {
+            amountCents = findStandaloneDecimalAmount(raw);
+        }
         if (amountCents == null) {
             if (("com.taobao.taobao".equals(packageName) && raw.contains("支付成功"))
                     || (isWechatPackage(packageName) && isWechatIncomeReceipt(raw))
@@ -355,6 +363,11 @@ final class PaymentParser {
                 ? findLabeledAmount(raw)
                 : (goldNotice ? findGoldAmount(raw)
                 : (transitCardPackage ? findAmount(raw) : ((isBankPackage(packageName) || bankMovementPackage) ? findBankAmount(raw) : findPreferredAmount(raw))));
+        if (amountCents == null && isWechatPackage(packageName)
+                && (containsAny(raw, "确认收款", "对方确认", "转账成功", "已转账", "转账金额", "塞钱进红包")
+                || (allowPaymentPasswordSheet && containsAny(raw, "支付密码", "付款方式", "支付方式")))) {
+            amountCents = findStandaloneDecimalAmount(raw);
+        }
         if (amountCents == null) {
             if (("com.taobao.taobao".equals(packageName) && raw.contains("支付成功"))
                     || (isWechatPackage(packageName) && isWechatIncomeReceipt(raw))
@@ -413,15 +426,19 @@ final class PaymentParser {
         if (isExplicitRefundNotice(raw)) {
             return "refund";
         }
+        // 对方已收款 / 对方领取了你的红包 / 转账已被接收 属于状态回执，绝不能误记成自己收入或二次支出
+        if (isCounterpartyAcceptanceNotice(raw)) {
+            return null;
+        }
         // 明确向外发起好友转账（如微信“待 张三 确认收款”、支付宝“转账成功”、确认弹窗“向 张三 转账”）优先判为支出，
         // 避免附带的“朋友确认收款后预计2小时内到账 / 实时到账”误触发下方“到账 -> income”。
         boolean incomingTransferSignal = containsAny(raw,
                 "收到转账", "转账已收款", "你已收款", "已收款", "收款到账", "资金已存入零钱",
                 "待你收款", "待你确认", "退还给对方", "向你转账", "给你转账");
         boolean outgoingFriendTransfer = !incomingTransferSignal && (
-                (containsAny(raw, "待", "等待") && containsAny(raw, "确认收款", "对方收款", "朋友收款"))
+                (containsAny(raw, "待", "等待") && containsAny(raw, "确认收款", "对方确认", "对方收款", "朋友收款"))
                         || containsAny(raw, "将退还给你", "1天内朋友未确认", "24小时内朋友未确认")
-                        || containsAny(raw, "转账成功", "已发起转账", "转账已发起", "已转账", "转账给")
+                        || containsAny(raw, "转账成功", "已发起转账", "转账已发起", "已转账", "转账给", "转账金额")
                         || (raw.contains("向") && raw.contains("转账")));
         if (outgoingFriendTransfer) {
             return "expense";
@@ -460,7 +477,7 @@ final class PaymentParser {
         // 注意：仅剔除明确带“预计/2小时内/次日/快速/普通/约X小时/到账时间”的修饰短语，绝不剥离单独出现的“到账/实时到账”
         String cleaned = raw
                 .replace("借记卡", "")
-                .replaceAll("(?:收款|入账|转入|付款|支出|转出)(?:方|人|账户|账号|银行|商户)", "")
+                .replaceAll("(?:收款|入账|转入|付款|支出|转出)(?:方|人(?!民币)|账户|账号|银行|商户)", "")
                 .replaceAll("(?:转入|存入|充值至|充值到)(?:余额宝|零钱通|零钱|他行|他人|支付宝|微信|[\\u4e00-\\u9fa5]{1,8}银行|招行|中行|交行|工行|农行|建行|浙商|邮储)", "")
                 .replaceAll("(?:预计(?:[\\u4e00-\\u9fa50-9]{0,6})?|2小时内|两小时内|次日|快速|普通|约[0-9]{1,2}(?:分钟|小时)内?)到账(?:时间)?|到账时间", "");
         boolean hasExplicitOutflow = containsAny(cleaned,
@@ -484,17 +501,54 @@ final class PaymentParser {
         return null;
     }
 
+    static boolean isCounterpartyAcceptanceNotice(String raw) {
+        if (raw == null || raw.isEmpty()) return false;
+        if (containsAny(raw, "对方已收款", "朋友已收款", "好友已收款", "已被接收", "已接收你的转账",
+                "已领取你的红包", "领取了你的红包", "领取了你的微信红包", "已被对方接收", "对方已领取")) {
+            return true;
+        }
+        return raw.contains("已收款")
+                && !containsAny(raw, "你已收款", "资金已存入零钱", "收款到账", "收款金额", "微信收款助手", "二维码收款", "已存入零钱")
+                && containsAny(raw, "你的转账", "对方", "朋友", "好友", "已接收");
+    }
+
     static boolean isExplicitRefundNotice(String raw) {
         if (raw == null || raw.isEmpty() || isGoldTradeNotice(raw)) {
             return false;
         }
-        if (containsAny(raw, "申请退款", "退款审核", "退款处理中", "退款失败", "退款关闭", "取消退款", "维权",
-                "未确认", "未领取", "将退还", "将退回", "逾期退回", "自动退回")) {
+        if (containsAny(raw, "申请退款", "退款审核", "退款处理中", "退款失败", "退款关闭", "取消退款", "维权", "退还给对方")) {
             return false;
         }
-        return containsAny(raw, "退款成功", "退款到账", "已退款", "退回零钱", "退回余额", "原路退回",
-                "退回银行卡", "消费退货", "退款金额", "收到退款", "退货入账", "退款入账")
-                || (raw.contains("退款") && containsAny(raw, "到账", "入账", "退回", "成功", "元", "¥", "￥"));
+        boolean completedReturn = containsAny(raw,
+                "退款成功", "退款到账", "已退款", "退回零钱", "退回余额", "原路退回", "原路退还",
+                "退回银行卡", "消费退货", "退款金额", "退还金额", "收到退款", "退货入账", "退款入账",
+                "转账退还", "红包退还", "已退还", "已被退还", "已被对方退还", "已被朋友退还",
+                "退还通知", "退还到账", "退还至零钱", "退还到零钱", "退还零钱",
+                "退回至零钱", "退回到零钱", "退回原支付方式", "已退回", "逾期退回", "自动退回");
+        // 仅在不存在真实“已退还/已退回/退还通知”时，排除“1天内未确认，将退还给你”这类将来时提示文案
+        if (!completedReturn && containsAny(raw, "将退还", "将退回", "将会退还", "将会退回")) {
+            return false;
+        }
+        if (completedReturn) {
+            return true;
+        }
+        return containsAny(raw, "退款", "退还", "退回")
+                && containsAny(raw, "到账", "入账", "成功", "通知", "零钱", "银行", "元", "¥", "￥");
+    }
+
+    static Long extractWechatRedPacketDraftAmount(String raw) {
+        if (raw == null || raw.isEmpty()) return null;
+        Matcher submit = RED_PACKET_SUBMIT_AMOUNT.matcher(raw);
+        if (submit.find()) {
+            Long cents = centsFromGroups(submit.group(1), submit.group(2));
+            if (cents != null && cents > 0) return cents;
+        }
+        Matcher total = RED_PACKET_TOTAL_AMOUNT.matcher(raw);
+        if (total.find()) {
+            Long cents = centsFromGroups(total.group(1), total.group(2));
+            if (cents != null && cents > 0) return cents;
+        }
+        return findPreferredAmount(raw);
     }
 
     private static boolean containsAny(String text, String... values) {
@@ -575,7 +629,8 @@ final class PaymentParser {
 
     private static boolean isWechatIncomeReceipt(String raw) {
         return containsAny(raw, "红包已到账", "微信红包已到账", "收到红包", "转账已收款",
-                "收到转账", "收款到账", "已收款", "退款到账", "退回零钱");
+                "收到转账", "收款到账", "你已收款", "退款到账", "退回零钱",
+                "转账退还", "红包退还", "已退还", "退还通知", "原路退回");
     }
 
     private static boolean isTransitCardNotification(String raw) {
@@ -750,7 +805,8 @@ final class PaymentParser {
         if (containsAny(raw, "支付成功", "付款成功", "消费成功", "交易成功", "交易完成", "付款完成", "支付完成",
                 "扣款成功", "动账提醒", "动账通知", "消费提醒", "银联交易详情", "实付", "实付款",
                 "已支付", "已消费", "已扣款", "退款成功", "退款到账", "原路退回",
-                "转账成功", "已发起转账", "转账已发起", "将退还给你")) {
+                "转账成功", "已发起转账", "转账已发起", "将退还给你",
+                "转账退还", "红包退还", "已退还", "退还通知", "已退回")) {
             return true;
         }
         return containsAny(raw, "消费", "支出", "付款", "支付")
@@ -783,6 +839,26 @@ final class PaymentParser {
             }
             Long cents = centsFromGroups(matcher.group(1), matcher.group(2));
             if (cents != null) {
+                return cents;
+            }
+        }
+        return null;
+    }
+
+    /** 兜底提取微信页面中“¥”以图标渲染时的纯两位小数金额（如“待 张三 确认收款 88.00 完成”）。 */
+    private static Long findStandaloneDecimalAmount(String raw) {
+        Matcher matcher = AMOUNT_PATTERN.matcher(raw);
+        while (matcher.find()) {
+            if (matcher.group(2) == null || matcher.group(2).length() != 2) {
+                continue;
+            }
+            int numStart = matcher.start(1);
+            int numEnd = matcher.end(2);
+            if (isInvalidAmountContext(raw, numStart, numEnd, true)) {
+                continue;
+            }
+            Long cents = centsFromGroups(matcher.group(1), matcher.group(2));
+            if (cents != null && cents > 0) {
                 return cents;
             }
         }
@@ -915,7 +991,7 @@ final class PaymentParser {
                     + "银联优惠|已优惠|共优惠|优惠|立减|满减|随机减|直减|折扣|已省|抵扣|券抵|红包抵扣|积分抵扣)"
                     + "[:：\\s*为约共达近有\\-−]*(?:(?:人民币|RMB|CNY|￥|¥)\\s*)?$");
     private static final Pattern ORIGINAL_ORDER_AMOUNT_PREFIX = Pattern.compile(
-            "(?:订单金额|商品金额|原价|应付)[:：\\s\\-−]*(?:(?:人民币|RMB|CNY|￥|¥)\\s*)?$");
+            "(?:订单金额|商品金额|单个金额|原价|应付)[:：\\s\\-−]*(?:(?:人民币|RMB|CNY|￥|¥)\\s*)?$");
 
     private static boolean isInvalidAmountContext(String raw, int numStart, int numEnd) {
         return isInvalidAmountContext(raw, numStart, numEnd, false);

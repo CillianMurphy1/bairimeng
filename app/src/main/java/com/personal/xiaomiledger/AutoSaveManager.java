@@ -199,6 +199,25 @@ final class AutoSaveManager {
                 }
             }
         }
+        if ((account == null || account.isEmpty() || "未确认账户".equals(account))
+                && "refund".equals(payment.type)) {
+            // 微信转账退还/原路退回通知往往只写“已原路退回/退回原支付方式”而不写银行名，
+            // 优先从最近 30 天原消费/原转账账单继承原扣款账户（如中国银行），避免误落入微信零钱！
+            String rawText = payment.rawText == null ? "" : payment.rawText;
+            if (!containsAny(rawText, "退回零钱", "退还零钱", "退还至零钱", "退还到零钱", "退回至零钱", "退回到零钱")) {
+                long refTime = payment.occurredAt > 0 ? payment.occurredAt : System.currentTimeMillis();
+                Transaction origForAcct = store.findRefundOriginalCandidate(
+                        "", payment.amountCents, payment.merchant, refTime,
+                        containsAny(rawText, "红包"));
+                if (origForAcct != null
+                        && origForAcct.accountName != null
+                        && !origForAcct.accountName.isEmpty()
+                        && !"未确认账户".equals(origForAcct.accountName)
+                        && !TransactionStore.isDerivedInvestmentAccount(origForAcct.accountName)) {
+                    account = origForAcct.accountName;
+                }
+            }
+        }
         // 宽限期（5秒）结束仍无银行动账通知：
         // 微信通知本身不会写“微信零钱”（只显示“微信支付 已支付¥XX”），此时默认归入“微信零钱”（支付宝归入“支付宝余额”），
         // 并标记为试探态，若后续 60~180 秒内仍有迟到的银行动账/短信到达，会自动原子回退零钱并迁移至银行卡！
@@ -327,10 +346,19 @@ final class AutoSaveManager {
             return true;
         }
 
-        // 智能退款原单关联
+        // 智能退款原单关联（并防无障碍重复点开同一条退款详情页导致的重复记账）
         String refundHint = null;
         if ("refund".equals(tx.type)) {
-            Transaction orig = store.findRefundOriginalCandidate(account, tx.amountCents, tx.merchant, tx.occurredAt);
+            if (payment.notificationKey != null && payment.notificationKey.startsWith("access:")
+                    && store.hasRecentRefundDuplicate(tx.amountCents, account, tx.occurredAt)) {
+                RecentPaymentGate.shouldSkipAndRemember(context, payment);
+                store.logAutoRecord("duplicate", payment.sourceApp, payment.rawText,
+                        "已存在相同退款记录，跳过重复入账", payment.amountCents, 0L, account, "");
+                return true;
+            }
+            Transaction orig = store.findRefundOriginalCandidate(
+                    account, tx.amountCents, tx.merchant, tx.occurredAt,
+                    containsAny(tx.rawText, "红包"));
             if (orig != null) {
                 tx.refundOriginalId = orig.id;
                 if (orig.category != null && !orig.category.isEmpty() && !"其它".equals(orig.category)) {
