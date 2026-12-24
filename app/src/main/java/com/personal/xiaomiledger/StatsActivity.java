@@ -11,6 +11,7 @@ import android.graphics.RectF;
 import android.graphics.Typeface;
 import android.os.Bundle;
 import android.text.TextUtils;
+import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
@@ -21,10 +22,8 @@ import android.widget.ListView;
 import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
-import java.text.SimpleDateFormat;
-import java.util.Calendar;
+import java.util.ArrayList;
 import java.util.List;
-import java.util.Locale;
 
 /**
  * 钱迹风收支统计页：月份切换 + 环形占比图 + 分类支出排行
@@ -32,6 +31,7 @@ import java.util.Locale;
 public class StatsActivity extends Activity {
     private static final String MONTH = "stats_month";
     private static final String CATEGORY = "stats_category";
+    private static final String TREND_CATEGORY = "trend_category";
     private static final int[] CHART_COLORS = {
             Color.rgb(42, 123, 246),  // Qianji Blue
             Color.rgb(16, 185, 129),  // Emerald
@@ -40,13 +40,18 @@ public class StatsActivity extends Activity {
             Color.rgb(139, 92, 246),  // Violet
             Color.rgb(14, 165, 233),  // Sky
             Color.rgb(236, 72, 153),  // Pink
-            Color.rgb(100, 116, 139)  // Slate
+            Color.rgb(100, 116, 139), // Slate
+            Color.rgb(13, 148, 136)   // Teal
     };
 
     private TransactionStore store;
-    private final Calendar selectedMonth = Calendar.getInstance();
+    private long assetCents, liabilityCents;
+    private long selectedMonth;
+    private ExpenseTrend trend;
+    private String trendCategory;
     private LinearLayout body;
     private String detailCategory;
+    private AlertDialog filterDialog;
     private AlertDialog detailDialog;
     private TextView detailHeader;
 
@@ -57,13 +62,12 @@ public class StatsActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-        long millis = getIntent().getLongExtra(MONTH, System.currentTimeMillis());
+        selectedMonth = getIntent().getLongExtra(MONTH, System.currentTimeMillis());
         if (savedInstanceState != null) {
-            millis = savedInstanceState.getLong(MONTH, millis);
+            selectedMonth = savedInstanceState.getLong(MONTH, selectedMonth);
             detailCategory = savedInstanceState.getString(CATEGORY);
+            trendCategory = savedInstanceState.getString(TREND_CATEGORY);
         }
-        selectedMonth.setTimeInMillis(millis);
-        selectedMonth.set(Calendar.DAY_OF_MONTH, 1);
         Ui.applyBackground(this);
         store = new TransactionStore(this);
         buildShell();
@@ -71,19 +75,26 @@ public class StatsActivity extends Activity {
 
     @Override
     protected void onSaveInstanceState(Bundle outState) {
-        outState.putLong(MONTH, selectedMonth.getTimeInMillis());
+        outState.putLong(MONTH, selectedMonth);
         outState.putString(CATEGORY, detailCategory);
+        outState.putString(TREND_CATEGORY, trendCategory);
         super.onSaveInstanceState(outState);
     }
 
     @Override
     protected void onResume() {
         super.onResume();
+        // 编辑或确认可能把账单移到另一个月，返回时重新取得整个窗口。
+        trend = null;
+        // 资产快照与月份无关，切月时不重复查询。
+        assetCents = store.totalByKind("asset");
+        liabilityCents = store.totalByKind("liability");
         render();
     }
 
     @Override
     protected void onDestroy() {
+        if (filterDialog != null) filterDialog.dismiss();
         if (detailDialog != null) detailDialog.dismiss();
         if (store != null) {
             store.close();
@@ -110,6 +121,8 @@ public class StatsActivity extends Activity {
 
     private void render() {
         body.removeAllViews();
+        trend = new ExpenseTrend(selectedMonth, trend, store::expenseBreakdownBetween);
+        ExpenseTrend.Month month = trend.selected();
 
         // 月份切换条
         LinearLayout monthBar = Ui.row(this);
@@ -123,24 +136,23 @@ public class StatsActivity extends Activity {
 
         TextView prev = Ui.text(this, "‹ 上月", 13, Ui.ACCENT, Typeface.BOLD);
         prev.setPadding(Ui.dp(this, 10), Ui.dp(this, 6), Ui.dp(this, 10), Ui.dp(this, 6));
-        prev.setOnClickListener(v -> { selectedMonth.add(Calendar.MONTH, -1); render(); });
+        prev.setOnClickListener(v -> { selectedMonth = trend.months[trend.months.length - 2].start; render(); });
         monthBar.addView(prev);
 
-        TextView cur = Ui.text(this, monthLabel(), 16, Ui.INK, Typeface.BOLD);
+        TextView cur = Ui.text(this, month.label(), 16, Ui.INK, Typeface.BOLD);
         cur.setGravity(Gravity.CENTER);
         monthBar.addView(cur, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
 
         TextView next = Ui.text(this, "下月 ›", 13, Ui.ACCENT, Typeface.BOLD);
         next.setPadding(Ui.dp(this, 10), Ui.dp(this, 6), Ui.dp(this, 10), Ui.dp(this, 6));
-        next.setOnClickListener(v -> { selectedMonth.add(Calendar.MONTH, 1); render(); });
+        next.setOnClickListener(v -> { selectedMonth = month.end; render(); });
         monthBar.addView(next);
         body.addView(monthBar);
 
-        long[] range = TransactionStore.monthRange(selectedMonth.getTimeInMillis());
-        ExpenseBreakdown breakdown = store.expenseBreakdownBetween(range[0], range[1]);
+        ExpenseBreakdown breakdown = month.breakdown;
         long expense = breakdown.netCents;
         long refundTotal = breakdown.refundCents;
-        long income = store.sumBetween("income", range[0], range[1]);
+        long income = store.sumBetween("income", month.start, month.end);
 
         // 总览卡片
         LinearLayout summary = Ui.card(this);
@@ -158,6 +170,10 @@ public class StatsActivity extends Activity {
             summary.addView(refundNote);
         }
         body.addView(summary);
+
+        LinearLayout trendCard = Ui.card(this);
+        renderTrend(trendCard);
+        body.addView(trendCard);
 
         LinearLayout chartCard = Ui.card(this);
         chartCard.addView(Ui.text(this, "净支出分类构成", 16, Ui.INK, Typeface.BOLD));
@@ -180,7 +196,7 @@ public class StatsActivity extends Activity {
         ExpenseBreakdown.Group selected = null;
         int colorIndex = 0;
         for (ExpenseBreakdown.Group group : breakdown.groups) {
-            int color = group.netCents > 0 ? CHART_COLORS[colorIndex++ % CHART_COLORS.length] : Ui.MUTED;
+            int color = group.netCents > 0 ? CHART_COLORS[breakdown.paletteIndex(colorIndex++, CHART_COLORS.length)] : Ui.MUTED;
             chartCard.addView(categoryRow(group, breakdown.positiveCents, color));
             if (group.name.equals(detailCategory)) selected = group;
         }
@@ -200,16 +216,98 @@ public class StatsActivity extends Activity {
         asset.addView(Ui.text(this, "资产快照", 16, Ui.INK, Typeface.BOLD));
         asset.addView(Ui.spacer(this, 10));
         LinearLayout assetRow = Ui.row(this);
-        assetRow.addView(metric("总资产", TransactionStore.formatMoneySigned(store.totalByKind("asset")), Ui.ACCENT));
-        assetRow.addView(metric("总负债", TransactionStore.formatMoneySigned(store.totalByKind("liability")), Ui.MUTED));
+        assetRow.addView(metric("总资产", TransactionStore.formatMoneySigned(assetCents), Ui.ACCENT));
+        assetRow.addView(metric("总负债", TransactionStore.formatMoneySigned(liabilityCents), Ui.MUTED));
         asset.addView(assetRow);
         body.addView(asset);
     }
 
+    private void renderTrend(LinearLayout card) {
+        card.removeAllViews();
+        ExpenseTrend.Series series = new ExpenseTrend.Series(trend, trendCategory, System.currentTimeMillis());
+        ExpenseTrend.Month first = trend.months[0], last = trend.selected();
+        LinearLayout head = Ui.row(this);
+        head.addView(Ui.text(this, "近半年净支出", 16, Ui.INK, Typeface.BOLD),
+                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        TextView filter = Ui.chip(this, (trendCategory == null ? "全部分类" : trendCategory) + "  ▾",
+                Ui.ACCENT_DARK, Ui.ACCENT_SOFT);
+        filter.setMaxWidth(Ui.dp(this, 134));
+        filter.setSingleLine();
+        filter.setEllipsize(TextUtils.TruncateAt.MIDDLE);
+        filter.setOnClickListener(v -> chooseTrendCategory(card));
+        head.addView(filter);
+        card.addView(head);
+        card.addView(Ui.spacer(this, 6));
+        String period = first.label() + "至" + (first.year == last.year ? last.number + "月" : last.label());
+        card.addView(Ui.text(this, period + " · 元　— 无记录", 12, Ui.INK_SUB, Typeface.NORMAL));
+        card.addView(Ui.spacer(this, 6));
+        card.addView(new ExpenseTrendChart(this, trend, series, index -> {
+            ExpenseTrend.Month month = trend.months[index];
+            ExpenseBreakdown.Group value = series.values[index];
+            if (month == last) {
+                if (trendCategory != null && value != null) showDetails(value);
+                return;
+            }
+            selectedMonth = month.start;
+            if (trendCategory != null && value != null) detailCategory = trendCategory;
+            render();
+        }));
+        card.addView(Ui.spacer(this, 6));
+        ExpenseBreakdown.Group current = series.values[series.values.length - 1];
+        String hint = trendCategory == null ? "点击月份查看当月统计" : "点击有记录的月份查看明细";
+        if (series.low < 0) hint += " · 负数为净退款";
+        card.addView(Ui.text(this, hint, 12, Ui.INK_SUB, Typeface.NORMAL));
+        if (trendCategory != null) {
+            String text = last.number + "月" + (current == null ? "暂无记录"
+                    : "净支出 " + netAmount(current.netCents) + " · " + current.count + " 笔明细 ›");
+            TextView detail = Ui.text(this, text, 13, current == null ? Ui.INK_SUB : Ui.ACCENT_DARK, Typeface.BOLD);
+            detail.setPadding(0, Ui.dp(this, 8), 0, Ui.dp(this, 4));
+            if (current != null) detail.setOnClickListener(v -> showDetails(current));
+            card.addView(detail);
+        }
+        card.addView(Ui.spacer(this, 8));
+        card.addView(Ui.line(this));
+        card.addView(Ui.spacer(this, 8));
+        if (series.completedCount == 0) {
+            card.addView(Ui.text(this, "已结束的月份暂无记录，暂不计算月均", 12, Ui.INK_SUB, Typeface.NORMAL));
+            return;
+        }
+        LinearLayout average = Ui.row(this);
+        average.addView(Ui.text(this, "月均 " + netAmount(series.averageCents), 15, Ui.INK, Typeface.BOLD),
+                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        if (BudgetActivity.canPrefill(trendCategory, series.averageCents)) {
+            TextView budget = Ui.chip(this, "按月均设预算 ›", Ui.ACCENT_DARK, Ui.ACCENT_SOFT);
+            budget.setOnClickListener(v -> startActivity(
+                    BudgetActivity.intentForAverage(this, trendCategory, series.averageCents)));
+            average.addView(budget);
+        }
+        card.addView(average);
+        card.addView(Ui.spacer(this, 4));
+        card.addView(Ui.text(this, "首笔起算，已结束 " + series.completedCount
+                + " 个月，空月按 0 计", 12, Ui.INK_SUB, Typeface.NORMAL));
+    }
+
+    private void chooseTrendCategory(LinearLayout card) {
+        List<String> options = new ArrayList<>(trend.categories);
+        if (trendCategory != null && !options.contains(trendCategory)) options.add(trendCategory);
+        int checked = trendCategory == null ? 0 : options.indexOf(trendCategory) + 1;
+        options.add(0, "全部分类");
+        filterDialog = new AlertDialog.Builder(this)
+                .setTitle("选择趋势分类")
+                .setSingleChoiceItems(options.toArray(new String[0]), checked, (dialog, index) -> {
+                    trendCategory = index == 0 ? null : options.get(index);
+                    dialog.dismiss();
+                    renderTrend(card);
+                })
+                .setNegativeButton("取消", null)
+                .setOnDismissListener(dialog -> filterDialog = null)
+                .show();
+    }
+
     private void showDetails(ExpenseBreakdown.Group group) {
         detailCategory = group.name;
-        long[] range = TransactionStore.monthRange(selectedMonth.getTimeInMillis());
-        List<Transaction> entries = store.categoryTransactionsBetween(group.name, range[0], range[1]);
+        ExpenseTrend.Month month = trend.selected();
+        List<Transaction> entries = store.categoryTransactionsBetween(group.name, month.start, month.end);
         ArrayAdapter<Transaction> adapter = new ArrayAdapter<Transaction>(this, 0, entries) {
             @Override
             public View getView(int position, View convertView, ViewGroup parent) {
@@ -245,17 +343,13 @@ public class StatsActivity extends Activity {
             list.setAdapter(adapter);
             list.setSelectionFromTop(Math.min(first, entries.size() - 1), top - list.getListPaddingTop());
         }
-        detailHeader.setText(getString(R.string.stats_details, monthLabel(), group.name, group.count,
+        detailHeader.setText(getString(R.string.stats_details, month.label(), group.name, group.count,
                 PaymentParser.formatMoney(group.expenseCents()), PaymentParser.formatMoney(group.refundCents),
                 netAmount(group.netCents)));
     }
 
     private static String netAmount(long cents) {
         return (cents < 0 ? "-¥" : "¥") + PaymentParser.formatMoney(Math.abs(cents));
-    }
-
-    private String monthLabel() {
-        return new SimpleDateFormat("yyyy年M月", Locale.CHINA).format(selectedMonth.getTime());
     }
 
     private static final class DetailRow extends LinearLayout {
@@ -285,16 +379,25 @@ public class StatsActivity extends Activity {
         void bind(Transaction tx) {
             boolean refund = "refund".equals(tx.type);
             boolean pending = tx.confirmStatus == Transaction.CONFIRM_PENDING;
-            String label = !TextUtils.isEmpty(tx.note) && !tx.note.equals(tx.rawText) ? tx.note : tx.merchant;
-            if (TextUtils.isEmpty(label)) label = tx.sourceApp;
-            title.setText(TextUtils.isEmpty(label) ? (refund ? "退款" : "支出") : label);
+            String fine = tx.displayTitle();
+            String merchant = Purpose.clean(tx.merchant);
+            if ("手动".equals(merchant)) merchant = "";
+            String note = Purpose.clean(tx.note);
+            String label = !note.isEmpty() && !note.equals(Purpose.clean(tx.rawText)) ? note : merchant;
+            String source = Purpose.clean(tx.sourceApp);
+            if (label.isEmpty() && !"手动".equals(source)) label = source;
+            if (label.isEmpty() || label.equals(tx.category)) label = fine;
+            title.setText(label);
             amount.setText(getContext().getString(refund ? R.string.stats_refund : R.string.stats_expense,
                     PaymentParser.formatMoney(tx.amountCents)));
             amount.setTextColor(refund ? Ui.SUCCESS : Ui.WARNING);
-            String merchant = !TextUtils.isEmpty(tx.merchant) && !tx.merchant.equals(label)
-                    && !tx.merchant.equals(tx.category) ? " · " + tx.merchant : "";
-            purpose.setText(getContext().getString(R.string.stats_purpose, pending ? "待确认 · " : "",
-                    tx.displayTitle(), merchant));
+            String extra = !merchant.isEmpty() && !merchant.equals(label) && !merchant.equals(tx.category)
+                    ? " · " + merchant : "";
+            String subtitle = label.equals(fine) ? (pending ? "待确认" : "")
+                    : getContext().getString(R.string.stats_purpose, pending ? "待确认 · " : "", fine, extra);
+            purpose.setText(subtitle);
+            purpose.setVisibility(subtitle.isEmpty() ? GONE : VISIBLE);
+            meta.setPadding(0, subtitle.isEmpty() ? Ui.dp(getContext(), 5) : 0, 0, 0);
             purpose.setTextColor(pending ? Ui.PENDING_AMBER : Ui.INK_SUB);
             meta.setText(getContext().getString(R.string.stats_account, TransactionStore.formatDateTime(tx.occurredAt),
                     TextUtils.isEmpty(tx.accountName) ? "未指定账户" : tx.accountName));
@@ -305,9 +408,16 @@ public class StatsActivity extends Activity {
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
         box.setGravity(Gravity.CENTER);
-        box.addView(Ui.text(this, label, 12, Ui.MUTED, Typeface.NORMAL));
+        TextView caption = Ui.text(this, label, 12, Ui.MUTED, Typeface.NORMAL);
+        caption.setGravity(Gravity.CENTER);
+        box.addView(caption);
         box.addView(Ui.spacer(this, 4));
-        box.addView(Ui.text(this, value, 17, color, Typeface.BOLD));
+        TextView number = Ui.text(this, value, 17, color, Typeface.BOLD);
+        number.setGravity(Gravity.CENTER);
+        number.setPadding(Ui.dp(this, 2), 0, Ui.dp(this, 2), 0);
+        number.setMaxLines(1);
+        number.setAutoSizeTextTypeUniformWithConfiguration(9, 17, 1, TypedValue.COMPLEX_UNIT_SP);
+        box.addView(number);
         box.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
         return box;
     }
@@ -328,7 +438,10 @@ public class StatsActivity extends Activity {
         LinearLayout label = new LinearLayout(this);
         label.setOrientation(LinearLayout.VERTICAL);
         label.setPadding(Ui.dp(this, 10), 0, Ui.dp(this, 6), 0);
-        label.addView(Ui.text(this, group.name, 15, Ui.INK, Typeface.BOLD));
+        TextView name = Ui.text(this, group.name, 15, Ui.INK, Typeface.BOLD);
+        name.setMaxLines(2);
+        name.setEllipsize(TextUtils.TruncateAt.END);
+        label.addView(name);
         label.addView(Ui.spacer(this, 4));
         label.addView(Ui.text(this, group.count + " 笔 · 查看明细 ›", 12, Ui.ACCENT_DARK, Typeface.NORMAL));
         row.addView(label, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
@@ -336,8 +449,15 @@ public class StatsActivity extends Activity {
         long value = group.netCents;
         int pct = value > 0 ? (int) Math.round(value * 100.0 / positiveCents) : 0;
         String tag = value < 0 ? "净退款" : value == 0 ? "已抵消" : pct == 0 ? "<1%" : pct + "%";
-        row.addView(Ui.text(this, tag + "  ", 12, Ui.INK_SUB, Typeface.NORMAL));
-        row.addView(Ui.text(this, netAmount(value), 14, value < 0 ? Ui.SUCCESS : Ui.INK, Typeface.BOLD));
+        LinearLayout amount = new LinearLayout(this);
+        amount.setOrientation(LinearLayout.VERTICAL);
+        amount.setGravity(Gravity.END);
+        amount.addView(Ui.text(this, netAmount(value), 14, value < 0 ? Ui.SUCCESS : Ui.INK, Typeface.BOLD),
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        amount.addView(Ui.spacer(this, 4));
+        amount.addView(Ui.text(this, tag, 12, Ui.INK_SUB, Typeface.NORMAL),
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        row.addView(amount);
         box.addView(row);
 
         if (value > 0) {
@@ -438,7 +558,7 @@ public class StatsActivity extends Activity {
                 if (group.netCents <= 0) continue;
                 cumulative += group.netCents;
                 float end = breakdown.degrees(cumulative);
-                arcPaint.setColor(CHART_COLORS[colorIndex++ % CHART_COLORS.length]);
+                arcPaint.setColor(CHART_COLORS[breakdown.paletteIndex(colorIndex++, CHART_COLORS.length)]);
                 canvas.drawArc(oval, start - 90f, end - start, false, arcPaint);
                 start = end;
             }

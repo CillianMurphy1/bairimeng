@@ -1522,18 +1522,28 @@ final class TransactionStore extends SQLiteOpenHelper {
         return results;
     }
 
-    List<Transaction> search(String query, int limit) {
-        return search(query, null, limit);
+    // Lists only need display, navigation and matching fields. Never load full bank notifications here.
+    private static final String[] BILL_COLUMNS = {"id", "type", "amount_cents", "occurred_at", "merchant",
+            "source_app", "account_name", "target_account", "category", "note", "confirm_tag",
+            "confirm_status", "notification_key", "refund_original_id"};
+
+    List<Transaction> monthlyBillHistory(long start, long end) {
+        return billRows(EXPENSE_RANGE, new String[]{String.valueOf(start), String.valueOf(end)}, 0);
+    }
+
+    private List<Transaction> billRows(String where, String[] args, int limit) {
+        List<Transaction> rows = new ArrayList<>();
+        try (Cursor cursor = getReadableDatabase().query("transactions", BILL_COLUMNS, where, args, null,
+                null, "occurred_at DESC, id DESC", limit > 0 ? String.valueOf(limit) : null)) {
+            while (cursor.moveToNext()) rows.add(billFromCursor(cursor));
+        }
+        return rows;
     }
 
     List<Transaction> search(String query, String typeFilter, int limit) {
         String value = query == null ? "" : query.trim();
         String cleanType = (typeFilter == null || typeFilter.trim().isEmpty() || "all".equals(typeFilter.trim()))
                 ? "" : typeFilter.trim();
-        if (value.length() == 0 && cleanType.isEmpty()) {
-            return recent(limit);
-        }
-        ArrayList<Transaction> results = new ArrayList<>();
         ArrayList<String> argList = new ArrayList<>();
         StringBuilder where = new StringBuilder("confirm_status<>2");
         if (!cleanType.isEmpty()) {
@@ -1541,24 +1551,24 @@ final class TransactionStore extends SQLiteOpenHelper {
             argList.add(cleanType);
         }
         if (value.length() > 0) {
-            String like = "%" + value + "%";
             Long exactCents = parseQueryAmountCents(value);
-            where.append(" AND (category LIKE ? OR merchant LIKE ? OR note LIKE ? OR account_name LIKE ? OR target_account LIKE ? OR tags LIKE ? OR confirm_tag LIKE ? OR source_app LIKE ? OR CAST(amount_cents AS TEXT) LIKE ?");
-            for (int i = 0; i < 9; i++) argList.add(like);
             if (exactCents != null) {
-                where.append(" OR amount_cents=?");
+                where.append(" AND amount_cents=?");
                 argList.add(String.valueOf(exactCents));
+            } else {
+                String like = "%" + value.replace("!", "!!").replace("%", "!%").replace("_", "!_") + "%";
+                String[] fields = {"category", "merchant", "note", "account_name", "target_account",
+                        "tags", "confirm_tag", "source_app"};
+                where.append(" AND (");
+                for (String field : fields) {
+                    if (!field.equals(fields[0])) where.append(" OR ");
+                    where.append(field).append(" LIKE ? ESCAPE '!'");
+                    argList.add(like);
+                }
+                where.append(")");
             }
-            where.append(")");
         }
-        try (Cursor cursor = getReadableDatabase().query(
-                "transactions", null, where.toString(), argList.toArray(new String[0]),
-                null, null, "occurred_at DESC", String.valueOf(limit))) {
-            while (cursor.moveToNext()) {
-                results.add(fromCursor(cursor));
-            }
-        }
-        return results;
+        return billRows(where.toString(), argList.toArray(new String[0]), limit);
     }
 
     private static Long parseQueryAmountCents(String raw) {
@@ -1581,7 +1591,7 @@ final class TransactionStore extends SQLiteOpenHelper {
             }
             java.math.BigDecimal cents = bd.movePointRight(2);
             long val = cents.longValueExact();
-            if (Math.abs(val) > 100_000_000_000L) {
+            if (val < -100_000_000_000L || val > 100_000_000_000L) {
                 return null;
             }
             return val;
@@ -1726,14 +1736,6 @@ final class TransactionStore extends SQLiteOpenHelper {
         return new ExpenseBreakdown(groups);
     }
 
-    Map<String, Long> expenseByCategoryBetween(long startMillis, long endMillis) {
-        Map<String, Long> results = new LinkedHashMap<>();
-        for (ExpenseBreakdown.Group group : expenseBreakdownBetween(startMillis, endMillis).groups) {
-            results.put(group.name, group.netCents);
-        }
-        return results;
-    }
-
     List<Transaction> categoryTransactionsBetween(String category, long startMillis, long endMillis) {
         List<Transaction> results = new ArrayList<>();
         try (Cursor cursor = getReadableDatabase().query("transactions", null, CATEGORY_RANGE,
@@ -1761,7 +1763,7 @@ final class TransactionStore extends SQLiteOpenHelper {
         for (Budget b : all) {
             if (!"month".equals(b.period)) continue;
             String key = (b.category == null || b.category.trim().isEmpty()) ? TOTAL_BUDGET_CATEGORY : b.category.trim();
-            if (!byCategory.containsKey(key)) {
+            if (b.startAt <= now && !byCategory.containsKey(key)) {
                 b.category = key;
                 byCategory.put(key, b);
             }
@@ -3714,7 +3716,7 @@ final class TransactionStore extends SQLiteOpenHelper {
     }
 
     List<SmartHabit> queryAllSmartHabits() {
-        return HabitStore.query(getReadableDatabase(), "merchant_key<>''", null, "120");
+        return HabitStore.query(getReadableDatabase(), "merchant_key<>''", null, null);
     }
 
     boolean deleteSmartHabit(long id) {
@@ -3736,12 +3738,11 @@ final class TransactionStore extends SQLiteOpenHelper {
         long thisMonthExpenseCents;
         long lastMonthSamePeriodExpenseCents;
         long dailyAvgCents;
-        long projectedMonthEndCents;
         long budgetCents;
         int elapsedDays;
         int totalDaysInMonth;
         int txCount;
-        List<Map.Entry<String, Long>> topCategories = new ArrayList<>();
+        List<ExpenseBreakdown.Group> topCategories = new ArrayList<>();
         List<MerchantStat> topMerchants = new ArrayList<>();
     }
 
@@ -3757,36 +3758,33 @@ final class TransactionStore extends SQLiteOpenHelper {
         prevStart.setTimeInMillis(curRange[0]);
         prevStart.add(Calendar.MONTH, -1);
         long prevStartMs = prevStart.getTimeInMillis();
-        long elapsedMs = Math.max(0L, now - curRange[0]);
-        Calendar prevMonthEnd = (Calendar) prevStart.clone();
-        prevMonthEnd.add(Calendar.MONTH, 1);
-        long prevSamePeriodEndMs = Math.min(prevMonthEnd.getTimeInMillis(), prevStartMs + elapsedMs);
+        // 同期按本地日历和时刻对齐。上月没有对应日时，以该月结束为界。
+        long cutoff = now + 1;
+        Calendar prevTime = (Calendar) cal.clone();
+        prevTime.add(Calendar.MONTH, -1);
+        long prevSamePeriodEndMs = dayOfMonth > prevStart.getActualMaximum(Calendar.DAY_OF_MONTH)
+                ? curRange[0] : prevTime.getTimeInMillis() + 1;
 
         SpendingInsight insight = new SpendingInsight();
         insight.elapsedDays = dayOfMonth;
         insight.totalDaysInMonth = totalDays;
-        insight.thisMonthExpenseCents = Math.max(0L, netExpenseBetween(curRange[0], curRange[1]));
-        insight.lastMonthSamePeriodExpenseCents = Math.max(0L, netExpenseBetween(prevStartMs, prevSamePeriodEndMs));
+        ExpenseBreakdown breakdown = expenseBreakdownBetween(curRange[0], cutoff);
+        insight.thisMonthExpenseCents = breakdown.netCents;
+        insight.lastMonthSamePeriodExpenseCents = netExpenseBetween(prevStartMs, prevSamePeriodEndMs);
         insight.dailyAvgCents = insight.thisMonthExpenseCents / dayOfMonth;
-        insight.projectedMonthEndCents = Math.round(insight.thisMonthExpenseCents * (double) totalDays / dayOfMonth);
 
-        BudgetProgress bp = currentMonthBudgetProgress(TOTAL_BUDGET_CATEGORY, now);
-        insight.budgetCents = bp != null ? bp.budgetCents : 0L;
-
-        Map<String, Long> byCat = expenseByCategoryBetween(curRange[0], curRange[1]);
-        int catLimit = 0;
-        for (Map.Entry<String, Long> entry : byCat.entrySet()) {
-            if (entry.getValue() == null || entry.getValue() <= 0) continue;
-            insight.topCategories.add(entry);
-            if (++catLimit >= 3) break;
+        Budget budget = findCurrentBudget(getReadableDatabase(), TOTAL_BUDGET_CATEGORY, now, true);
+        insight.budgetCents = budget == null ? 0 : budget.amountCents;
+        for (ExpenseBreakdown.Group group : breakdown.groups) {
+            if (group.netCents <= 0 || insight.topCategories.size() == 3) break;
+            insight.topCategories.add(group);
         }
 
         Map<String, MerchantStat> merchantMap = new LinkedHashMap<>();
         int count = 0;
         try (Cursor c = getReadableDatabase().query(
                 "transactions", new String[]{"type", "merchant", "source_app", "amount_cents"},
-                "type IN ('expense','refund') AND occurred_at>=? AND occurred_at<? AND confirm_status<>2",
-                new String[]{String.valueOf(curRange[0]), String.valueOf(curRange[1])},
+                EXPENSE_RANGE, new String[]{String.valueOf(curRange[0]), String.valueOf(cutoff)},
                 null, null, "occurred_at DESC")) {
             while (c.moveToNext()) {
                 String txType = c.getString(0);
@@ -3797,11 +3795,13 @@ final class TransactionStore extends SQLiteOpenHelper {
                 long amt = c.getLong(3);
                 if (!SmartPurposePredictor.hasExplicitMerchant(m, src)) continue;
                 String label = m.trim();
-                MerchantStat stat = merchantMap.get(label);
+                String key = normalizeMerchantKey(label, "");
+                if (key.isEmpty()) continue;
+                MerchantStat stat = merchantMap.get(key);
                 if (stat == null) {
                     stat = new MerchantStat();
                     stat.name = label;
-                    merchantMap.put(label, stat);
+                    merchantMap.put(key, stat);
                 }
                 if (isRefund) {
                     stat.totalCents -= amt;
@@ -3976,8 +3976,8 @@ final class TransactionStore extends SQLiteOpenHelper {
         Budget found = queryOneBudget(db, whereCur, argsCur);
         if (found != null) return found;
         // 跨月自动沿用最近一次设置的月度预算，直到用户主动修改或删除
-        String whereLatest = "period='month' AND " + catCond;
-        return queryOneBudget(db, whereLatest, new String[]{category});
+        String whereLatest = "period='month' AND start_at<=? AND " + catCond;
+        return queryOneBudget(db, whereLatest, new String[]{String.valueOf(nowMillis), category});
     }
 
     private Budget queryOneBudget(SQLiteDatabase db, String where, String[] args) {
@@ -4347,7 +4347,7 @@ final class TransactionStore extends SQLiteOpenHelper {
         return false;
     }
 
-    private static Transaction fromCursor(Cursor cursor) {
+    private static Transaction billFromCursor(Cursor cursor) {
         Transaction transaction = new Transaction();
         transaction.id = cursor.getLong(cursor.getColumnIndexOrThrow("id"));
         transaction.type = cursor.getString(cursor.getColumnIndexOrThrow("type"));
@@ -4358,28 +4358,24 @@ final class TransactionStore extends SQLiteOpenHelper {
         transaction.category = cursor.getString(cursor.getColumnIndexOrThrow("category"));
         transaction.merchant = cursor.getString(cursor.getColumnIndexOrThrow("merchant"));
         transaction.note = cursor.getString(cursor.getColumnIndexOrThrow("note"));
-        transaction.tags = cursor.getString(cursor.getColumnIndexOrThrow("tags"));
-        transaction.rawText = cursor.getString(cursor.getColumnIndexOrThrow("raw_text"));
         transaction.notificationKey = cursor.getString(cursor.getColumnIndexOrThrow("notification_key"));
-        transaction.bookId = cursor.getLong(cursor.getColumnIndexOrThrow("book_id"));
-        transaction.reimbursement = cursor.getInt(cursor.getColumnIndexOrThrow("is_reimbursement")) == 1;
         transaction.refundOriginalId = cursor.getLong(cursor.getColumnIndexOrThrow("refund_original_id"));
         transaction.occurredAt = cursor.getLong(cursor.getColumnIndexOrThrow("occurred_at"));
+        transaction.confirmStatus = cursor.getInt(cursor.getColumnIndexOrThrow("confirm_status"));
+        transaction.confirmTag = cursor.getString(cursor.getColumnIndexOrThrow("confirm_tag"));
+        if (transaction.confirmTag == null) transaction.confirmTag = "";
+        return transaction;
+    }
+
+    private static Transaction fromCursor(Cursor cursor) {
+        Transaction transaction = billFromCursor(cursor);
+        transaction.tags = cursor.getString(cursor.getColumnIndexOrThrow("tags"));
+        transaction.rawText = cursor.getString(cursor.getColumnIndexOrThrow("raw_text"));
+        transaction.bookId = cursor.getLong(cursor.getColumnIndexOrThrow("book_id"));
+        transaction.reimbursement = cursor.getInt(cursor.getColumnIndexOrThrow("is_reimbursement")) == 1;
         transaction.createdAt = cursor.getLong(cursor.getColumnIndexOrThrow("created_at"));
         transaction.updatedAt = cursor.getLong(cursor.getColumnIndexOrThrow("updated_at"));
-        int confirmStatusIndex = cursor.getColumnIndex("confirm_status");
-        if (confirmStatusIndex >= 0) {
-            transaction.confirmStatus = cursor.getInt(confirmStatusIndex);
-        }
-        int confirmTagIndex = cursor.getColumnIndex("confirm_tag");
-        if (confirmTagIndex >= 0) {
-            String tag = cursor.getString(confirmTagIndex);
-            transaction.confirmTag = tag == null ? "" : tag;
-        }
-        int confirmedAtIndex = cursor.getColumnIndex("confirmed_at");
-        if (confirmedAtIndex >= 0) {
-            transaction.confirmedAt = cursor.getLong(confirmedAtIndex);
-        }
+        transaction.confirmedAt = cursor.getLong(cursor.getColumnIndexOrThrow("confirmed_at"));
         return transaction;
     }
 

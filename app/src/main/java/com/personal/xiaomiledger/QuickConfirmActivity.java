@@ -36,6 +36,18 @@ public class QuickConfirmActivity extends Activity {
     private CheckBox autoRuleCheck;
     private boolean continueQueue;
 
+    @Override
+    protected void onResume() {
+        super.onResume();
+        if (!continueQueue || tx == null || isFinishing()) return;
+        // Editing may have confirmed, converted or deleted this bill. A cancelled edit stays here.
+        Transaction current = store.transactionById(tx.id);
+        if (current == null || current.confirmStatus != Transaction.CONFIRM_PENDING) {
+            cancelNotifications();
+            if (!advanceToNextPending()) finish();
+        }
+    }
+
     static Intent intentForTransaction(Context context, long transactionId) {
         Intent intent = new Intent(context, QuickConfirmActivity.class);
         intent.putExtra(EXTRA_TRANSACTION_ID, transactionId);
@@ -104,6 +116,7 @@ public class QuickConfirmActivity extends Activity {
         List<Transaction> nextList = store.pendingTransactions(1);
         if (!nextList.isEmpty()) {
             tx = nextList.get(0);
+            getIntent().putExtra(EXTRA_TRANSACTION_ID, tx.id);
             buildUi();
             return true;
         }
@@ -251,7 +264,7 @@ public class QuickConfirmActivity extends Activity {
         editBtn.setPadding(Ui.dp(this, 12), Ui.dp(this, 10), Ui.dp(this, 12), Ui.dp(this, 10));
         editBtn.setOnClickListener(v -> {
             startActivity(EditTransactionActivity.intentForTransaction(this, tx.id));
-            finish();
+            if (!continueQueue) finish();
         });
         actions.addView(editBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
         actions.addView(new View(this), new LinearLayout.LayoutParams(Ui.dp(this, 8), 1));

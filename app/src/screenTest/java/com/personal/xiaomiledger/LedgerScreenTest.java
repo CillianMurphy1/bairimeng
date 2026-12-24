@@ -73,6 +73,165 @@ public class LedgerScreenTest {
         return id;
     }
 
+    @Test public void searchIncludesEveryMatchAndUsesYuanNotCents() {
+        for (int i = 0; i < 205; i++) bill("学习", "", false);
+        assertTrue(store.search("30.03", "expense", 10).size() > 0);
+        assertTrue(store.search("30", "expense", 10).isEmpty());
+        ActivityController<SearchActivity> screen = Robolectric.buildActivity(SearchActivity.class).setup();
+        View root = screen.get().getWindow().getDecorView();
+        assertNotNull(find(root, "205 笔账单"));
+        ListView results = (ListView) find(root, v -> v instanceof ListView);
+        assertEquals(205, results.getCount() - results.getHeaderViewsCount());
+        assertNotNull(find(root, "6156.15"));
+        screen.pause().stop().destroy();
+    }
+
+    @Test public void refundSearchIsSignedOnceAndPreservesItsFilters() {
+        Transaction tx = store.transactionById(bill("三餐", "晚餐", false));
+        tx.type = "refund";
+        tx.confirmTag = "退款";
+        assertTrue(store.update(tx));
+        bill("交通", "", false);
+        ActivityController<SearchActivity> screen = Robolectric.buildActivity(SearchActivity.class).setup();
+        View root = screen.get().getWindow().getDecorView();
+        ((EditText) find(root, v -> v instanceof EditText)).setText("30.03");
+        click(root, "退款");
+        screen.recreate();
+        root = screen.get().getWindow().getDecorView();
+        shadowOf(Looper.getMainLooper()).idle();
+        assertNotNull(find(root, "1 笔账单"));
+        assertNotNull(find(root, "退款 ¥30.03"));
+        assertNull(find(root, "支 ¥-"));
+        assertEquals("30.03", ((EditText) find(root, v -> v instanceof EditText)).getText().toString());
+        screen.pause().stop().destroy();
+    }
+
+    @Test public void pastBudgetNeverUsesFutureSettings() {
+        store.saveMonthlyBudget("学习", 10000);
+        long prev = TransactionStore.currentMonthRange()[0] - 1;
+        assertEquals(0L, store.currentMonthBudgetProgress("学习", prev).budgetCents);
+        assertTrue(store.activeMonthlyBudgets(prev).isEmpty());
+        assertEquals(10000L, store.currentMonthBudgetProgress("学习", System.currentTimeMillis()).budgetCents);
+    }
+
+    @Test public void historicalExpenseCannotConsumeCurrentMonthAlert() {
+        long now = System.currentTimeMillis();
+        store.saveMonthlyBudget("总预算", 1000);
+        Transaction tx = store.transactionById(bill("学习", "", false));
+        assertTrue(store.currentMonthBudgetProgress("总预算", now).overBudget);
+        tx.occurredAt = TransactionStore.monthRange(now)[0] - 1;
+        AutoSaveManager.checkBudgetAlerts(app, store, tx);
+        String ym = new java.text.SimpleDateFormat("yyyyMM", java.util.Locale.CHINA).format(new java.util.Date(now));
+        assertTrue(SmartRuleStore.markBudgetAlertIfNeeded(app, ym + ":总预算:100"));
+    }
+
+    @Test public void searchTreatsSqlWildcardsAsLiteralText() {
+        Transaction item = store.transactionById(bill("零食", "", false));
+        item.note = "优惠 10%_券";
+        assertTrue(store.update(item));
+        bill("零食", "", false);
+        assertEquals(1, store.search("%_", "expense", 0).size());
+        assertEquals(2, store.search("¥30.03", "all", 0).size());
+        assertTrue(store.search("_", "refund", 0).isEmpty());
+    }
+
+    @Test public void insightEndsAtCurrentTime() {
+        long start = TransactionStore.currentMonthRange()[0];
+        bill("学习", "", false);
+        TransactionStore.SpendingInsight before = store.computeMonthlyInsight(start + 999);
+        assertEquals(0L, before.thisMonthExpenseCents);
+        assertEquals(0, before.txCount);
+        assertTrue(before.topCategories.isEmpty());
+        assertEquals(3003L, store.computeMonthlyInsight(start + 1000).thisMonthExpenseCents);
+    }
+
+    @Test public void monthlyBillPreviewAndChoicesNeverChangeTransactions() {
+        Calendar month = Calendar.getInstance();
+        month.set(Calendar.DAY_OF_MONTH, 1);
+        for (int i = 0; i < 3; i++) {
+            month.add(Calendar.MONTH, -1);
+            Transaction tx = store.transactionById(bill("学习", "阅读", false));
+            tx.occurredAt = month.getTimeInMillis();
+            tx.merchant = "山海书房";
+            assertTrue(store.update(tx));
+        }
+        long now = System.currentTimeMillis();
+        assertEquals(1, MonthlyBills.load(store, now).size());
+        ActivityController<SmartCenterActivity> screen = Robolectric.buildActivity(SmartCenterActivity.class).setup();
+        View root = screen.get().getWindow().getDecorView();
+        click(root, "山海书房");
+        AlertDialog dialog = ShadowAlertDialog.getLatestAlertDialog();
+        assertEquals(3, dialog.getListView().getCount());
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).performClick();
+        shadowOf(Looper.getMainLooper()).idle();
+        assertNotNull(find(root, "本月预计待扣 ¥30.03"));
+        screen.recreate();
+        root = screen.get().getWindow().getDecorView();
+        assertNotNull(find(root, "已确认 1 项"));
+        click(root, "山海书房");
+        ShadowAlertDialog.getLatestAlertDialog().getButton(AlertDialog.BUTTON_NEUTRAL).performClick();
+        shadowOf(Looper.getMainLooper()).idle();
+        assertNull(find(root, "山海书房"));
+        click(root, "点击恢复");
+        ListView hidden = ShadowAlertDialog.getLatestAlertDialog().getListView();
+        hidden.performItemClick(hidden.getChildAt(0), 0, hidden.getItemIdAtPosition(0));
+        click(root, "山海书房");
+        ListView evidence = ShadowAlertDialog.getLatestAlertDialog().getListView();
+        evidence.performItemClick(evidence.getChildAt(0), 0, evidence.getItemIdAtPosition(0));
+        assertEquals(EditTransactionActivity.class.getName(),
+                shadowOf(screen.get()).getNextStartedActivity().getComponent().getClassName());
+        assertEquals(3, store.recent(10).size());
+        assertEquals(0L, store.computeMonthlyInsight(now).thisMonthExpenseCents);
+        screen.pause().stop().destroy();
+    }
+
+    @Test public void customRuleUsesCatalogAndRejectsConflictingPurpose() {
+        ActivityController<SmartCenterActivity> screen = Robolectric.buildActivity(SmartCenterActivity.class).setup();
+        click(screen.get().getWindow().getDecorView(), "新规则");
+        AlertDialog rule = ShadowAlertDialog.getLatestAlertDialog();
+        View form = rule.getWindow().getDecorView();
+        EditText keyword = (EditText) find(form, v -> v instanceof EditText);
+        keyword.setText("模拟商户");
+        click(form, "＋ 自定义");
+        AlertDialog custom = ShadowAlertDialog.getLatestAlertDialog();
+        View content = custom.getWindow().getDecorView();
+        EditText tag = (EditText) find(content, v -> v instanceof EditText);
+        select((Spinner) find(content, v -> v instanceof Spinner), "归入「学习」");
+        tag.setText("晚餐");
+        custom.getButton(AlertDialog.BUTTON_POSITIVE).performClick();
+        assertTrue(custom.isShowing());
+        tag.setText("AI");
+        custom.getButton(AlertDialog.BUTTON_POSITIVE).performClick();
+        shadowOf(Looper.getMainLooper()).idle();
+        rule.getButton(AlertDialog.BUTTON_POSITIVE).performClick();
+        assertTrue(store.catalog("expense").tags("学习").contains("AI"));
+        SmartRuleStore.CustomRule saved = SmartRuleStore.matchRule(app, "", "模拟商户", "", "expense");
+        assertNotNull(saved);
+        assertEquals("学习", saved.category);
+        assertEquals("AI", saved.purposeTag);
+        screen.pause().stop().destroy();
+    }
+
+    @Test public void editingWithinQueuePreservesPendingFlow() {
+        long first = bill("其它", "", true);
+        long last = bill("三餐", "晚餐", true);
+        ActivityController<QuickConfirmActivity> screen = Robolectric.buildActivity(QuickConfirmActivity.class,
+                QuickConfirmActivity.intentForQueue(app, first)).setup();
+        View root = screen.get().getWindow().getDecorView();
+        click(root, "修改详情");
+        assertFalse(screen.get().isFinishing());
+        screen.pause().resume();
+        assertEquals(2, store.pendingCount());
+        screen.pause();
+        assertTrue(store.confirmTransaction(first, "交通", "交通", null, false));
+        screen.resume();
+        assertEquals(last, screen.get().getIntent().getLongExtra(QuickConfirmActivity.EXTRA_TRANSACTION_ID, 0L));
+        assertTrue(store.confirmTransaction(last, "三餐", "晚餐", null, false));
+        screen.pause().resume();
+        assertTrue(screen.get().isFinishing());
+        screen.pause().stop().destroy();
+    }
+
     @Test public void customAndQueue() {
         long id = bill("其它", "", true);
         long next = bill("其它", "", true);

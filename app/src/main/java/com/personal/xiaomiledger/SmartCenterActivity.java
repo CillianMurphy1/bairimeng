@@ -18,10 +18,8 @@ import android.widget.ScrollView;
 import android.widget.Spinner;
 import android.widget.TextView;
 import android.widget.Toast;
-import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
-import java.util.Map;
 
 /**
  * 智能中心：本月消费洞察 + 自定义自动分类规则 + 已学习商户习惯 + 通知屏蔽管理。
@@ -29,14 +27,16 @@ import java.util.Map;
 public class SmartCenterActivity extends Activity {
     private TransactionStore store;
     private LinearLayout root;
+    private int habitLimit = 12;
+    private MonthlyBillsCard monthlyBills;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         Ui.applyBackground(this);
         store = new TransactionStore(this);
+        monthlyBills = new MonthlyBillsCard(this, this::render);
         buildShell();
-        render();
     }
 
     @Override
@@ -76,7 +76,10 @@ public class SmartCenterActivity extends Activity {
     private void render() {
         root.removeAllViews();
         addPendingQueueCard();
-        addMonthlyInsightCard();
+        long now = System.currentTimeMillis();
+        MonthlyBills.Summary bills = monthlyBills.load(store, now);
+        addMonthlyInsightCard(now, bills);
+        root.addView(monthlyBills.build(bills, now));
         addCustomRulesCard();
         addLearnedHabitsCard();
         addBlockedSourcesCard();
@@ -108,8 +111,9 @@ public class SmartCenterActivity extends Activity {
         root.addView(card);
     }
 
-    private void addMonthlyInsightCard() {
-        TransactionStore.SpendingInsight insight = store.computeMonthlyInsight(System.currentTimeMillis());
+    private void addMonthlyInsightCard(long now, MonthlyBills.Summary bills) {
+        TransactionStore.SpendingInsight insight = store.computeMonthlyInsight(now);
+        long forecast = bills.forecast(insight);
         LinearLayout card = Ui.card(this);
 
         LinearLayout head = Ui.row(this);
@@ -120,9 +124,9 @@ public class SmartCenterActivity extends Activity {
         card.addView(Ui.spacer(this, 12));
 
         LinearLayout metrics = Ui.row(this);
-        metrics.addView(metricBox("本月已花", "¥" + PaymentParser.formatMoney(insight.thisMonthExpenseCents), Ui.WARNING));
-        metrics.addView(metricBox("日均支出", "¥" + PaymentParser.formatMoney(insight.dailyAvgCents), Ui.INK));
-        metrics.addView(metricBox("预计月底", "¥" + PaymentParser.formatMoney(insight.projectedMonthEndCents), Ui.ACCENT));
+        metrics.addView(metricBox("本月净支出", money(insight.thisMonthExpenseCents), insight.thisMonthExpenseCents < 0 ? Ui.SUCCESS : Ui.WARNING));
+        metrics.addView(metricBox("日均净支出", money(insight.dailyAvgCents), Ui.INK));
+        metrics.addView(metricBox("预计月底", money(forecast), Ui.ACCENT));
         card.addView(metrics);
         card.addView(Ui.spacer(this, 12));
 
@@ -131,21 +135,20 @@ public class SmartCenterActivity extends Activity {
         if (insight.lastMonthSamePeriodExpenseCents > 0) {
             long diff = insight.thisMonthExpenseCents - insight.lastMonthSamePeriodExpenseCents;
             double pct = Math.abs(diff) * 100.0 / insight.lastMonthSamePeriodExpenseCents;
-            summary.append(diff >= 0
+            if (diff == 0) summary.append("• 与上月同期持平");
+            else summary.append(diff > 0
                     ? String.format(Locale.CHINA, "• 较上月同期多花 ¥%s（+%.0f%%）", PaymentParser.formatMoney(diff), pct)
-                    : String.format(Locale.CHINA, "• 较上月同期节省 ¥%s（-%.0f%%）", PaymentParser.formatMoney(-diff), pct));
+                    : String.format(Locale.CHINA, "• 较上月同期少花 ¥%s（-%.0f%%）", PaymentParser.formatMoney(-diff), pct));
         } else {
             summary.append("• 本月累计消费 ").append(insight.txCount).append(" 笔");
         }
+        if (bills.tracked > 0) {
+            summary.append("\n• 已确认月付单独计算，其余按日均估算");
+        }
         if (insight.budgetCents > 0) {
-            summary.append('\n');
-            if (insight.projectedMonthEndCents > insight.budgetCents) {
-                long over = insight.projectedMonthEndCents - insight.budgetCents;
-                summary.append("• 按当前消费节奏，月底预计超出总预算 ¥").append(PaymentParser.formatMoney(over));
-            } else {
-                long save = insight.budgetCents - insight.projectedMonthEndCents;
-                summary.append("• 按当前消费节奏，月底预计结余预算 ¥").append(PaymentParser.formatMoney(save));
-            }
+            long gap = insight.budgetCents - Math.max(0, forecast);
+            summary.append(gap < 0 ? "\n• 月底预计超出总预算 ¥" : "\n• 月底预计结余预算 ¥")
+                    .append(PaymentParser.formatMoney(Math.abs(gap)));
         }
         TextView tip = Ui.text(this, summary.toString(), 13, Ui.INK_SUB, Typeface.NORMAL);
         tip.setBackground(Ui.bg(this, Ui.PAPER_LIGHT, 12));
@@ -156,9 +159,9 @@ public class SmartCenterActivity extends Activity {
             card.addView(Ui.spacer(this, 10));
             StringBuilder cats = new StringBuilder("热门分类：");
             for (int i = 0; i < insight.topCategories.size(); i++) {
-                Map.Entry<String, Long> e = insight.topCategories.get(i);
+                ExpenseBreakdown.Group group = insight.topCategories.get(i);
                 if (i > 0) cats.append("  ·  ");
-                cats.append(e.getKey()).append(" ¥").append(PaymentParser.formatMoney(e.getValue()));
+                cats.append(group.name).append(" ¥").append(PaymentParser.formatMoney(group.netCents));
             }
             card.addView(Ui.text(this, cats.toString(), 12, Ui.MUTED, Typeface.NORMAL));
         }
@@ -204,7 +207,7 @@ public class SmartCenterActivity extends Activity {
                 String typeTag = "income".equals(rule.type) ? "收入"
                         : ("expense".equals(rule.type) ? "支出"
                         : ("refund".equals(rule.type) ? "退款" : "通用"));
-                info.addView(Ui.text(this, "「" + rule.keyword + "」→ " + rule.category + " / " + rule.purposeTag, 14, Ui.INK, Typeface.BOLD));
+                info.addView(Ui.text(this, "「" + rule.keyword + "」→ " + new Purpose(rule.category, rule.purposeTag).label(), 14, Ui.INK, Typeface.BOLD));
                 info.addView(Ui.spacer(this, 2));
                 info.addView(Ui.text(this, typeTag + " · " + (rule.autoConfirm ? "高置信免确认入账" : "仅预填分类"), 12, Ui.MUTED, Typeface.NORMAL));
                 row.addView(info, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
@@ -233,7 +236,7 @@ public class SmartCenterActivity extends Activity {
         if (habits.isEmpty()) {
             card.addView(Ui.text(this, "还没有已学习的商户习惯，日常确认几次账单后会自动沉淀在这里。", 13, Ui.MUTED, Typeface.NORMAL));
         } else {
-            int limit = Math.min(30, habits.size());
+            int limit = Math.min(habitLimit, habits.size());
             for (int i = 0; i < limit; i++) {
                 if (i > 0) card.addView(Ui.line(this));
                 final TransactionStore.SmartHabit h = habits.get(i);
@@ -245,7 +248,7 @@ public class SmartCenterActivity extends Activity {
                 info.addView(Ui.text(this, h.merchantKey + "  →  " + new Purpose(h.category, h.purposeTag).label(),
                         14, Ui.INK, Typeface.BOLD));
                 info.addView(Ui.spacer(this, 2));
-                info.addView(Ui.text(this, direction + " · 已命中 " + h.hitCount + " 次 · " + timeSlotName(h.timeSlot), 12, Ui.MUTED, Typeface.NORMAL));
+                info.addView(Ui.text(this, direction + " · 已命中 " + h.hitCount + " 次 · " + timeSlotName(h.timeSlot) + amountBand(h.amountBucket), 12, Ui.MUTED, Typeface.NORMAL));
                 row.addView(info, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
                 TextView del = Ui.text(this, "清除", 12, Ui.MUTED, Typeface.BOLD);
                 del.setPadding(Ui.dp(this, 10), Ui.dp(this, 6), Ui.dp(this, 4), Ui.dp(this, 6));
@@ -257,8 +260,20 @@ public class SmartCenterActivity extends Activity {
                 row.addView(del);
                 card.addView(row);
             }
+            if (limit < habits.size()) {
+                TextView more = Ui.text(this, "继续查看 · 还有 " + (habits.size() - limit) + " 条", 14, Ui.ACCENT, Typeface.BOLD);
+                more.setGravity(Gravity.CENTER);
+                more.setMinHeight(Ui.dp(this, 44));
+                more.setOnClickListener(v -> { habitLimit += 30; render(); });
+                card.addView(more);
+            }
         }
         root.addView(card);
+    }
+
+    private static String amountBand(int bucket) {
+        String[] labels = {"≤5元", "5~15元", "15~35元", "35~100元", ">100元"};
+        return bucket >= 0 && bucket < labels.length ? " · " + labels[bucket] : "";
     }
 
     private void addBlockedSourcesCard() {
@@ -312,33 +327,15 @@ public class SmartCenterActivity extends Activity {
         box.addView(typeSpinner);
         box.addView(Ui.spacer(this, 8));
 
-        Spinner catSpinner = new Spinner(this);
-        Runnable refreshCats = () -> {
-            String t = typeSpinner.getSelectedItemPosition() == 1 ? "income" : "expense";
-            List<String> cats = new ArrayList<>(store.categoryNames(t));
-            if (cats.isEmpty()) cats.add("其它");
-            ArrayAdapter<String> ca = new ArrayAdapter<>(this, android.R.layout.simple_spinner_item, cats);
-            ca.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
-            catSpinner.setAdapter(ca);
-        };
-        refreshCats.run();
+        PurposeSelector purpose = new PurposeSelector(this);
+        purpose.show(store, "expense", null, true);
         typeSpinner.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
-            @Override
-            public void onItemSelected(AdapterView<?> parent, View view, int position, long id) {
-                refreshCats.run();
+            @Override public void onItemSelected(AdapterView<?> parent, View view, int position, long id) {
+                purpose.switchType(position == 1 ? "income" : "expense");
             }
-
-            @Override
-            public void onNothingSelected(AdapterView<?> parent) {
-            }
+            @Override public void onNothingSelected(AdapterView<?> parent) {}
         });
-        box.addView(catSpinner);
-        box.addView(Ui.spacer(this, 8));
-
-        EditText tagInput = new EditText(this);
-        tagInput.setHint("显示标签（可选，默认同分类名）");
-        tagInput.setSingleLine(true);
-        box.addView(tagInput);
+        box.addView(purpose);
         box.addView(Ui.spacer(this, 6));
 
         CheckBox autoCheck = new CheckBox(this);
@@ -346,25 +343,36 @@ public class SmartCenterActivity extends Activity {
         autoCheck.setChecked(true);
         box.addView(autoCheck);
 
-        new AlertDialog.Builder(this)
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(box);
+        AlertDialog dialog = new AlertDialog.Builder(this)
                 .setTitle("添加自动分类规则")
-                .setView(box)
-                .setPositiveButton("保存", (dialog, which) -> {
-                    String kw = kwInput.getText().toString().trim();
-                    if (kw.isEmpty()) {
-                        Toast.makeText(this, "请输入关键词", Toast.LENGTH_SHORT).show();
-                        return;
-                    }
-                    String type = typeSpinner.getSelectedItemPosition() == 1 ? "income" : "expense";
-                    String cat = catSpinner.getSelectedItem() == null ? "其它" : String.valueOf(catSpinner.getSelectedItem());
-                    String tag = tagInput.getText().toString().trim();
-                    SmartRuleStore.saveCustomRule(this, new SmartRuleStore.CustomRule(
-                            kw, type, cat, tag.isEmpty() ? cat : tag, autoCheck.isChecked()));
-                    Toast.makeText(this, "规则已保存", Toast.LENGTH_SHORT).show();
-                    render();
-                })
+                .setView(scroll)
+                .setPositiveButton("保存", null)
                 .setNegativeButton("取消", null)
                 .show();
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+            String kw = kwInput.getText().toString().trim();
+            if (kw.isEmpty()) {
+                kwInput.setError("请输入关键词");
+                return;
+            }
+            String type = typeSpinner.getSelectedItemPosition() == 1 ? "income" : "expense";
+            purpose.switchType(type);
+            Purpose chosen = purpose.selected();
+            if (!SmartRuleStore.saveCustomRule(this, new SmartRuleStore.CustomRule(
+                    kw, type, chosen.category, chosen.tag, autoCheck.isChecked()))) {
+                Toast.makeText(this, "规则未保存，请检查关键词和用途", Toast.LENGTH_SHORT).show();
+                return;
+            }
+            dialog.dismiss();
+            Toast.makeText(this, "规则已保存", Toast.LENGTH_SHORT).show();
+            render();
+        });
+    }
+
+    private static String money(long cents) {
+        return (cents < 0 ? "−¥" : "¥") + PaymentParser.formatMoney(Math.abs(cents));
     }
 
     private LinearLayout metricBox(String label, String value, int color) {

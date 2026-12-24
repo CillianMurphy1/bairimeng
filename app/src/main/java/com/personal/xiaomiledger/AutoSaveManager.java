@@ -976,11 +976,12 @@ final class AutoSaveManager {
     static void checkBudgetAlerts(Context context, TransactionStore store, Transaction tx) {
         if (context == null || store == null || tx == null || !"expense".equals(tx.type)) return;
         long now = System.currentTimeMillis();
+        long[] month = TransactionStore.monthRange(now);
+        if (tx.confirmStatus == Transaction.CONFIRM_IGNORED || tx.occurredAt < month[0] || tx.occurredAt >= month[1]) return;
         String ym = new SimpleDateFormat("yyyyMM", Locale.CHINA).format(new Date(now));
         checkOneBudget(context, store, ym, "总预算", now);
-        if (tx.category != null && !tx.category.trim().isEmpty() && !"总预算".equals(tx.category.trim())) {
-            checkOneBudget(context, store, ym, tx.category.trim(), now);
-        }
+        String category = Purpose.clean(tx.category);
+        if (!"总预算".equals(category)) checkOneBudget(context, store, ym, category.isEmpty() ? "其它" : category, now);
     }
 
     private static void checkOneBudget(Context context, TransactionStore store, String ym, String scope, long now) {

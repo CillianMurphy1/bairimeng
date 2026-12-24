@@ -9,15 +9,16 @@ import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.inputmethod.EditorInfo;
+import android.widget.BaseAdapter;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.LinearLayout;
-import android.widget.ScrollView;
+import android.widget.ListView;
 import android.widget.TextView;
-import java.util.ArrayList;
-import java.util.HashMap;
+import java.text.SimpleDateFormat;
+import java.util.Date;
 import java.util.List;
-import java.util.Map;
+import java.util.Locale;
 
 public class SearchActivity extends Activity {
     private static final String FILTER_ALL = "all";
@@ -27,27 +28,56 @@ public class SearchActivity extends Activity {
     private static final String FILTER_REFUND = "refund";
 
     private TransactionStore store;
-    private LinearLayout list;
+    private ListView list;
     private LinearLayout summary;
     private LinearLayout filterBar;
     private EditText searchInput;
     private String typeFilter = FILTER_ALL;
+    private int firstRow;
+    private int firstTop;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         Ui.applyBackground(this);
         store = new TransactionStore(this);
+        if (savedInstanceState != null) typeFilter = savedInstanceState.getString("filter", FILTER_ALL);
         buildUi();
-        refresh("");
+        if (savedInstanceState != null) {
+            searchInput.setText(savedInstanceState.getString("query", ""));
+            firstRow = savedInstanceState.getInt("firstRow");
+            firstTop = savedInstanceState.getInt("firstTop");
+        }
+    }
+
+    @Override
+    protected void onSaveInstanceState(Bundle state) {
+        rememberPosition();
+        state.putInt("firstRow", firstRow);
+        state.putInt("firstTop", firstTop);
+        state.putString("filter", typeFilter);
+        state.putString("query", searchInput.getText().toString());
+        super.onSaveInstanceState(state);
     }
 
     @Override
     protected void onResume() {
         super.onResume();
-        if (searchInput != null) {
-            refresh(searchInput.getText().toString());
-        }
+        refresh(searchInput.getText().toString());
+        int index = Math.min(firstRow, list.getCount() - 1);
+        if (index > 0 || firstTop != 0) list.setSelectionFromTop(index, firstTop);
+    }
+
+    private void rememberPosition() {
+        if (list.getChildCount() == 0) return;
+        firstRow = list.getFirstVisiblePosition();
+        firstTop = list.getChildAt(0).getTop() - list.getListPaddingTop();
+    }
+
+    @Override
+    protected void onPause() {
+        rememberPosition();
+        super.onPause();
     }
 
     @Override
@@ -59,13 +89,15 @@ public class SearchActivity extends Activity {
     }
 
     private void buildUi() {
-        ScrollView scroll = new ScrollView(this);
-        scroll.setBackgroundColor(Ui.pageBgColor(this));
+        list = new ListView(this);
+        list.setDivider(null);
+        list.setBackgroundColor(Ui.pageBgColor(this));
+        list.setPadding(Ui.dp(this, 16), Ui.statusBarHeight(this) + Ui.dp(this, 12), Ui.dp(this, 16), 0);
+        list.setClipToPadding(true);
+        Ui.applyBottomNavInset(list, 28);
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setPadding(Ui.dp(this, 18), Ui.statusBarHeight(this) + Ui.dp(this, 12), Ui.dp(this, 18), Ui.dp(this, 28));
-        Ui.applyBottomNavInset(root, 28);
-        scroll.addView(root);
+        list.addHeaderView(root, null, false);
 
         LinearLayout top = Ui.row(this);
         TextView back = Ui.text(this, "‹", 34, Ui.INK, Typeface.NORMAL);
@@ -79,7 +111,7 @@ public class SearchActivity extends Activity {
 
         searchInput = new EditText(this);
         searchInput.setSingleLine(true);
-        searchInput.setHint("搜索：分类、备注、账户、金额");
+        searchInput.setHint("分类、商户、备注或精确金额（元）");
         searchInput.setTextSize(16);
         searchInput.setTextColor(Ui.INK);
         searchInput.setHintTextColor(Ui.MUTED);
@@ -113,10 +145,7 @@ public class SearchActivity extends Activity {
         summary = Ui.card(this);
         root.addView(summary);
 
-        list = new LinearLayout(this);
-        list.setOrientation(LinearLayout.VERTICAL);
-        root.addView(list);
-        setContentView(scroll);
+        setContentView(list);
     }
 
     private void renderFilterBar() {
@@ -153,9 +182,9 @@ public class SearchActivity extends Activity {
     }
 
     private void refresh(String query) {
-        List<Transaction> filtered = store.search(query, FILTER_ALL.equals(typeFilter) ? null : typeFilter, 200);
+        List<Transaction> filtered = store.search(query, typeFilter, 0);
         renderSummary(filtered);
-        renderList(filtered);
+        list.setAdapter(new BillAdapter(filtered));
     }
 
     private void renderSummary(List<Transaction> transactions) {
@@ -184,6 +213,7 @@ public class SearchActivity extends Activity {
         row.addView(metric("结余", TransactionStore.formatMoneySigned(income - netExpense), Ui.INK));
         summary.addView(row);
         if (refund > 0) summary.addView(Ui.text(this, "退款冲减支出：" + PaymentParser.formatMoney(refund), 13, Ui.ACCENT_DARK, Typeface.NORMAL));
+        if (transactions.isEmpty()) summary.addView(Ui.text(this, "没有找到匹配账单", 14, Ui.MUTED, Typeface.NORMAL));
         if (adjustment > 0) summary.addView(Ui.text(this, "平账/调整：" + PaymentParser.formatMoney(adjustment), 13, Ui.MUTED, Typeface.NORMAL));
         if (transfer > 0) summary.addView(Ui.text(this, "内部转账：" + PaymentParser.formatMoney(transfer), 13, Ui.MUTED, Typeface.NORMAL));
     }
@@ -195,69 +225,91 @@ public class SearchActivity extends Activity {
         return view;
     }
 
-    private void renderList(List<Transaction> transactions) {
-        list.removeAllViews();
-        if (transactions.isEmpty()) {
-            LinearLayout empty = Ui.card(this);
-            empty.addView(Ui.text(this, "没有找到匹配账单", 15, Ui.MUTED, Typeface.NORMAL));
-            list.addView(empty);
-            return;
-        }
-        Map<String, Long> dayNetExpenseMap = new HashMap<>();
-        for (Transaction tx : transactions) {
-            String d = TransactionStore.formatDate(tx.occurredAt);
-            Long prev = dayNetExpenseMap.get(d);
-            long cur = prev == null ? 0L : prev;
-            if ("expense".equals(tx.type)) dayNetExpenseMap.put(d, cur + tx.amountCents);
-            else if ("refund".equals(tx.type)) dayNetExpenseMap.put(d, cur - tx.amountCents);
-        }
-        String currentDate = "";
-        LinearLayout dayCard = null;
-        for (int i = 0; i < transactions.size(); i++) {
-            Transaction tx = transactions.get(i);
-            String date = TransactionStore.formatDate(tx.occurredAt);
-            if (!date.equals(currentDate)) {
-                currentDate = date;
-                Long dayExpObj = dayNetExpenseMap.get(date);
-                long dayExpense = dayExpObj == null ? 0L : dayExpObj;
-                dayCard = Ui.card(this);
-                LinearLayout header = Ui.row(this);
-                header.addView(Ui.text(this, date, 18, Ui.INK, Typeface.BOLD), new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
-                TextView sum = Ui.text(this, dayExpense != 0 ? "支 ¥" + TransactionStore.formatMoneySigned(dayExpense) : "", 15, Ui.INK, Typeface.BOLD);
-                sum.setGravity(Gravity.END);
-                header.addView(sum);
-                dayCard.addView(header);
-                dayCard.addView(Ui.spacer(this, 8));
-                list.addView(dayCard);
-            }
-            if (dayCard != null) {
-                dayCard.addView(billRow(tx));
-                if (i < transactions.size() - 1 && TransactionStore.formatDate(transactions.get(i + 1).occurredAt).equals(currentDate)) {
-                    dayCard.addView(Ui.line(this));
+    // Group once. Recycle only visible rows, even when the total covers years of bills.
+    private final class BillAdapter extends BaseAdapter {
+        private final List<Transaction> items;
+        private final String[] headers;
+
+        BillAdapter(List<Transaction> items) {
+            this.items = items;
+            headers = new String[items.size()];
+            SimpleDateFormat day = new SimpleDateFormat("yyyy.MM.dd E", Locale.CHINA);
+            String date = null;
+            int start = 0;
+            long sum = 0;
+            for (int i = 0; i <= items.size(); i++) {
+                Transaction tx = i < items.size() ? items.get(i) : null;
+                String next = tx == null ? null : day.format(new Date(tx.occurredAt));
+                if (date == null || !date.equals(next)) {
+                    if (date != null) headers[start] = date + "     " + dayTotal(sum);
+                    start = i;
+                    date = next;
+                    sum = 0;
                 }
+                if (tx == null) break;
+                if ("expense".equals(tx.type)) sum += tx.amountCents;
+                else if ("refund".equals(tx.type)) sum -= tx.amountCents;
+                else if (tx.type.equals(typeFilter)) sum += tx.amountCents;
             }
+        }
+
+        private String dayTotal(long sum) {
+            if (FILTER_INCOME.equals(typeFilter)) return "收入 ¥" + TransactionStore.formatMoneySigned(sum);
+            if (FILTER_TRANSFER.equals(typeFilter)) return "转账 ¥" + PaymentParser.formatMoney(sum);
+            if (sum < 0) return (FILTER_REFUND.equals(typeFilter) ? "退款" : "净退款") + " ¥" + PaymentParser.formatMoney(-sum);
+            return "净支出 ¥" + PaymentParser.formatMoney(sum);
+        }
+
+        @Override public int getCount() { return items.size(); }
+        @Override public Transaction getItem(int position) { return items.get(position); }
+        @Override public long getItemId(int position) { return getItem(position).id; }
+
+        @Override public View getView(int position, View recycled, ViewGroup parent) {
+            BillRow row = recycled instanceof BillRow ? (BillRow) recycled : new BillRow();
+            row.bind(getItem(position), headers[position]);
+            return row;
         }
     }
 
-    private LinearLayout billRow(Transaction tx) {
-        LinearLayout row = Ui.row(this);
-        row.setPadding(0, Ui.dp(this, 11), 0, Ui.dp(this, 11));
-        row.setOnClickListener(v -> openTransaction(tx));
+    private final class BillRow extends LinearLayout {
+        final TextView header, icon, info, money;
+        final LinearLayout row;
 
-        TextView icon = Ui.text(this, billIcon(tx), 15, billColor(tx), Typeface.BOLD);
-        icon.setGravity(Gravity.CENTER);
-        icon.setBackground(Ui.bg(this, billBg(tx), 8));
-        row.addView(icon, new LinearLayout.LayoutParams(Ui.dp(this, 38), Ui.dp(this, 38)));
+        BillRow() {
+            super(SearchActivity.this);
+            setOrientation(VERTICAL);
+            header = Ui.text(getContext(), "", 14, Ui.INK_SUB, Typeface.BOLD);
+            header.setPadding(0, Ui.dp(getContext(), 14), 0, Ui.dp(getContext(), 8));
+            addView(header);
+            row = Ui.row(getContext());
+            int gap = Ui.dp(getContext(), 10);
+            row.setPadding(gap, gap, gap, gap);
+            row.setBackground(Ui.bg(getContext(), Ui.PANEL, 10));
+            icon = Ui.text(getContext(), "", 15, Ui.INK, Typeface.BOLD);
+            icon.setGravity(Gravity.CENTER);
+            row.addView(icon, new LayoutParams(Ui.dp(getContext(), 36), Ui.dp(getContext(), 36)));
+            info = Ui.text(getContext(), "", 14, Ui.INK, Typeface.NORMAL);
+            info.setPadding(gap, 0, gap, 0);
+            info.setMaxLines(4);
+            info.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            row.addView(info, new LayoutParams(0, LayoutParams.WRAP_CONTENT, 1));
+            money = Ui.text(getContext(), "", 16, Ui.INK, Typeface.BOLD);
+            row.addView(money);
+            addView(row);
+            addView(Ui.line(getContext()));
+        }
 
-        TextView info = Ui.text(this, tx.displayTitle() + "\n" + subTitle(tx), 15, Ui.INK, Typeface.NORMAL);
-        LinearLayout.LayoutParams infoLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1);
-        infoLp.setMargins(Ui.dp(this, 12), 0, Ui.dp(this, 8), 0);
-        row.addView(info, infoLp);
-
-        TextView amount = Ui.text(this, amount(tx), 17, billColor(tx), Typeface.BOLD);
-        amount.setGravity(Gravity.END);
-        row.addView(amount);
-        return row;
+        void bind(Transaction tx, String heading) {
+            header.setVisibility(heading == null ? GONE : VISIBLE);
+            header.setText(heading);
+            icon.setText(billIcon(tx));
+            icon.setTextColor(billColor(tx));
+            icon.setBackground(Ui.bg(getContext(), billBg(tx), 8));
+            info.setText(String.join("\n", tx.displayTitle(), subTitle(tx)));
+            money.setText(amount(tx));
+            money.setTextColor(billColor(tx));
+            row.setOnClickListener(v -> openTransaction(tx));
+        }
     }
 
     private void openTransaction(Transaction tx) {
@@ -282,7 +334,10 @@ public class SearchActivity extends Activity {
 
     private String subTitle(Transaction tx) {
         if ("transfer".equals(tx.type)) return safe(tx.accountName) + " → " + safe(tx.targetAccountName);
-        return safe(tx.merchant) + " · " + safe(tx.accountName);
+        String merchant = Purpose.clean(tx.merchant);
+        String note = Purpose.clean(tx.note);
+        String label = (merchant.isEmpty() ? "" : merchant + " · ") + safe(tx.accountName);
+        return note.isEmpty() || note.equals(merchant) ? label : label + "\n" + note;
     }
 
     private String amount(Transaction tx) {

@@ -26,18 +26,41 @@ final class ExpenseBreakdown {
     final long netCents;
     final long refundCents;
     final long positiveCents;
+    final int positiveCount;
+    final int count;
 
     ExpenseBreakdown(List<Group> groups) {
         this.groups = groups;
         long net = 0, refunds = 0, positive = 0;
+        int sectors = 0, entries = 0;
         for (Group group : groups) {
             net += group.netCents;
             refunds += group.refundCents;
-            if (group.netCents > 0) positive += group.netCents;
+            entries += group.count;
+            if (group.netCents > 0) {
+                positive += group.netCents;
+                sectors++;
+            }
         }
         netCents = net;
         refundCents = refunds;
         positiveCents = positive;
+        positiveCount = sectors;
+        count = entries;
+    }
+
+    // 首尾扇区也是相邻的，列表色条和圆环必须使用相同的颜色序号。
+    int paletteIndex(int sector, int paletteSize) {
+        int index = sector % paletteSize;
+        return sector > 0 && sector == positiveCount - 1 && index == 0 ? 1 : index;
+    }
+
+    Group forCategory(String category) {
+        if (category == null) return count == 0 ? null : new Group("", netCents, refundCents, count);
+        for (Group group : groups) {
+            if (group.name.equals(category)) return group;
+        }
+        return null;
     }
 
     // 绘制和点击均以正上方为起点，顺时针按累计金额定位边界。

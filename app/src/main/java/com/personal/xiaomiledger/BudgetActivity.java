@@ -2,10 +2,13 @@ package com.personal.xiaomiledger;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.Context;
+import android.content.Intent;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.os.Bundle;
 import android.text.InputType;
+import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
@@ -24,26 +27,47 @@ import java.util.List;
  * 钱迹风预算管理页：总预算进度 + 日均可花额度 + 80% 预警
  */
 public class BudgetActivity extends Activity {
+    private static final String TOTAL = "总预算";
+    private static final String CATEGORY = "budget_category";
+    private static final String AVERAGE = "average_cents";
+    private static final String AMOUNT = "draft_amount";
+    private static final String SHOW_HINT = "show_average_hint";
     private TransactionStore store;
-    private LinearLayout root;
+    private LinearLayout summary, list;
     private Spinner categorySpinner;
     private EditText amountInput;
+    private TextView prefillHint;
+
+    static boolean canPrefill(String category, long cents) {
+        // 总预算是存储层保留值，不能将同名历史分类误映射为全局预算。
+        return !TOTAL.equals(category) && cents > 0
+                && TransactionStore.parseYuanToCents(PaymentParser.formatMoney(cents)) != null;
+    }
+
+    static Intent intentForAverage(Context context, String category, long cents) {
+        return new Intent(context, BudgetActivity.class).putExtra(CATEGORY, category).putExtra(AVERAGE, cents);
+    }
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         Ui.applyBackground(this);
         store = new TransactionStore(this);
-        buildShell();
-        render();
+        buildShell(savedInstanceState);
+    }
+
+    @Override
+    protected void onSaveInstanceState(Bundle outState) {
+        outState.putString(CATEGORY, (String) categorySpinner.getSelectedItem());
+        outState.putString(AMOUNT, amountInput.getText().toString());
+        outState.putBoolean(SHOW_HINT, prefillHint.getVisibility() == View.VISIBLE);
+        super.onSaveInstanceState(outState);
     }
 
     @Override
     protected void onResume() {
         super.onResume();
-        if (root != null) {
-            render();
-        }
+        render();
     }
 
     @Override
@@ -54,7 +78,7 @@ public class BudgetActivity extends Activity {
         super.onDestroy();
     }
 
-    private void buildShell() {
+    private void buildShell(Bundle savedState) {
         LinearLayout page = new LinearLayout(this);
         page.setOrientation(LinearLayout.VERTICAL);
         page.setBackgroundColor(Ui.pageBgColor(this));
@@ -62,22 +86,28 @@ public class BudgetActivity extends Activity {
 
         ScrollView scroll = new ScrollView(this);
         scroll.setOverScrollMode(View.OVER_SCROLL_NEVER);
-        root = new LinearLayout(this);
+        LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setPadding(Ui.dp(this, 14), Ui.dp(this, 12), Ui.dp(this, 14), Ui.dp(this, 28));
         Ui.applyBottomNavInset(root, 28);
+        summary = Ui.card(this);
+        list = Ui.card(this);
+        root.addView(summary);
+        root.addView(budgetForm(savedState));
+        root.addView(list);
         scroll.addView(root);
         page.addView(scroll, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
         setContentView(page);
     }
 
     private void render() {
-        root.removeAllViews();
-
-        TransactionStore.BudgetProgress bp = store.currentMonthBudgetProgress("总预算", System.currentTimeMillis());
+        // 只刷新已保存的预算和进度，不重建正在输入的表单。
+        summary.removeAllViews();
+        list.removeAllViews();
+        long now = System.currentTimeMillis();
+        TransactionStore.BudgetProgress bp = store.currentMonthBudgetProgress(TOTAL, now);
 
         // 本月总预算概览卡
-        LinearLayout summary = Ui.card(this);
         LinearLayout head = Ui.row(this);
         head.addView(Ui.text(this, "本月总预算", 16, Ui.INK, Typeface.BOLD),
                 new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
@@ -98,32 +128,40 @@ public class BudgetActivity extends Activity {
         summary.addView(metrics);
 
         if (bp.budgetCents > 0) {
-            int warnThreshold = bp.alertThreshold > 0 ? bp.alertThreshold : 80;
             summary.addView(Ui.spacer(this, 12));
-            LinearLayout bar = new LinearLayout(this);
-            bar.setOrientation(LinearLayout.HORIZONTAL);
-            bar.setBackground(Ui.bg(this, Ui.PROGRESS_TRACK, 999));
-            int pct = Math.max(2, Math.min(100, bp.percent));
-            View filled = new View(this);
-            filled.setBackground(Ui.bg(this, bp.overBudget ? Ui.WARNING : (bp.percent >= warnThreshold ? Ui.PENDING_AMBER : Ui.ACCENT), 999));
-            bar.addView(filled, new LinearLayout.LayoutParams(0, Ui.dp(this, 7), pct));
-            bar.addView(new View(this), new LinearLayout.LayoutParams(0, Ui.dp(this, 7), 100 - pct));
-            summary.addView(bar);
+            summary.addView(progressBar(bp, 7));
             summary.addView(Ui.spacer(this, 6));
             summary.addView(Ui.text(this, "本月剩余 " + bp.daysLeft + " 天 · 剩余额度 ¥" + PaymentParser.formatMoney(Math.max(0, bp.remainingCents)),
                     12, Ui.MUTED, Typeface.NORMAL));
         }
-        root.addView(summary);
+        renderBudgets(now, bp);
+    }
 
-        // 添加/更新预算卡片
+    private LinearLayout budgetForm(Bundle savedState) {
+        long average = getIntent().getLongExtra(AVERAGE, 0);
+        String category = getIntent().getStringExtra(CATEGORY);
+        boolean prefill = canPrefill(category, average);
+        String amount = prefill ? PaymentParser.formatMoney(average) : "";
+        if (savedState != null) {
+            category = savedState.getString(CATEGORY);
+            amount = savedState.getString(AMOUNT, "");
+            prefill = savedState.getBoolean(SHOW_HINT);
+        }
         LinearLayout form = Ui.card(this);
         form.addView(Ui.text(this, "设置或调整预算", 16, Ui.INK, Typeface.BOLD));
         form.addView(Ui.spacer(this, 8));
+        prefillHint = Ui.text(this, "已按月均预填，可修改。点击保存后更新本月预算", 13, Ui.ACCENT_DARK, Typeface.NORMAL);
+        prefillHint.setVisibility(prefill ? View.VISIBLE : View.GONE);
+        form.addView(prefillHint);
 
         categorySpinner = new Spinner(this);
-        ArrayAdapter<String> adapter = new ArrayAdapter<>(this, android.R.layout.simple_spinner_item, budgetCategories());
+        List<String> options = budgetCategories();
+        // 历史账单的分类可能已经不在当前目录中，只在此表单中保留它。
+        if (category != null && !category.isEmpty() && !options.contains(category)) options.add(category);
+        ArrayAdapter<String> adapter = new ArrayAdapter<>(this, android.R.layout.simple_spinner_item, options);
         adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
         categorySpinner.setAdapter(adapter);
+        categorySpinner.setSelection(Math.max(0, options.indexOf(category)));
         categorySpinner.setBackground(Ui.strokeBg(this, Ui.PAPER_LIGHT, 12, Ui.BORDER));
         categorySpinner.setPadding(Ui.dp(this, 10), Ui.dp(this, 6), Ui.dp(this, 10), Ui.dp(this, 6));
         form.addView(label("预算范围"));
@@ -132,6 +170,8 @@ public class BudgetActivity extends Activity {
         amountInput = new EditText(this);
         amountInput.setHint("输入月度预算金额，例如 1500");
         amountInput.setInputType(InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_DECIMAL);
+        amountInput.setText(amount);
+        amountInput.setSelection(amountInput.length());
         amountInput.setTextColor(Ui.INK);
         amountInput.setHintTextColor(Ui.MUTED);
         amountInput.setBackground(Ui.strokeBg(this, Ui.PAPER_LIGHT, 12, Ui.BORDER));
@@ -148,13 +188,12 @@ public class BudgetActivity extends Activity {
         save.setBackground(Ui.bg(this, Ui.ACCENT, 12));
         save.setOnClickListener(v -> saveBudget());
         form.addView(save, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 46)));
-        root.addView(form);
+        return form;
+    }
 
-        // 预算明细卡片（自动沿用跨月有效月度预算，支持一键删除）
-        LinearLayout list = Ui.card(this);
+    private void renderBudgets(long now, TransactionStore.BudgetProgress total) {
         list.addView(Ui.text(this, "本月预算明细（跨月自动延续）", 16, Ui.INK, Typeface.BOLD));
         list.addView(Ui.spacer(this, 8));
-        long now = System.currentTimeMillis();
         List<Budget> activeBudgets = store.activeMonthlyBudgets(now);
         if (activeBudgets.isEmpty()) {
             TextView empty = Ui.text(this, "还没有设置预算，推荐先设置一个「总预算」", 13, Ui.MUTED, Typeface.NORMAL);
@@ -164,19 +203,27 @@ public class BudgetActivity extends Activity {
         } else {
             for (int i = 0; i < activeBudgets.size(); i++) {
                 if (i > 0) list.addView(Ui.line(this));
-                list.addView(budgetRow(activeBudgets.get(i), now));
+                Budget budget = activeBudgets.get(i);
+                list.addView(budgetRow(budget, TOTAL.equals(budget.category)
+                        ? total : store.currentMonthBudgetProgress(budget.category, now)));
             }
         }
-        root.addView(list);
     }
 
     private LinearLayout metric(String label, String value, int color) {
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
         box.setGravity(Gravity.CENTER);
-        box.addView(Ui.text(this, label, 12, Ui.MUTED, Typeface.NORMAL));
+        TextView caption = Ui.text(this, label, 12, Ui.MUTED, Typeface.NORMAL);
+        caption.setGravity(Gravity.CENTER);
+        box.addView(caption);
         box.addView(Ui.spacer(this, 4));
-        box.addView(Ui.text(this, value, 16, color, Typeface.BOLD));
+        TextView number = Ui.text(this, value, 16, color, Typeface.BOLD);
+        number.setGravity(Gravity.CENTER);
+        number.setPadding(Ui.dp(this, 2), 0, Ui.dp(this, 2), 0);
+        number.setMaxLines(1);
+        number.setAutoSizeTextTypeUniformWithConfiguration(9, 16, 1, TypedValue.COMPLEX_UNIT_SP);
+        box.addView(number);
         box.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
         return box;
     }
@@ -190,11 +237,8 @@ public class BudgetActivity extends Activity {
         return label;
     }
 
-    private LinearLayout budgetRow(final Budget budget, long now) {
-        TransactionStore.BudgetProgress bp = store.currentMonthBudgetProgress(budget.category, now);
+    private LinearLayout budgetRow(final Budget budget, TransactionStore.BudgetProgress bp) {
         long spent = bp.spentCents;
-        int percent = Math.min(100, Math.max(0, bp.percent));
-        int warnThreshold = bp.alertThreshold > 0 ? bp.alertThreshold : 80;
         boolean over = bp.overBudget;
 
         LinearLayout box = new LinearLayout(this);
@@ -207,7 +251,6 @@ public class BudgetActivity extends Activity {
         TextView amount = Ui.text(this,
                 PaymentParser.formatMoney(spent) + " / " + PaymentParser.formatMoney(budget.amountCents) + " (" + bp.percent + "%)",
                 13, over ? Ui.WARNING : Ui.INK_SUB, Typeface.BOLD);
-        row.addView(amount);
 
         TextView delBtn = Ui.text(this, "删除", 12, Ui.WARNING, Typeface.BOLD);
         delBtn.setPadding(Ui.dp(this, 10), Ui.dp(this, 4), 0, Ui.dp(this, 4));
@@ -223,23 +266,31 @@ public class BudgetActivity extends Activity {
                 .show());
         row.addView(delBtn);
         box.addView(row);
+        box.addView(amount);
         box.addView(Ui.spacer(this, 6));
+        box.addView(progressBar(bp, 6));
+        return box;
+    }
 
+    private LinearLayout progressBar(TransactionStore.BudgetProgress bp, int height) {
         LinearLayout bar = new LinearLayout(this);
         bar.setOrientation(LinearLayout.HORIZONTAL);
         bar.setBackground(Ui.bg(this, Ui.PROGRESS_TRACK, 999));
-        int fill = Math.max(2, percent);
-        View filled = new View(this);
-        filled.setBackground(Ui.bg(this, over ? Ui.WARNING : (bp.percent >= warnThreshold ? Ui.PENDING_AMBER : Ui.ACCENT), 999));
-        bar.addView(filled, new LinearLayout.LayoutParams(0, Ui.dp(this, 6), fill));
-        bar.addView(new View(this), new LinearLayout.LayoutParams(0, Ui.dp(this, 6), 100 - fill));
-        box.addView(bar);
-        return box;
+        bar.setLayoutParams(new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, height)));
+        bar.setWeightSum(100);
+        if (bp.percent > 0) {
+            View filled = new View(this);
+            int color = bp.overBudget ? Ui.WARNING : bp.percent >= bp.alertThreshold ? Ui.PENDING_AMBER : Ui.ACCENT;
+            filled.setBackground(Ui.bg(this, color, 999));
+            bar.addView(filled, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT,
+                    Math.min(100, bp.percent)));
+        }
+        return bar;
     }
 
     private List<String> budgetCategories() {
         ArrayList<String> values = new ArrayList<>();
-        values.add("总预算");
+        values.add(TOTAL);
         values.addAll(store.categoryNames("expense"));
         return values;
     }
@@ -255,6 +306,9 @@ public class BudgetActivity extends Activity {
             return;
         }
         store.saveMonthlyBudget(String.valueOf(categorySpinner.getSelectedItem()), cents);
+        prefillHint.setVisibility(View.GONE);
+        amountInput.getText().clear();
+        categorySpinner.setSelection(0);
         Toast.makeText(this, "已保存预算", Toast.LENGTH_SHORT).show();
         render();
     }
