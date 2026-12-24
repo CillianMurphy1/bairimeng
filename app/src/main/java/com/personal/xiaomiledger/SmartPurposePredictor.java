@@ -24,22 +24,10 @@ final class SmartPurposePredictor {
             this.reason = reason;
             this.score = score;
         }
+        String displayLabel() {
+            return "退款".equals(tag) ? category : tag;
+        }
     }
-
-    private static final String[][] EXPENSE = {
-            {"早餐", "三餐", "🥣"}, {"午餐", "三餐", "🍱"}, {"晚餐", "三餐", "🍚"},
-            {"夜宵", "三餐", "🍜"}, {"零食", "零食", "🍪"}, {"饮品", "零食", "🥤"},
-            {"洗衣服", "日用品", "🧺"}, {"洗澡", "日用品", "🚿"}, {"交通", "交通", "🚌"},
-            {"日用品", "日用品", "🧻"}, {"外卖", "三餐", "🛵"}, {"购物", "日用品", "🛍"},
-            {"话费网费", "话费网费", "📱"}, {"水电煤", "水电煤", "💡"}, {"学习", "学习", "📚"},
-            {"运动", "运动", "🏃"}, {"医疗", "医疗", "💊"}, {"娱乐", "娱乐", "🎮"},
-            {"其它", "其它", "📝"}
-    };
-    private static final String[][] INCOME = {
-            {"工资", "工资", "💰"}, {"生活费", "生活费", "🏠"}, {"收红包", "收红包", "🧧"},
-            {"退款", "退款", "↩"}, {"外快", "外快", "✨"}, {"股票基金", "股票基金", "📈"},
-            {"其它", "其它", "📝"}
-    };
 
     private SmartPurposePredictor() {}
 
@@ -48,21 +36,48 @@ final class SmartPurposePredictor {
     }
 
     static List<PurposeSuggestion> predict(Context context, TransactionStore store, Transaction tx) {
-        Map<String, PurposeSuggestion> candidates = new LinkedHashMap<>();
         if (tx == null) return new ArrayList<>();
-        boolean income = "income".equals(tx.type) || "refund".equals(tx.type);
-        for (String[] item : income ? INCOME : EXPENSE) {
-            candidates.put(item[0], new PurposeSuggestion(item[0], item[1], item[2], "常用用途", 5));
+        PurposeCatalog catalog = store == null ? new PurposeCatalog(tx.type, java.util.Collections.emptyList())
+                : store.catalog(tx.type);
+        return predict(context, store, tx, catalog);
+    }
+
+    static List<PurposeSuggestion> quickChoices(List<PurposeSuggestion> all, PurposeCatalog catalog, int limit) {
+        if (limit <= 0) return new ArrayList<>();
+        List<PurposeSuggestion> result = new ArrayList<>(all.subList(0, Math.min(limit, all.size())));
+        if (catalog.custom.isEmpty() || result.size() < limit) return result;
+        // Keep the newest saved option reachable even on unrelated bank alerts.
+        Purpose last = catalog.custom.get(catalog.custom.size() - 1);
+        for (PurposeSuggestion item : all) {
+            if (!last.category.equals(item.category) || !last.tag.equals(item.tag)) continue;
+            if (!result.contains(item)) result.set(limit - 1, item);
+            break;
         }
-        // 0. 用户自定义规则最优先展示
-        if (context != null) {
-            SmartRuleStore.CustomRule rule = SmartRuleStore.matchRule(context, tx.rawText, tx.merchant, tx.sourceApp, tx.type);
-            if (rule != null) {
-                String tag = rule.purposeTag.isEmpty() ? rule.category : rule.purposeTag;
-                PurposeSuggestion existing = candidates.get(tag);
-                String emoji = existing != null ? existing.emoji : Ui.categoryEmoji(rule.category);
-                candidates.put(tag, new PurposeSuggestion(tag, rule.category, emoji, "自定义规则", 600));
-            }
+        return result;
+    }
+
+    static List<PurposeSuggestion> predict(Context context, TransactionStore store, Transaction tx, PurposeCatalog catalog) {
+        SmartRuleStore.CustomRule rule = SmartRuleStore.matchRule(context, tx.rawText, tx.merchant, tx.sourceApp, tx.type);
+        return rank(catalog, tx, rule, merchantHabits(store, tx.type, tx.merchant, tx.sourceApp));
+    }
+
+    static List<PurposeSuggestion> rank(PurposeCatalog catalog, Transaction tx, SmartRuleStore.CustomRule rule,
+                                         List<TransactionStore.SmartHabit> habits) {
+        Map<Purpose, PurposeSuggestion> candidates = new LinkedHashMap<>();
+        boolean income = "income".equals(tx.type);
+        boolean refund = "refund".equals(tx.type);
+        for (Purpose item : catalog.options) {
+            candidates.put(item, suggestion(item, refund ? "冲减支出" : "常用用途", 5));
+        }
+        if (refund) {
+            Purpose offset = new Purpose(Purpose.clean(tx.category).isEmpty() ? "退款" : tx.category, "退款");
+            candidates.put(offset, suggestion(offset, "当前冲减分类", 500));
+            return sorted(candidates);
+        }
+        for (Purpose item : catalog.custom) candidates.put(item, suggestion(item, "自定义", 20));
+        if (rule != null) {
+            Purpose item = new Purpose(rule.category, rule.purposeTag);
+            candidates.put(item, suggestion(item, "自定义规则", 900));
         }
 
         Calendar calendar = Calendar.getInstance();
@@ -87,7 +102,6 @@ final class SmartPurposePredictor {
             keyword(candidates, text, "工资", "工资", "薪资", "薪水", "代发", "奖金");
             keyword(candidates, text, "生活费", "生活费", "收到转账", "转账已收款");
             keyword(candidates, text, "收红包", "红包");
-            keyword(candidates, text, "退款", "退款", "退回", "退货");
             keyword(candidates, text, "股票基金", "基金", "股票", "理财", "收益", "分红", "利息");
             keyword(candidates, text, "外快", "兼职", "稿费", "外快", "报酬", "劳务");
         } else {
@@ -114,36 +128,47 @@ final class SmartPurposePredictor {
             }
         }
 
-        String key = TransactionStore.normalizeMerchantKey(tx.merchant, tx.sourceApp);
+        Purpose current = Purpose.of(tx);
+        if (!"其它".equals(current.category) && catalog.categories.contains(current.category)) {
+            candidates.putIfAbsent(current, suggestion(current, "当前用途", 5));
+            boostOne(candidates, current, 45, "当前分类");
+        }
         int slot = TransactionStore.computeTimeSlot(calendar.getTimeInMillis());
         int bucket = TransactionStore.computeAmountBucket(tx.amountCents);
-        Map<String, Integer> habitScores = new LinkedHashMap<>();
-        if (store != null) {
-            for (TransactionStore.SmartHabit habit : store.querySmartHabits(key, slot, bucket)) {
-                if (habit.hitCount <= 0 || safe(habit.purposeTag).isEmpty() || safe(habit.category).isEmpty()) continue;
-                if (!isCompatibleHabitType(habit, income)) continue;
-                boolean exactMerchant = hasExplicitMerchant(tx.merchant, tx.sourceApp) && key.equals(habit.merchantKey);
-                boolean generic = safe(habit.merchantKey).isEmpty();
-                if (!exactMerchant && !generic) continue;
-                if (!exactMerchant && (habit.timeSlot != slot || habit.amountBucket != bucket)) continue;
-                if (!candidates.containsKey(habit.purposeTag)) {
-                    if (!exactMerchant) continue;
-                    candidates.put(habit.purposeTag, new PurposeSuggestion(
-                            habit.purposeTag, habit.category, Ui.categoryEmoji(habit.category), "已学习的历史习惯", 10));
-                }
-                int score = (exactMerchant ? 180 : 35)
-                        + (habit.timeSlot == slot ? 35 : 0) + (habit.amountBucket == bucket ? 35 : 0)
-                        + Math.min(10, habit.hitCount) * (exactMerchant ? 22 : 5);
-                Integer previous = habitScores.get(habit.purposeTag);
-                if (previous == null || previous < score) habitScores.put(habit.purposeTag, score);
-            }
+        Map<Purpose, Integer> scores = new LinkedHashMap<>();
+        for (TransactionStore.SmartHabit habit : habits) {
+            if (!tx.type.equals(habit.type) || habit.hitCount <= 0 || !catalog.categories.contains(habit.category)) continue;
+            Purpose item = new Purpose(habit.category, habit.purposeTag);
+            int score = 180 + (habit.timeSlot == slot ? 35 : 0) + (habit.amountBucket == bucket ? 35 : 0)
+                    + Math.min(10, habit.hitCount) * 22;
+            scores.put(item, Math.max(scores.getOrDefault(item, 0), score));
         }
-        for (Map.Entry<String, Integer> entry : habitScores.entrySet()) {
-            boost(candidates, entry.getValue(), "已学习的历史习惯", entry.getKey());
+        for (Map.Entry<Purpose, Integer> entry : scores.entrySet()) {
+            Purpose item = entry.getKey();
+            candidates.putIfAbsent(item, suggestion(item, "常用用途", 5));
+            boostOne(candidates, item, entry.getValue(), "商户习惯");
         }
+        return sorted(candidates);
+    }
+
+    private static List<PurposeSuggestion> sorted(Map<Purpose, PurposeSuggestion> candidates) {
         List<PurposeSuggestion> result = new ArrayList<>(candidates.values());
         result.sort((a, b) -> Integer.compare(b.score, a.score));
-        return new ArrayList<>(result.subList(0, Math.min(income ? 6 : 12, result.size())));
+        return result;
+    }
+
+    private static PurposeSuggestion suggestion(Purpose item, String reason, int score) {
+        String emoji = Ui.categoryEmoji(item.tag);
+        if ("🏷️".equals(emoji)) emoji = Ui.categoryEmoji(item.category);
+        return new PurposeSuggestion(item.tag, item.category, emoji, reason, score);
+    }
+
+    private static List<TransactionStore.SmartHabit> merchantHabits(TransactionStore store, String type,
+                                                                    String merchant, String sourceApp) {
+        if (store == null || !hasExplicitMerchant(merchant, sourceApp)
+                || !("expense".equals(type) || "income".equals(type))) return java.util.Collections.emptyList();
+        String key = TransactionStore.normalizeMerchantKey(merchant, sourceApp);
+        return key.isEmpty() ? java.util.Collections.emptyList() : store.queryMerchantHabits(type, key);
     }
 
     static boolean needsUserConfirmation(TransactionStore store, ParsedPayment payment, String inferredCategory) {
@@ -168,20 +193,14 @@ final class SmartPurposePredictor {
         if (payment == null) return null;
         String raw = safe(payment.rawText);
 
-        // 0. 自定义规则（即使银行卡扣款，只要命中用户规则即可免确认）
-        if (context != null) {
-            SmartRuleStore.CustomRule rule = SmartRuleStore.matchRule(
-                    context, raw, payment.merchant, payment.sourceApp, payment.type);
-            if (rule != null && rule.autoConfirm) {
-                String tag = rule.purposeTag.isEmpty() ? rule.category : rule.purposeTag;
-                return new PurposeSuggestion(tag, rule.category, Ui.categoryEmoji(rule.category), "自定义规则", 600);
-            }
-        }
-
-        // 1. 明确退款自动归入退款（由 AutoSaveManager 进一步关联原消费分类）
         if ("refund".equals(payment.type)) {
-            return new PurposeSuggestion("退款", "退款", "↩", "明确退款", 500);
+            String offset = safe(inferredCategory).isEmpty() ? "退款" : inferredCategory;
+            return suggestion(new Purpose(offset, "退款"), "明确退款", 500);
         }
+        SmartRuleStore.CustomRule rule = SmartRuleStore.matchRule(
+                context, raw, payment.merchant, payment.sourceApp, payment.type);
+        // Preview-only rules must block automatic confirmation even for known merchants.
+        if (rule != null) return automaticRule(rule);
 
         // 2. 已学习的商户习惯（支持银行卡已融合出商户的场景！）
         PurposeSuggestion learned = learnedSuggestion(store, payment);
@@ -194,28 +213,28 @@ final class SmartPurposePredictor {
             String combined = (safe(payment.merchant) + " " + raw + " " + safe(payment.sourceApp)).toLowerCase(Locale.CHINA);
             if (containsAny(combined, "地铁", "公交", "长安通", "互联互通卡", "共享单车", "哈啰", "青桔",
                     "滴滴出行", "滴滴", "高德打车", "t3出行", "曹操出行", "花小猪", "12306", "停车费", "高速etc")) {
-                return new PurposeSuggestion("交通", "交通", "🚌", "出行场景", 420);
+                return suggestion(PurposeCatalog.builtIn("交通"), "出行场景", 420);
             }
             if (containsAny(combined, "瑞幸", "星巴克", "蜜雪冰城", "霸王茶姬", "喜茶", "茶百道", "古茗",
                     "库迪", "奈雪", "沪上阿姨", "一点点", "茶颜悦色", "书亦烧仙草")) {
-                return new PurposeSuggestion("饮品", "零食", "🥤", "饮品品牌", 400);
+                return suggestion(PurposeCatalog.builtIn("饮品"), "饮品品牌", 400);
             }
             if (containsAny(combined, "u净", "企鹅洗衣", "海尔洗衣", "洗烘", "洗衣机")) {
-                return new PurposeSuggestion("洗衣服", "日用品", "🧺", "洗衣场景", 400);
+                return suggestion(PurposeCatalog.builtIn("洗衣服"), "洗衣场景", 400);
             }
             if (containsAny(combined, "水控", "澡堂", "校园热水", "淋浴")) {
-                return new PurposeSuggestion("洗澡", "日用品", "🚿", "洗浴场景", 400);
+                return suggestion(PurposeCatalog.builtIn("洗澡"), "洗浴场景", 400);
             }
             if (containsAny(combined, "美团外卖", "饿了么", "京东外卖", "麦当劳", "肯德基", "汉堡王", "塔斯汀",
                     "必胜客", "海底捞", "老乡鸡", "萨莉亚", "米村拌饭", "食堂")) {
                 String mealTag = mealTagForTime(payment.occurredAt, containsAny(combined, "外卖", "饿了么"));
-                return new PurposeSuggestion(mealTag, "三餐", Ui.categoryEmoji(mealTag), "餐饮时段", 390);
+                return suggestion(PurposeCatalog.builtIn(mealTag), "餐饮时段", 390);
             }
             if (containsAny(combined, "中国移动话费", "中国联通话费", "中国电信话费", "话费充值", "充话费", "手机充值", "宽带缴费")) {
-                return new PurposeSuggestion("话费网费", "话费网费", "📱", "通讯缴费", 390);
+                return suggestion(PurposeCatalog.builtIn("话费网费"), "通讯缴费", 390);
             }
             if (containsAny(combined, "国家电网", "南方电网", "电费充值", "缴电费", "缴水费", "燃气费")) {
-                return new PurposeSuggestion("水电煤", "水电煤", "💡", "水电缴费", 390);
+                return suggestion(PurposeCatalog.builtIn("水电煤"), "水电缴费", 390);
             }
         }
 
@@ -223,15 +242,19 @@ final class SmartPurposePredictor {
         if ("income".equals(payment.type)) {
             String combined = (safe(payment.merchant) + " " + raw).toLowerCase(Locale.CHINA);
             if (containsAny(combined, "代发工资", "工资入账", "薪资入账", "发工资")) {
-                return new PurposeSuggestion("工资", "工资", "💰", "工资入账", 400);
+                return suggestion(PurposeCatalog.builtIn("工资"), "工资入账", 400);
             }
             if (containsAny(combined, "红包已到账", "微信红包已到账", "收到红包")) {
-                return new PurposeSuggestion("收红包", "收红包", "🧧", "收红包", 380);
+                return suggestion(PurposeCatalog.builtIn("收红包"), "收红包", 380);
             }
         }
 
         // 盲银行扣款或未知商户保持待确认，交由用户点选一次后即可学习
         return null;
+    }
+
+    static PurposeSuggestion automaticRule(SmartRuleStore.CustomRule rule) {
+        return rule.autoConfirm ? suggestion(new Purpose(rule.category, rule.purposeTag), "自定义规则", 900) : null;
     }
 
     static String mealTagForTime(long occurredAt, boolean delivery) {
@@ -246,76 +269,40 @@ final class SmartPurposePredictor {
     }
 
     static PurposeSuggestion learnedSuggestion(TransactionStore store, ParsedPayment payment) {
-        if (store == null || payment == null || !hasExplicitMerchant(payment.merchant, payment.sourceApp)) return null;
-        String key = TransactionStore.normalizeMerchantKey(payment.merchant, payment.sourceApp);
-        if (key.isEmpty()) return null;
+        if (payment == null) return null;
+        List<TransactionStore.SmartHabit> merchantHabits =
+                merchantHabits(store, payment.type, payment.merchant, payment.sourceApp);
+        if (merchantHabits.isEmpty()) return null;
         long when = payment.occurredAt > 0 ? payment.occurredAt : System.currentTimeMillis();
         int slot = TransactionStore.computeTimeSlot(when);
         int bucket = TransactionStore.computeAmountBucket(payment.amountCents);
-        boolean income = "income".equals(payment.type) || "refund".equals(payment.type);
 
-        // 1. 精确 (merchantKey, timeSlot, amountBucket)：命中 >= 2 且一致率 >= 75%
-        List<TransactionStore.SmartHabit> merchantHabits = store.queryMerchantHabits(key);
         TransactionStore.SmartHabit bestExact = null;
         long totalExact = 0;
         for (TransactionStore.SmartHabit habit : merchantHabits) {
-            if (!isCompatibleHabitType(habit, income)) continue;
             if (habit.timeSlot == slot && habit.amountBucket == bucket) {
                 totalExact += Math.max(0, habit.hitCount);
                 if (bestExact == null || habit.hitCount > bestExact.hitCount) bestExact = habit;
             }
         }
         if (bestExact != null && bestExact.hitCount >= 2 && bestExact.hitCount >= totalExact * 0.75) {
-            return suggestionFromHabit(bestExact, "已学习习惯");
+            return suggestion(new Purpose(bestExact.category, bestExact.purposeTag), "已学习习惯", 450);
         }
 
         // 2. 跨时段/跨金额商户级聚合：同一商户累计 >= 2 次且主标签一致率 >= 80%
-        Map<String, Long> tagHits = new LinkedHashMap<>();
-        Map<String, TransactionStore.SmartHabit> sampleByKey = new LinkedHashMap<>();
+        Map<Purpose, Long> tagHits = new LinkedHashMap<>();
         long totalMerchant = 0;
         for (TransactionStore.SmartHabit habit : merchantHabits) {
-            if (!isCompatibleHabitType(habit, income) || habit.hitCount <= 0) continue;
-            String pair = habit.category + "|" + habit.purposeTag;
-            long prev = tagHits.containsKey(pair) ? tagHits.get(pair) : 0L;
-            tagHits.put(pair, prev + habit.hitCount);
-            if (!sampleByKey.containsKey(pair)) sampleByKey.put(pair, habit);
+            Purpose pair = new Purpose(habit.category, habit.purposeTag);
+            tagHits.put(pair, tagHits.getOrDefault(pair, 0L) + habit.hitCount);
             totalMerchant += habit.hitCount;
         }
-        String bestPair = null;
-        long bestHits = 0;
-        for (Map.Entry<String, Long> entry : tagHits.entrySet()) {
-            if (entry.getValue() > bestHits) {
-                bestHits = entry.getValue();
-                bestPair = entry.getKey();
+        for (Map.Entry<Purpose, Long> entry : tagHits.entrySet()) {
+            if (totalMerchant >= 2 && entry.getValue() >= totalMerchant * 0.80) {
+                return suggestion(entry.getKey(), "商户习惯", 450);
             }
         }
-        if (bestPair != null && totalMerchant >= 2 && bestHits >= totalMerchant * 0.80) {
-            return suggestionFromHabit(sampleByKey.get(bestPair), "商户习惯");
-        }
         return null;
-    }
-
-    private static boolean isCompatibleHabitType(TransactionStore.SmartHabit habit, boolean income) {
-        if (habit == null || safe(habit.category).isEmpty() || safe(habit.purposeTag).isEmpty()) return false;
-        boolean incomeHabit = isIncomeCategoryOrTag(habit.category, habit.purposeTag);
-        return income ? (incomeHabit || "其它".equals(habit.category)) : !incomeHabit;
-    }
-
-    private static boolean isIncomeCategoryOrTag(String category, String tag) {
-        return "工资".equals(category) || "生活费".equals(category) || "收红包".equals(category)
-                || "外快".equals(category) || "股票基金".equals(category)
-                || TransactionStore.GOLD_PROFIT_CATEGORY.equals(category) || "退款".equals(category)
-                || "工资".equals(tag) || "生活费".equals(tag) || "收红包".equals(tag)
-                || "外快".equals(tag) || "退款".equals(tag)
-                || "卖金收益".equals(tag) || "卖金亏损".equals(tag);
-    }
-
-    private static PurposeSuggestion suggestionFromHabit(TransactionStore.SmartHabit habit, String reason) {
-        String tag = habit.purposeTag;
-        String cat = habit.category;
-        String emoji = Ui.categoryEmoji(tag);
-        if ("🏷️".equals(emoji)) emoji = Ui.categoryEmoji(cat);
-        return new PurposeSuggestion(tag, cat, emoji, reason, 450);
     }
 
     static boolean hasExplicitMerchant(String merchant, String source) {
@@ -327,16 +314,18 @@ final class SmartPurposePredictor {
                 && !"微信".equals(value) && !"其它".equals(value) && !"商户".equals(value) && !"快捷支付".equals(value);
     }
 
-    private static void keyword(Map<String, PurposeSuggestion> items, String text, String tag, String... words) {
+    private static void keyword(Map<Purpose, PurposeSuggestion> items, String text, String tag, String... words) {
         if (containsAny(text, words)) boost(items, 130, "商户或原文关键词", tag);
     }
 
-    private static void boost(Map<String, PurposeSuggestion> items, int points, String reason, String... tags) {
-        for (String tag : tags) {
-            PurposeSuggestion old = items.get(tag);
-            if (old != null) items.put(tag, new PurposeSuggestion(tag, old.category, old.emoji,
-                    "常用用途".equals(old.reason) ? reason : old.reason + " · " + reason, old.score + points));
-        }
+    private static void boost(Map<Purpose, PurposeSuggestion> items, int points, String reason, String... tags) {
+        for (String tag : tags) boostOne(items, PurposeCatalog.builtIn(tag), points, reason);
+    }
+
+    private static void boostOne(Map<Purpose, PurposeSuggestion> items, Purpose key, int points, String reason) {
+        PurposeSuggestion old = items.get(key);
+        if (old != null) items.put(key, suggestion(key,
+                "常用用途".equals(old.reason) ? reason : old.reason + " · " + reason, old.score + points));
     }
 
     private static boolean containsAny(String text, String... words) {

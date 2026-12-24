@@ -194,9 +194,7 @@ public class MainActivity extends Activity {
         TextView fab = Ui.text(this, "+", 30, Color.WHITE, Typeface.NORMAL);
         fab.setGravity(Gravity.CENTER);
         fab.setBackground(Ui.gradientBg(this, Ui.ACCENT_LIGHT, Ui.ACCENT, 999));
-        if (Build.VERSION.SDK_INT >= 21) {
-            fab.setElevation(Ui.dp(this, Ui.ELEVATION_FAB));
-        }
+        fab.setElevation(Ui.dp(this, Ui.ELEVATION_FAB));
         fab.setOnClickListener(v -> startActivity(new Intent(this, AddBillActivity.class)));
         FrameLayout.LayoutParams fabLp = new FrameLayout.LayoutParams(
                 Ui.dp(this, 56), Ui.dp(this, 56), Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
@@ -214,9 +212,7 @@ public class MainActivity extends Activity {
         bar.setBackgroundColor(Ui.PANEL);
         int top = Ui.statusBarHeight(this);
         bar.setPadding(Ui.dp(this, 10), top + Ui.dp(this, 6), Ui.dp(this, 12), Ui.dp(this, 8));
-        if (Build.VERSION.SDK_INT >= 21) {
-            bar.setElevation(Ui.dp(this, 1));
-        }
+        bar.setElevation(Ui.dp(this, 1));
 
         TextView menu = Ui.text(this, "☰", 22, Ui.INK, Typeface.NORMAL);
         menu.setGravity(Gravity.CENTER);
@@ -260,7 +256,7 @@ public class MainActivity extends Activity {
         spacer.setLayoutParams(new LinearLayout.LayoutParams(0, 1, 1));
         bottomNavBar.addView(spacer);
 
-        bottomNavBar.addView(navItem("统计", false, v -> startActivity(new Intent(this, StatsActivity.class))));
+        bottomNavBar.addView(navItem("统计", false, v -> openStats()));
         bottomNavBar.addView(navItem("预算", false, v -> startActivity(new Intent(this, BudgetActivity.class))));
     }
 
@@ -328,9 +324,7 @@ public class MainActivity extends Activity {
         hero.setOrientation(LinearLayout.VERTICAL);
         hero.setBackground(Ui.gradientBg(this, Ui.ACCENT, Ui.ACCENT_DARK, 20));
         hero.setPadding(Ui.dp(this, 20), Ui.dp(this, 18), Ui.dp(this, 20), Ui.dp(this, 18));
-        if (Build.VERSION.SDK_INT >= 21) {
-            hero.setElevation(Ui.dp(this, 3));
-        }
+        hero.setElevation(Ui.dp(this, 3));
         LinearLayout.LayoutParams heroLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         heroLp.setMargins(0, 0, 0, Ui.dp(this, 12));
@@ -344,7 +338,7 @@ public class MainActivity extends Activity {
         TextView statsPill = Ui.text(this, "图表统计 ›", 12, Color.WHITE, Typeface.BOLD);
         statsPill.setBackground(Ui.bg(this, Color.argb(46, 255, 255, 255), 999));
         statsPill.setPadding(Ui.dp(this, 10), Ui.dp(this, 4), Ui.dp(this, 10), Ui.dp(this, 4));
-        statsPill.setOnClickListener(v -> startActivity(new Intent(this, StatsActivity.class)));
+        statsPill.setOnClickListener(v -> openStats());
         topRow.addView(statsPill);
         hero.addView(topRow);
         hero.addView(Ui.spacer(this, 8));
@@ -690,7 +684,7 @@ public class MainActivity extends Activity {
         info.setOrientation(LinearLayout.VERTICAL);
 
         LinearLayout titleRow = Ui.row(this);
-        TextView titleTv = Ui.text(this, billTitle(tx), 15, Ui.INK, Typeface.BOLD);
+        TextView titleTv = Ui.text(this, tx.displayTitle(), 15, Ui.INK, Typeface.BOLD);
         titleTv.setSingleLine(true);
         titleRow.addView(titleTv);
 
@@ -761,9 +755,7 @@ public class MainActivity extends Activity {
         hero.setOrientation(LinearLayout.VERTICAL);
         hero.setBackground(Ui.gradientBg(this, Color.rgb(30, 64, 175), Ui.ACCENT, 20));
         hero.setPadding(Ui.dp(this, 20), Ui.dp(this, 18), Ui.dp(this, 20), Ui.dp(this, 18));
-        if (Build.VERSION.SDK_INT >= 21) {
-            hero.setElevation(Ui.dp(this, 3));
-        }
+        hero.setElevation(Ui.dp(this, 3));
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         lp.setMargins(0, 0, 0, Ui.dp(this, 12));
@@ -1194,7 +1186,7 @@ public class MainActivity extends Activity {
 
         drawer.addView(drawerSection("记账视图"));
         drawer.addView(drawerItem("📅", "日历账单", v -> { dialog.dismiss(); startActivity(new Intent(this, CalendarActivity.class)); }));
-        drawer.addView(drawerItem("📊", "图表统计", v -> { dialog.dismiss(); startActivity(new Intent(this, StatsActivity.class)); }));
+        drawer.addView(drawerItem("📊", "图表统计", v -> { dialog.dismiss(); openStats(); }));
         drawer.addView(drawerItem("🔍", "搜索账单", v -> { dialog.dismiss(); startActivity(new Intent(this, SearchActivity.class)); }));
         drawer.addView(Ui.spacer(this, 10));
 
@@ -1321,16 +1313,12 @@ public class MainActivity extends Activity {
         return intent;
     }
 
+    private void openStats() {
+        startActivity(StatsActivity.intentForMonth(this, selectedMonth.getTimeInMillis()));
+    }
+
     private long[] selectedMonthRange() {
-        Calendar cal = (Calendar) selectedMonth.clone();
-        cal.set(Calendar.DAY_OF_MONTH, 1);
-        cal.set(Calendar.HOUR_OF_DAY, 0);
-        cal.set(Calendar.MINUTE, 0);
-        cal.set(Calendar.SECOND, 0);
-        cal.set(Calendar.MILLISECOND, 0);
-        long start = cal.getTimeInMillis();
-        cal.add(Calendar.MONTH, 1);
-        return new long[]{start, cal.getTimeInMillis()};
+        return TransactionStore.monthRange(selectedMonth.getTimeInMillis());
     }
 
     private boolean isCurrentMonth() {
@@ -1341,22 +1329,6 @@ public class MainActivity extends Activity {
 
     private String monthTitle() {
         return new SimpleDateFormat("yyyy年M月", Locale.CHINA).format(selectedMonth.getTime());
-    }
-
-    private String billTitle(Transaction tx) {
-        if ("transfer".equals(tx.type)) {
-            if (tx.confirmTag != null && !tx.confirmTag.isEmpty()) return tx.confirmTag;
-            if (tx.category != null && !tx.category.isEmpty() && !"转账".equals(tx.category)) return tx.category;
-            return "账户转账";
-        }
-        if ("adjustment".equals(tx.type)) return "资产平账";
-        if (tx.confirmTag != null && !tx.confirmTag.isEmpty()) {
-            if (tx.category != null && !tx.category.isEmpty() && !tx.category.equals(tx.confirmTag)) {
-                return tx.confirmTag + " · " + tx.category;
-            }
-            return tx.confirmTag;
-        }
-        return (tx.category == null || tx.category.isEmpty()) ? "其它" : tx.category;
     }
 
     private String billSubTitle(Transaction tx) {

@@ -433,7 +433,7 @@ public class CalendarActivity extends Activity {
 
         LinearLayout info = new LinearLayout(this);
         info.setOrientation(LinearLayout.VERTICAL);
-        TextView cat = Ui.text(this, billTitle(tx), 15, Ui.INK, Typeface.BOLD);
+        TextView cat = Ui.text(this, tx.displayTitle(), 15, Ui.INK, Typeface.BOLD);
         info.addView(cat);
         String sub = billSub(tx);
         if (!sub.isEmpty()) info.addView(Ui.text(this, sub, 13, Ui.MUTED, Typeface.NORMAL));
@@ -461,17 +461,6 @@ public class CalendarActivity extends Activity {
             }
         });
         return row;
-    }
-
-    private String billTitle(Transaction tx) {
-        if ("transfer".equals(tx.type)) {
-            if (tx.confirmTag != null && !tx.confirmTag.isEmpty()) return tx.confirmTag;
-            if (tx.category != null && !tx.category.isEmpty() && !"转账".equals(tx.category)) return tx.category;
-            return "转账";
-        }
-        if ("adjustment".equals(tx.type)) return "平账";
-        if ("refund".equals(tx.type)) return "退款 · " + safe(tx.category);
-        return safe(tx.category);
     }
 
     private String billSub(Transaction tx) {

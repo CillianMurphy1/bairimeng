@@ -181,9 +181,7 @@ final class Ui {
         card.setOrientation(LinearLayout.VERTICAL);
         card.setBackground(strokeBg(context, PANEL, 16, LINE));
         card.setPadding(dp(context, 16), dp(context, 14), dp(context, 16), dp(context, 14));
-        if (Build.VERSION.SDK_INT >= 21) {
-            card.setElevation(dp(context, ELEVATION_CARD));
-        }
+        card.setElevation(dp(context, ELEVATION_CARD));
         LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -214,21 +212,17 @@ final class Ui {
     }
 
     static void ripple(View view) {
-        if (Build.VERSION.SDK_INT >= 21) {
-            view.setBackground(new RippleDrawable(
-                    ColorStateList.valueOf(Color.argb(24, 42, 123, 246)),
-                    view.getBackground(),
-                    null));
-        }
+        view.setBackground(new RippleDrawable(
+                ColorStateList.valueOf(Color.argb(24, 42, 123, 246)),
+                view.getBackground(),
+                null));
     }
 
     static void rippleMasked(View view) {
-        if (Build.VERSION.SDK_INT >= 21) {
-            view.setBackground(new RippleDrawable(
-                    ColorStateList.valueOf(Color.argb(24, 42, 123, 246)),
-                    null,
-                    new ColorDrawable(Color.WHITE)));
-        }
+        view.setBackground(new RippleDrawable(
+                ColorStateList.valueOf(Color.argb(24, 42, 123, 246)),
+                null,
+                new ColorDrawable(Color.WHITE)));
     }
 
     static View line(Context context) {
@@ -243,9 +237,7 @@ final class Ui {
         bar.setBackgroundColor(PANEL);
         int top = statusBarHeight(activity);
         bar.setPadding(dp(activity, 12), top + dp(activity, 6), dp(activity, 12), dp(activity, 10));
-        if (Build.VERSION.SDK_INT >= 21) {
-            bar.setElevation(dp(activity, 1));
-        }
+        bar.setElevation(dp(activity, 1));
 
         TextView back = text(activity, "‹", 28, INK, Typeface.NORMAL);
         back.setGravity(Gravity.CENTER);
@@ -271,21 +263,11 @@ final class Ui {
         } else {
             activity.getWindow().setBackgroundDrawable(new ColorDrawable(PAPER));
         }
-        if (Build.VERSION.SDK_INT >= 21) {
-            activity.getWindow().setStatusBarColor(Color.TRANSPARENT);
-            if (Build.VERSION.SDK_INT >= 26) {
-                activity.getWindow().setNavigationBarColor(PANEL);
-            }
-        }
-        if (Build.VERSION.SDK_INT >= 23) {
-            View decor = activity.getWindow().getDecorView();
-            int flags = decor.getSystemUiVisibility();
-            flags |= View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
-            if (Build.VERSION.SDK_INT >= 26) {
-                flags |= View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
-            }
-            decor.setSystemUiVisibility(flags);
-        }
+        activity.getWindow().setStatusBarColor(Color.TRANSPARENT);
+        activity.getWindow().setNavigationBarColor(PANEL);
+        View decor = activity.getWindow().getDecorView();
+        decor.setSystemUiVisibility(decor.getSystemUiVisibility()
+                | View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR);
     }
 
     // ── 钱迹风分类图标与柔和配色 ──
@@ -298,6 +280,8 @@ final class Ui {
             case "午餐": return "🍱";
             case "晚餐": return "🍲";
             case "夜宵": return "🍢";
+            case "外卖": return "🛵";
+            case "购物": return "🛍";
             case "零食": return "🍿";
             case "饮品": return "🧋";
             case "洗衣服": return "🧺";

@@ -582,8 +582,8 @@ final class AutoSaveManager {
         if (enriched != null && enriched.confirmStatus == Transaction.CONFIRM_PENDING
                 && isAutoSaveEnabled(context)) {
             ParsedPayment mergedPayment = toParsedPayment(enriched, payment.sourcePackage);
-            String mergedCat = ClassificationRules.inferCategory(
-                    enriched.rawText, enriched.sourceApp, enriched.merchant, enriched.type);
+            String mergedCat = "refund".equals(enriched.type) ? enriched.category
+                    : ClassificationRules.inferCategory(enriched.rawText, enriched.sourceApp, enriched.merchant, enriched.type);
             SmartPurposePredictor.PurposeSuggestion high = SmartPurposePredictor.highConfidenceSuggestion(
                     context, store, mergedPayment, mergedCat);
             if (high != null && store.confirmTransaction(enriched.id, high.category, high.tag, null, false)) {

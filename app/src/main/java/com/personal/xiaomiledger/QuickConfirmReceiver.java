@@ -57,7 +57,7 @@ public final class QuickConfirmReceiver extends BroadcastReceiver {
                 PaymentAccessibilityService.dismissSmartConfirm(id);
                 return false;
             }
-            if (!store.confirmTransaction(id, category, tag, null, true)) return false;
+            if (!store.confirmPurpose(tx, new Purpose(category, tag), null, false)) return false;
             NotificationHelper.cancelSmartConfirm(context, tx);
             if ("expense".equals(tx.type)) {
                 Transaction updated = store.transactionById(id);

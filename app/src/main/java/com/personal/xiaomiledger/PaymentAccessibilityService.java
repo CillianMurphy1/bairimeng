@@ -42,7 +42,8 @@ public class PaymentAccessibilityService extends AccessibilityService {
             "(?:退款时间|退还时间|到账时间|退回时间)[:：\\s]*(\\d{4}[-年/]\\d{1,2}[-月/]\\d{1,2}[^\\n]{0,12})");
     private static final long UNIONPAY_FRESH_DETAIL_WINDOW_MS = 90_000L;
     private static final long REFUND_DETAIL_WINDOW_MS = 48L * 3600L * 1000L;
-    private static volatile PaymentAccessibilityService activeService;
+    private static volatile java.lang.ref.WeakReference<PaymentAccessibilityService> activeService =
+            new java.lang.ref.WeakReference<>(null);
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final RedPacketTracker redPacketTracker = new RedPacketTracker();
     private final FriendTransferTracker friendTransferTracker = new FriendTransferTracker();
@@ -197,25 +198,25 @@ public class PaymentAccessibilityService extends AccessibilityService {
     protected void onServiceConnected() {
         super.onServiceConnected();
         windowManager = (WindowManager) getSystemService(WINDOW_SERVICE);
-        activeService = this;
+        activeService = new java.lang.ref.WeakReference<>(this);
     }
 
     static boolean tryShowSmartConfirm(long transactionId) {
-        PaymentAccessibilityService service = activeService;
+        PaymentAccessibilityService service = activeService.get();
         if (service == null || transactionId <= 0) return false;
         service.mainHandler.post(() -> service.showSmartOverlay(transactionId));
         return true;
     }
 
     static void dismissSmartConfirm(long transactionId) {
-        PaymentAccessibilityService service = activeService;
+        PaymentAccessibilityService service = activeService.get();
         if (service != null) service.mainHandler.post(() -> {
             if (service.overlayTransactionId == transactionId) service.removeOverlayNow();
         });
     }
 
     private void showSmartOverlay(long transactionId) {
-        if (activeService != this) return;
+        if (activeService.get() != this) return;
         try (TransactionStore store = new TransactionStore(this)) {
             Transaction tx = store.transactionById(transactionId);
             if (tx == null || tx.confirmStatus != Transaction.CONFIRM_PENDING) return;
@@ -272,12 +273,12 @@ public class PaymentAccessibilityService extends AccessibilityService {
             row.setPadding(0, dp(8), 0, 0);
             for (int i = start; i < Math.min(start + 3, count); i++) {
                 SmartPurposePredictor.PurposeSuggestion item = suggestions.get(i);
-                Button chip = button(item.emoji + " " + item.tag);
+                Button chip = button(item.emoji + " " + item.displayLabel());
                 chip.setTextSize(14);
                 chip.setOnClickListener(v -> {
                     if (QuickConfirmReceiver.confirm(this, tx.id, item.category, item.tag)) {
                         removeOverlayNow();
-                        Toast.makeText(this, "已确认 · " + item.tag, Toast.LENGTH_SHORT).show();
+                        Toast.makeText(this, "已确认 · " + item.displayLabel(), Toast.LENGTH_SHORT).show();
                     } else {
                         Toast.makeText(this, "请通过通知查看账单状态", Toast.LENGTH_SHORT).show();
                     }
@@ -343,16 +344,21 @@ public class PaymentAccessibilityService extends AccessibilityService {
     @Override
     public void onInterrupt() { mainHandler.post(this::removeOverlayNow); }
 
+    private void detachIfActive() {
+        java.lang.ref.WeakReference<PaymentAccessibilityService> current = activeService;
+        if (current.get() == this) current.clear();
+    }
+
     @Override
     public boolean onUnbind(Intent intent) {
-        if (activeService == this) activeService = null;
+        detachIfActive();
         mainHandler.post(this::removeOverlayNow);
         return super.onUnbind(intent);
     }
 
     @Override
     public void onDestroy() {
-        if (activeService == this) activeService = null;
+        detachIfActive();
         mainHandler.removeCallbacksAndMessages(null);
         removeOverlayNow();
         super.onDestroy();

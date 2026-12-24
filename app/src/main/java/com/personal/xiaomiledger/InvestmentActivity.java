@@ -4,7 +4,6 @@ import android.app.Activity;
 import android.app.AlertDialog;
 import android.graphics.Color;
 import android.graphics.Typeface;
-import android.os.Build;
 import android.os.Bundle;
 import android.text.InputType;
 import android.view.Gravity;
@@ -119,9 +118,7 @@ public class InvestmentActivity extends Activity {
         hero.setOrientation(LinearLayout.VERTICAL);
         hero.setBackground(Ui.gradientBg(this, Color.rgb(37, 99, 235), Color.rgb(29, 78, 216), 20));
         hero.setPadding(Ui.dp(this, 20), Ui.dp(this, 18), Ui.dp(this, 20), Ui.dp(this, 18));
-        if (Build.VERSION.SDK_INT >= 21) {
-            hero.setElevation(Ui.dp(this, 3));
-        }
+        hero.setElevation(Ui.dp(this, 3));
         LinearLayout.LayoutParams heroLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         heroLp.setMargins(0, 0, 0, Ui.dp(this, 12));

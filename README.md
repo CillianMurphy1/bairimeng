@@ -1,13 +1,20 @@
 # 白日夢记账 App
 
-小米 14 / 澎湃系统上的本地私用记账 App。数据只保存在手机本地，不做云端同步。
+小米 14 / 澎湃系统上的本地私用记账 App。个人账本存储在手机本地，基金、余额宝和黄金行情支持联网刷新。
 
 ## 当前版本
 
-- 版本标记：`v0.3.12`
+- 当前版本 `v0.5.21`
 - 安装包名：`com.personal.xiaomiledger.v2`
 - 手机显示名：`白日夢新版`
-- 旧版包名：`com.personal.xiaomiledger`，因 debug 签名不一致，当前保留旧版并并存安装新版。
+- 旧版包名：`com.personal.xiaomiledger`，因 debug 签名不一致，旧版和新版可以并存安装。
+
+## 分类和用途
+
+- 在「图表统计」点击圆环色块或分类行，查看所选月份的支出和退款明细。点击单笔可确认用途或修改账单，返回时自动更新。退款按发生月份冲减相应分类，净额为零和净退款的分类保留在列表里。
+- 在待确认页点「＋ 自定义」，输入名称后点「保存并确认」。默认创建独立分类，也可选择已有大类。例如把 AI 归入学习后，预算按学习统计，明细显示 AI。备注单独填写。
+- 「全部分类」可查看快捷推荐之外的选项。选择有细用途的分类后，手动记账和修改账单都可继续选细用途。
+- 升级至数据库版本 14 时，应用会保留旧商户习惯的命中次数。无法判断收支方向的旧习惯保留供查看，不参与自动确认。旧版应用不支持直接打开新版数据库。
 
 ## 已实现
 
@@ -48,7 +55,7 @@
 在 PowerShell 里进入项目目录：
 
 ```powershell
-cd /d D:\xiaomi_app
+Set-Location -LiteralPath D:\xiaomi_app
 ```
 
 设置本地 Android 构建环境：
@@ -81,6 +88,15 @@ $env:Path='D:\xiaomi_app\.tools\jdk17\bin;D:\xiaomi_app\.tools\android-sdk\platf
 
 这条安装命令只覆盖当前包名对应的 App，不会卸载，不会清空数据。不要随意修改 `app/build.gradle` 里的 `applicationId`，否则手机会把它当成另一个新 App。
 
+## 回归测试
+
+设置好以上 Android 构建环境后，在 PowerShell 中运行以下命令。第二条命令额外运行 Robolectric 的 Android 15 界面和 SQLite 测试，首次使用需要下载测试依赖。所有测试都使用模拟数据。
+
+```powershell
+.\gradlew.bat :app:testDebugUnitTest
+.\gradlew.bat -PscreenTests '-Pandroid.useAndroidX=true' :app:testDebugUnitTest
+```
+
 ## 关键代码位置
 
 - 自动解析通知：`app/src/main/java/com/personal/xiaomiledger/PaymentParser.java`
@@ -90,6 +106,10 @@ $env:Path='D:\xiaomi_app\.tools\jdk17\bin;D:\xiaomi_app\.tools\android-sdk\platf
 - 资产平账页面：`app/src/main/java/com/personal/xiaomiledger/AdjustBalanceActivity.java`
 
 ## 开发日志
+
+### 2026-12-24
+
+- v0.5.21 支持按分类查看逐笔明细、保存可复用的自定义用途、联动编辑分类和细用途。统一了统计、预算和分类明细的净支出算法，并按收支方向分别学习商户习惯。
 
 ### 2026-06-14
 

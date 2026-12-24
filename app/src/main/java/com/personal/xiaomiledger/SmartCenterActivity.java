@@ -241,9 +241,11 @@ public class SmartCenterActivity extends Activity {
                 row.setPadding(0, Ui.dp(this, 9), 0, Ui.dp(this, 9));
                 LinearLayout info = new LinearLayout(this);
                 info.setOrientation(LinearLayout.VERTICAL);
-                info.addView(Ui.text(this, h.merchantKey + "  →  " + h.category + " · " + h.purposeTag, 14, Ui.INK, Typeface.BOLD));
+                String direction = "income".equals(h.type) ? "收入" : "expense".equals(h.type) ? "支出" : "历史记录";
+                info.addView(Ui.text(this, h.merchantKey + "  →  " + new Purpose(h.category, h.purposeTag).label(),
+                        14, Ui.INK, Typeface.BOLD));
                 info.addView(Ui.spacer(this, 2));
-                info.addView(Ui.text(this, "已命中 " + h.hitCount + " 次 · " + timeSlotName(h.timeSlot), 12, Ui.MUTED, Typeface.NORMAL));
+                info.addView(Ui.text(this, direction + " · 已命中 " + h.hitCount + " 次 · " + timeSlotName(h.timeSlot), 12, Ui.MUTED, Typeface.NORMAL));
                 row.addView(info, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
                 TextView del = Ui.text(this, "清除", 12, Ui.MUTED, Typeface.BOLD);
                 del.setPadding(Ui.dp(this, 10), Ui.dp(this, 6), Ui.dp(this, 4), Ui.dp(this, 6));

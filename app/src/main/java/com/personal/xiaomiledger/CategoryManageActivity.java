@@ -15,7 +15,6 @@ import android.widget.ScrollView;
 import android.widget.Spinner;
 import android.widget.TextView;
 import android.widget.Toast;
-import java.util.List;
 
 public class CategoryManageActivity extends Activity {
     private TransactionStore store;
@@ -107,11 +106,14 @@ public class CategoryManageActivity extends Activity {
         card.addView(Ui.spacer(this, 12));
         GridLayout grid = new GridLayout(this);
         grid.setColumnCount(3);
-        List<Category> categories = store.categories(type);
-        for (Category category : categories) {
-            grid.addView(categoryChip(category.name));
-        }
+        PurposeCatalog catalog = store.catalog(type);
+        for (String category : catalog.categories) grid.addView(categoryChip(category));
         card.addView(grid);
+        for (Purpose purpose : catalog.custom) {
+            if (!purpose.isDetail()) continue;
+            card.addView(Ui.spacer(this, 6));
+            card.addView(Ui.text(this, purpose.category + "  ›  " + purpose.tag, 13, Ui.INK_SUB, Typeface.NORMAL));
+        }
         return card;
     }
 
@@ -136,7 +138,17 @@ public class CategoryManageActivity extends Activity {
             return;
         }
         String type = typeSpinner.getSelectedItemPosition() == 1 ? "income" : "expense";
-        store.addCategory(name, type);
+        PurposeCatalog catalog = store.catalog(type);
+        try {
+            Purpose item = catalog.resolve(name, "");
+            if (catalog.options.contains(item) || !store.addPurpose(type, item)) {
+                nameInput.setError("同名分类或用途已存在");
+                return;
+            }
+        } catch (IllegalArgumentException e) {
+            nameInput.setError(e.getMessage());
+            return;
+        }
         Toast.makeText(this, "已添加分类", Toast.LENGTH_SHORT).show();
         render();
     }

@@ -7,7 +7,6 @@ import android.content.Context;
 import android.content.Intent;
 import android.graphics.Color;
 import android.graphics.Typeface;
-import android.os.Build;
 import android.os.Bundle;
 import android.view.Gravity;
 import android.view.View;
@@ -122,9 +121,7 @@ public class QuickConfirmActivity extends Activity {
         sheet.setPadding(Ui.dp(this, 20), Ui.dp(this, 10), Ui.dp(this, 20), Ui.dp(this, 22));
         Ui.applyBottomNavInset(sheet, 22);
         sheet.setClickable(true);
-        if (Build.VERSION.SDK_INT >= 21) {
-            sheet.setElevation(Ui.dp(this, 16));
-        }
+        sheet.setElevation(Ui.dp(this, 16));
 
         // 顶部拖拽指示条
         View handle = new View(this);
@@ -175,61 +172,11 @@ public class QuickConfirmActivity extends Activity {
         sheet.addView(hero);
         sheet.addView(Ui.spacer(this, 16));
 
-        // 智能推荐标题
-        LinearLayout suggestHeader = Ui.row(this);
-        suggestHeader.addView(Ui.text(this, "点选本次消费用途", 15, Ui.INK, Typeface.BOLD),
-                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
-        suggestHeader.addView(Ui.text(this, "按时段与习惯智能排序", 12, Ui.MUTED, Typeface.NORMAL));
-        sheet.addView(suggestHeader);
-        sheet.addView(Ui.spacer(this, 10));
-
-        // 智能推荐标签网格（3列，一键确认；直接挂载避免与外层 sheetScroll 双层 ScrollView 嵌套冲突）
-        List<SmartPurposePredictor.PurposeSuggestion> suggestions = SmartPurposePredictor.predict(this, store, tx);
-        GridLayout grid = new GridLayout(this);
-        grid.setColumnCount(3);
-        int count = Math.min(suggestions.size(), 12);
-        for (int i = 0; i < count; i++) {
-            final SmartPurposePredictor.PurposeSuggestion item = suggestions.get(i);
-            final boolean topPick = (i == 0);
-            LinearLayout chip = new LinearLayout(this);
-            chip.setOrientation(LinearLayout.VERTICAL);
-            chip.setGravity(Gravity.CENTER);
-            chip.setPadding(Ui.dp(this, 8), Ui.dp(this, 11), Ui.dp(this, 8), Ui.dp(this, 11));
-            chip.setBackground(topPick
-                    ? Ui.strokeBg(this, Ui.ACCENT_SOFT, 14, Ui.ACCENT)
-                    : Ui.strokeBg(this, Ui.PANEL, 14, Ui.BORDER));
-            Ui.ripple(chip);
-
-            LinearLayout labelRow = Ui.row(this);
-            labelRow.setGravity(Gravity.CENTER);
-            labelRow.addView(Ui.text(this, item.emoji + " " + item.tag, 14,
-                    topPick ? Ui.ACCENT_DARK : Ui.INK, Typeface.BOLD));
-            chip.addView(labelRow);
-
-            if (item.reason != null && !item.reason.isEmpty()) {
-                chip.addView(Ui.spacer(this, 3));
-                TextView reasonTv = Ui.text(this, item.reason, 10,
-                        topPick ? Ui.ACCENT : Ui.MUTED, Typeface.NORMAL);
-                reasonTv.setSingleLine(true);
-                chip.addView(reasonTv);
-            }
-
-            chip.setOnClickListener(v -> confirmWith(item.category, item.tag));
-
-            GridLayout.LayoutParams lp = new GridLayout.LayoutParams();
-            lp.width = 0;
-            lp.height = ViewGroup.LayoutParams.WRAP_CONTENT;
-            lp.columnSpec = GridLayout.spec(GridLayout.UNDEFINED, 1f);
-            lp.setMargins(Ui.dp(this, 4), Ui.dp(this, 4), Ui.dp(this, 4), Ui.dp(this, 4));
-            grid.addView(chip, lp);
-        }
-        sheet.addView(grid, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        sheet.addView(Ui.spacer(this, 12));
+        addPurposeGrid(sheet);
 
         // 备注输入行
         noteInput = new EditText(this);
-        noteInput.setHint("添加备注或自定义用途（可选，点上方标签立即生效）");
+        noteInput.setHint("备注（可选，不影响分类）");
         noteInput.setTextSize(13);
         noteInput.setTextColor(Ui.INK);
         noteInput.setHintTextColor(Ui.MUTED);
@@ -239,10 +186,10 @@ public class QuickConfirmActivity extends Activity {
         sheet.addView(noteInput);
 
         autoRuleCheck = null;
-        if (SmartPurposePredictor.hasExplicitMerchant(tx.merchant, tx.sourceApp)) {
+        if (!"refund".equals(tx.type) && SmartPurposePredictor.hasExplicitMerchant(tx.merchant, tx.sourceApp)) {
             sheet.addView(Ui.spacer(this, 8));
             autoRuleCheck = new CheckBox(this);
-            autoRuleCheck.setText("记住商户「" + tx.merchant + "」，下次免确认自动归类");
+            autoRuleCheck.setText(getString(R.string.remember_merchant, tx.merchant));
             autoRuleCheck.setTextSize(12);
             autoRuleCheck.setTextColor(Ui.ACCENT_DARK);
             autoRuleCheck.setChecked(false);
@@ -330,31 +277,103 @@ public class QuickConfirmActivity extends Activity {
         setContentView(overlay);
     }
 
-    private void confirmWith(String category, String tag) {
+    private void addPurposeGrid(LinearLayout sheet) {
+        boolean refund = "refund".equals(tx.type);
+        PurposeCatalog catalog = store.catalog(tx.type);
+        List<SmartPurposePredictor.PurposeSuggestion> all =
+                SmartPurposePredictor.predict(this, store, tx, catalog);
+        LinearLayout header = Ui.row(this);
+        String heading = refund ? "选择退款冲减的分类" : "income".equals(tx.type) ? "点选本次收入用途" : "点选本次消费用途";
+        header.addView(Ui.text(this, heading, 15, Ui.INK, Typeface.BOLD),
+                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        TextView more = Ui.text(this, "全部分类  ›", 13, Ui.ACCENT, Typeface.BOLD);
+        more.setGravity(Gravity.CENTER);
+        more.setOnClickListener(v -> showAll(all));
+        header.addView(more, new LinearLayout.LayoutParams(Ui.dp(this, 88), Ui.dp(this, 42)));
+        sheet.addView(header);
+
+        GridLayout grid = new GridLayout(this);
+        grid.setColumnCount(3);
+        List<SmartPurposePredictor.PurposeSuggestion> visible =
+                SmartPurposePredictor.quickChoices(all, catalog, refund ? 12 : 11);
+        for (SmartPurposePredictor.PurposeSuggestion item : visible) {
+            Purpose purpose = new Purpose(item.category, item.tag);
+            String hint = !refund && purpose.isDetail() ? "归入「" + purpose.category + "」" : item.reason;
+            addTile(grid, item.emoji + " " + item.displayLabel(), hint, item == all.get(0),
+                    v -> confirmWith(purpose, false));
+        }
+        if (!refund) {
+            addTile(grid, "＋ 自定义", "保存后可复用", true,
+                    v -> PurposeDialog.show(this, catalog, "保存并确认", this::confirmWith));
+        }
+        sheet.addView(grid, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        sheet.addView(Ui.spacer(this, 12));
+    }
+
+    private void addTile(GridLayout grid, String title, String hint, boolean accent, View.OnClickListener click) {
+        LinearLayout chip = new LinearLayout(this);
+        chip.setOrientation(LinearLayout.VERTICAL);
+        chip.setGravity(Gravity.CENTER);
+        chip.setPadding(Ui.dp(this, 5), Ui.dp(this, 11), Ui.dp(this, 5), Ui.dp(this, 11));
+        chip.setBackground(Ui.strokeBg(this, accent ? Ui.ACCENT_SOFT : Ui.PANEL, 14, accent ? Ui.ACCENT : Ui.BORDER));
+        Ui.ripple(chip);
+        TextView label = Ui.text(this, title, 14, accent ? Ui.ACCENT_DARK : Ui.INK, Typeface.BOLD);
+        label.setSingleLine(true);
+        label.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        chip.addView(label);
+        chip.addView(Ui.spacer(this, 3));
+        TextView reason = Ui.text(this, hint, 10, accent ? Ui.ACCENT : Ui.MUTED, Typeface.NORMAL);
+        reason.setSingleLine(true);
+        reason.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        chip.addView(reason);
+        chip.setOnClickListener(click);
+        GridLayout.LayoutParams lp = new GridLayout.LayoutParams();
+        lp.width = 0;
+        lp.height = ViewGroup.LayoutParams.WRAP_CONTENT;
+        lp.columnSpec = GridLayout.spec(GridLayout.UNDEFINED, 1f);
+        int gap = Ui.dp(this, 4);
+        lp.setMargins(gap, gap, gap, gap);
+        grid.addView(chip, lp);
+    }
+
+    private void showAll(List<SmartPurposePredictor.PurposeSuggestion> all) {
+        String[] labels = new String[all.size()];
+        for (int i = 0; i < all.size(); i++) {
+            SmartPurposePredictor.PurposeSuggestion item = all.get(i);
+            labels[i] = item.emoji + "  " + ("refund".equals(tx.type) ? item.category
+                    : new Purpose(item.category, item.tag).label());
+        }
+        new AlertDialog.Builder(this).setTitle("选择分类与用途").setItems(labels, (dialog, i) -> {
+            SmartPurposePredictor.PurposeSuggestion item = all.get(i);
+            confirmWith(new Purpose(item.category, item.tag), false);
+        }).setNegativeButton("取消", null).show();
+    }
+
+    private boolean confirmWith(Purpose purpose, boolean create) {
+        String category = purpose.category;
+        String tag = purpose.tag;
         String customNote = noteInput == null ? "" : noteInput.getText().toString().trim();
         String finalNote = customNote.isEmpty() ? null : customNote;
         boolean saveRule = autoRuleCheck != null && autoRuleCheck.isChecked()
                 && SmartPurposePredictor.hasExplicitMerchant(tx.merchant, tx.sourceApp);
-        boolean ok = store.confirmTransaction(tx.id, category, tag, finalNote, true);
-        if (ok) {
-            if (saveRule) {
-                SmartRuleStore.saveCustomRule(this, new SmartRuleStore.CustomRule(
-                        tx.merchant, tx.type, category, tag, true));
-            }
-            cancelNotifications();
-            if ("expense".equals(tx.type)) {
-                Transaction updated = store.transactionById(tx.id);
-                if (updated != null) {
-                    AutoSaveManager.checkBudgetAlerts(this, store, updated);
-                }
-            }
-            LedgerWidgetProvider.updateAllWidgets(this);
-            Toast.makeText(this, saveRule
-                    ? ("已确认 · " + tag + "（已记住该商户自动归类）")
-                    : ("已确认 · " + tag), Toast.LENGTH_SHORT).show();
+        if (!store.confirmPurpose(tx, purpose, finalNote, create)) {
+            Toast.makeText(this, "保存失败，账单或分类已变化，请重新打开", Toast.LENGTH_SHORT).show();
+            return false;
         }
-        if (continueQueue && advanceToNextPending()) return;
-        finish();
+        if (saveRule) {
+            SmartRuleStore.saveCustomRule(this, new SmartRuleStore.CustomRule(tx.merchant, tx.type, category, tag, true));
+        }
+        cancelNotifications();
+        if ("expense".equals(tx.type)) {
+            Transaction updated = store.transactionById(tx.id);
+            if (updated != null) AutoSaveManager.checkBudgetAlerts(this, store, updated);
+        }
+        LedgerWidgetProvider.updateAllWidgets(this);
+        Toast.makeText(this, (create ? "已保存并确认 · " : "已确认 · ") + purpose.label()
+                + (saveRule ? "（已记住该商户）" : ""), Toast.LENGTH_SHORT).show();
+        if (!continueQueue || !advanceToNextPending()) finish();
+        return true;
     }
 
     private void showConvertToGoldDialog(final boolean isBuy) {

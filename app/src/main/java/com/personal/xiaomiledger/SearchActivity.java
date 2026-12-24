@@ -249,7 +249,7 @@ public class SearchActivity extends Activity {
         icon.setBackground(Ui.bg(this, billBg(tx), 8));
         row.addView(icon, new LinearLayout.LayoutParams(Ui.dp(this, 38), Ui.dp(this, 38)));
 
-        TextView info = Ui.text(this, title(tx) + "\n" + subTitle(tx), 15, Ui.INK, Typeface.NORMAL);
+        TextView info = Ui.text(this, tx.displayTitle() + "\n" + subTitle(tx), 15, Ui.INK, Typeface.NORMAL);
         LinearLayout.LayoutParams infoLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1);
         infoLp.setMargins(Ui.dp(this, 12), 0, Ui.dp(this, 8), 0);
         row.addView(info, infoLp);
@@ -278,17 +278,6 @@ public class SearchActivity extends Activity {
         } else if ("adjustment".equals(tx.type)) {
             startActivity(AdjustBalanceActivity.intentForAccount(this, tx.accountName));
         }
-    }
-
-    private String title(Transaction tx) {
-        if ("adjustment".equals(tx.type)) return "平账";
-        if ("transfer".equals(tx.type)) {
-            if (tx.confirmTag != null && !tx.confirmTag.isEmpty()) return tx.confirmTag;
-            if (tx.category != null && !tx.category.isEmpty() && !"转账".equals(tx.category)) return tx.category;
-            return "转账";
-        }
-        if ("refund".equals(tx.type)) return "退款 · " + safe(tx.category);
-        return safe(tx.category);
     }
 
     private String subTitle(Transaction tx) {

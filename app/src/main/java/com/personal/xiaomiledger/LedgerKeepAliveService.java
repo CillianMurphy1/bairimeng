@@ -44,11 +44,7 @@ public final class LedgerKeepAliveService extends Service {
         Context app = context.getApplicationContext();
         Intent intent = new Intent(app, LedgerKeepAliveService.class);
         try {
-            if (Build.VERSION.SDK_INT >= 26) {
-                app.startForegroundService(intent);
-            } else {
-                app.startService(intent);
-            }
+            app.startForegroundService(intent);
         } catch (RuntimeException ignored) {
             // Android 12+ background FGS restriction fallback; will start cleanly on next foreground/listener event.
         }
@@ -86,7 +82,7 @@ public final class LedgerKeepAliveService extends Service {
 
     private void promoteToForeground() {
         NotificationManager manager = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
-        if (manager != null && Build.VERSION.SDK_INT >= 26) {
+        if (manager != null) {
             NotificationChannel channel = new NotificationChannel(
                     CHANNEL_ID, "自动记账后台守护", NotificationManager.IMPORTANCE_MIN);
             channel.setDescription("静默保持银行、微信与黄金交易通知监听在线，防止系统后台冻结漏记");
@@ -98,9 +94,7 @@ public final class LedgerKeepAliveService extends Service {
         Intent openIntent = new Intent(this, MainActivity.class);
         PendingIntent pi = PendingIntent.getActivity(this, 41001, openIntent,
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
-        Notification.Builder builder = Build.VERSION.SDK_INT >= 26
-                ? new Notification.Builder(this, CHANNEL_ID)
-                : new Notification.Builder(this);
+        Notification.Builder builder = new Notification.Builder(this, CHANNEL_ID);
         Notification notification = builder
                 .setSmallIcon(android.R.drawable.ic_menu_agenda)
                 .setContentTitle("白日夢自动记账守护中")

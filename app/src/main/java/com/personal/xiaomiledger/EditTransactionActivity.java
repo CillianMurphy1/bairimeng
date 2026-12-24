@@ -53,8 +53,7 @@ public class EditTransactionActivity extends Activity {
     private TextView transferPreviewText;
     private CheckBox syncTargetBalanceCheck;
     private CheckBox syncGoldPoolCheck;
-    private TextView categoryLabel;
-    private Spinner categorySpinner;
+    private PurposeSelector purposeSelector;
     private EditText sourceInput;
     private TransactionStore store;
     private Transaction editingTransaction;
@@ -62,8 +61,6 @@ public class EditTransactionActivity extends Activity {
     private LinearLayout undoBar;
     private Button saveButton;
     private Button deleteButton;
-    private String currentCategoryType = "expense";
-    private String desiredCategory = "";
     private boolean goldCheckInitialized;
     private boolean targetAutoPicked;
     private boolean swappingAccounts;
@@ -324,19 +321,15 @@ public class EditTransactionActivity extends Activity {
             }
         });
 
-        categorySpinner = spinner(categoryValues("expense", ""));
-        categoryLabel = label("分类");
-        card.addView(categoryLabel);
-        card.addView(categorySpinner);
+        purposeSelector = new PurposeSelector(this);
+        card.addView(purposeSelector);
         typeSpinner.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
             @Override
             public void onItemSelected(AdapterView<?> parent, android.view.View view, int position, long id) {
                 updateTransferUiVisibility();
                 if (position == 0 || position == 1 || position == 3) {
                     String targetType = position == 1 ? "income" : (position == 3 ? "refund" : "expense");
-                    if (!targetType.equals(currentCategoryType)) {
-                        setCategoryOptions(targetType, position == 3 ? desiredCategory : "");
-                    }
+                    purposeSelector.switchType(targetType);
                 }
             }
 
@@ -473,8 +466,11 @@ public class EditTransactionActivity extends Activity {
         noteInput.setText(rawText == null ? "" : rawText);
         String catType = isRefund ? "refund" : (isIncome ? "income" : "expense");
         String inferredCat = ClassificationRules.inferCategory(rawText, sourceApp, merchant, isIncome ? "income" : "expense");
-        desiredCategory = isRefund ? (inferredCat == null || "其它".equals(inferredCat) ? "退款" : inferredCat) : (inferredCat == null ? "" : inferredCat);
-        setCategoryOptions(catType, desiredCategory);
+        Purpose selection = new Purpose(isRefund && "其它".equals(inferredCat) ? "退款" : inferredCat,
+                isRefund ? "退款" : inferredCat);
+        SmartRuleStore.CustomRule rule = SmartRuleStore.matchRule(this, rawText, merchant, sourceApp, catType);
+        if (!isRefund && rule != null) selection = new Purpose(rule.category, rule.purposeTag);
+        purposeSelector.show(store, catType, selection, true);
         typeSpinner.setSelection("transfer".equals(type) ? 2 : (isRefund ? 3 : (isIncome ? 1 : 0)));
         String account = store.inferAccount(rawText, sourceApp);
         if ("未确认账户".equals(account)) {
@@ -507,12 +503,7 @@ public class EditTransactionActivity extends Activity {
         if (targetAccountSpinner != null) {
             targetAccountSpinner.setVisibility(transfer ? View.VISIBLE : View.GONE);
         }
-        if (categoryLabel != null) {
-            categoryLabel.setVisibility(transfer ? View.GONE : View.VISIBLE);
-        }
-        if (categorySpinner != null) {
-            categorySpinner.setVisibility(transfer ? View.GONE : View.VISIBLE);
-        }
+        if (purposeSelector != null) purposeSelector.setVisibility(transfer ? View.GONE : View.VISIBLE);
         if (syncTargetBalanceCheck != null) {
             boolean convertingExisting = transfer
                     && editingTransaction != null
@@ -658,9 +649,8 @@ public class EditTransactionActivity extends Activity {
         boolean transfer = "transfer".equals(transaction.type);
         boolean refund = "refund".equals(transaction.type);
         boolean income = "income".equals(transaction.type);
-        desiredCategory = transaction.category == null ? "" : transaction.category;
         String catType = refund ? "refund" : (income ? "income" : "expense");
-        setCategoryOptions(catType, desiredCategory);
+        purposeSelector.show(store, catType, Purpose.of(transaction), !transfer && !"adjustment".equals(transaction.type));
         typeSpinner.setSelection(transfer ? 2 : (refund ? 3 : (income ? 1 : 0)));
         sourceInput.setText(transaction.sourceApp == null ? "" : transaction.sourceApp);
         merchantInput.setText(transaction.merchant == null ? "" : transaction.merchant);
@@ -679,19 +669,13 @@ public class EditTransactionActivity extends Activity {
             typeSpinner.setEnabled(false);
             accountSpinner.setEnabled(!lockedGold);
             targetAccountSpinner.setEnabled(!lockedGold);
-            categorySpinner.setEnabled(false);
         } else if (refund) {
-            selectSpinner(categorySpinner, desiredCategory);
             typeSpinner.setEnabled(false);
         } else if ("adjustment".equals(transaction.type)) {
-            selectSpinner(categorySpinner, desiredCategory);
             typeSpinner.setEnabled(false);
             accountSpinner.setEnabled(false);
-            categorySpinner.setEnabled(false);
             amountInput.setEnabled(false);
             deleteButton.setVisibility(View.GONE);
-        } else {
-            selectSpinner(categorySpinner, desiredCategory);
         }
         updateTransferUiVisibility();
         updateGoldPoolCheckVisibility();
@@ -881,27 +865,18 @@ public class EditTransactionActivity extends Activity {
 
         Transaction transaction = new Transaction();
         transaction.id = editingTransaction == null ? 0 : editingTransaction.id;
-        if (editingTransaction != null && "transfer".equals(editingTransaction.type)) {
-            transaction.type = "transfer";
+        if (editingTransaction != null && "adjustment".equals(editingTransaction.type)) {
+            transaction.type = editingTransaction.type;
             transaction.accountName = editingTransaction.accountName;
-            transaction.targetAccountName = editingTransaction.targetAccountName;
-            transaction.category = editingTransaction.category;
-            transaction.amountCents = cents;
-        } else if (editingTransaction != null && "adjustment".equals(editingTransaction.type)) {
-            transaction.type = "adjustment";
-            transaction.accountName = editingTransaction.accountName;
-            transaction.category = editingTransaction.category;
             transaction.amountCents = editingTransaction.amountCents;
-        } else if (editingTransaction != null && "refund".equals(editingTransaction.type)) {
-            transaction.type = "refund";
-            transaction.accountName = selectedAccount;
-            transaction.category = String.valueOf(categorySpinner.getSelectedItem());
-            transaction.amountCents = cents;
+            transaction.category = editingTransaction.category;
+            transaction.confirmTag = editingTransaction.confirmTag;
+            transaction.tags = editingTransaction.tags;
         } else {
             transaction.type = selectedType;
             transaction.accountName = selectedAccount;
-            transaction.category = String.valueOf(categorySpinner.getSelectedItem());
             transaction.amountCents = cents;
+            purposeSelector.selected().applyTo(transaction, editingTransaction);
         }
         transaction.sourceApp = sourceApp;
         transaction.merchant = merchantInput.getText().toString().trim();
@@ -919,31 +894,12 @@ public class EditTransactionActivity extends Activity {
             transaction.bookId = editingTransaction.bookId;
             transaction.reimbursement = editingTransaction.reimbursement;
             transaction.refundOriginalId = editingTransaction.refundOriginalId;
-            String oldCat = editingTransaction.category == null ? "" : editingTransaction.category;
-            String newCat = transaction.category == null ? "" : transaction.category;
-            String oldTag = editingTransaction.confirmTag == null ? "" : editingTransaction.confirmTag;
-            if ("refund".equals(transaction.type)) {
-                transaction.confirmTag = "退款";
-                transaction.tags = (editingTransaction.tags != null && !editingTransaction.tags.isEmpty())
-                        ? editingTransaction.tags : "退款";
-            } else if (!newCat.equals(oldCat)) {
-                transaction.confirmTag = newCat;
-                transaction.tags = (editingTransaction.tags == null || editingTransaction.tags.isEmpty()
-                        || editingTransaction.tags.equals(oldTag)) ? newCat : editingTransaction.tags;
-            } else {
-                transaction.confirmTag = oldTag.isEmpty() ? newCat : oldTag;
-                transaction.tags = editingTransaction.tags == null ? transaction.confirmTag : editingTransaction.tags;
-            }
-        } else {
-            transaction.confirmTag = "refund".equals(transaction.type) ? "退款" : transaction.category;
-            transaction.tags = transaction.confirmTag;
         }
 
         if (editingTransaction != null) {
             if (store.update(transaction)) {
                 NotificationHelper.cancelSmartConfirm(this, editingTransaction);
                 PaymentAccessibilityService.dismissSmartConfirm(editingTransaction.id);
-                store.learnFromEdit(transaction);
                 if ("expense".equals(transaction.type)) {
                     AutoSaveManager.checkBudgetAlerts(this, store, transaction);
                 }
@@ -980,36 +936,6 @@ public class EditTransactionActivity extends Activity {
                 return;
             }
         }
-    }
-
-    private void setCategoryOptions(String type, String preferred) {
-        currentCategoryType = type;
-        ArrayAdapter<String> adapter = new ArrayAdapter<>(this, android.R.layout.simple_spinner_item, categoryValues(type, preferred));
-        adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
-        categorySpinner.setAdapter(adapter);
-        if (preferred != null && preferred.length() > 0) {
-            selectSpinner(categorySpinner, preferred);
-        }
-    }
-
-    private String[] categoryValues(String type, String extraIfMissing) {
-        String queryType = "income".equals(type) ? "income" : "expense";
-        List<String> values = new ArrayList<>(store.categoryNames(queryType));
-        if (values.isEmpty()) {
-            String[] defaults = "income".equals(queryType)
-                    ? new String[]{"工资", "生活费", "收红包", "外快", "股票基金", TransactionStore.GOLD_PROFIT_CATEGORY, "其它"}
-                    : new String[]{"三餐", "零食", "衣服", "交通", "旅行", "日用品", "医疗", "娱乐", "其它"};
-            for (String item : defaults) {
-                values.add(item);
-            }
-        }
-        if ("refund".equals(type) && !values.contains("退款")) {
-            values.add("退款");
-        }
-        if (extraIfMissing != null && extraIfMissing.length() > 0 && !values.contains(extraIfMissing)) {
-            values.add(extraIfMissing);
-        }
-        return values.toArray(new String[0]);
     }
 
     private void confirmDelete() {

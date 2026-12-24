@@ -18,7 +18,6 @@ import android.widget.Spinner;
 import android.widget.TextView;
 import android.widget.Toast;
 import java.text.SimpleDateFormat;
-import java.util.ArrayList;
 import java.util.Calendar;
 import java.util.Date;
 import java.util.List;
@@ -35,8 +34,6 @@ public class AddBillActivity extends Activity {
     private static final String STATE_FROM_ACCOUNT = "state_from_account";
     private static final String STATE_TO_ACCOUNT = "state_to_account";
 
-    private final String[] expenseCategories = {"三餐", "零食", "衣服", "交通", "旅行", "孩子", "宠物", "话费网费", "烟酒", "学习", "日用品", "住房", "美妆", "医疗", "发红包", "汽车/加油", "娱乐", "请客送礼", "电器数码", "运动", "其它", "水电煤"};
-    private final String[] incomeCategories = {"工资", "生活费", "收红包", "外快", "股票基金", "其它"};
     private TransactionStore store;
     private LinearLayout root;
     private ScrollView categoryScroll;
@@ -52,6 +49,8 @@ public class AddBillActivity extends Activity {
     private Button saveKeyButton;
     private String type = "expense";
     private String category = "三餐";
+    private String purposeTag = "";
+    private TextView purposeButton;
     private String amountText = "0";
     private long selectedDateMillis = 0L;
     private String savedAccountName = "";
@@ -75,6 +74,7 @@ public class AddBillActivity extends Activity {
         if (savedInstanceState != null) {
             type = savedInstanceState.getString(STATE_TYPE, type);
             category = savedInstanceState.getString(STATE_CATEGORY, category);
+            purposeTag = savedInstanceState.getString("purpose_tag", "");
             amountText = savedInstanceState.getString(STATE_AMOUNT, "0");
             selectedDateMillis = savedInstanceState.getLong(STATE_DATE, selectedDateMillis);
             savedAccountName = savedInstanceState.getString(STATE_ACCOUNT, "");
@@ -123,6 +123,7 @@ public class AddBillActivity extends Activity {
         super.onSaveInstanceState(outState);
         outState.putString(STATE_TYPE, type);
         outState.putString(STATE_CATEGORY, category);
+        outState.putString("purpose_tag", purposeTag);
         outState.putString(STATE_AMOUNT, amountText);
         outState.putString(STATE_NOTE, noteInput == null ? "" : noteInput.getText().toString());
         outState.putLong(STATE_DATE, selectedDateMillis);
@@ -194,6 +195,11 @@ public class AddBillActivity extends Activity {
         bottom.setElevation(Ui.dp(this, 4));
         root.addView(bottom);
 
+        purposeButton = Ui.text(this, "", 13, Ui.ACCENT_DARK, Typeface.BOLD);
+        purposeButton.setGravity(Gravity.CENTER);
+        purposeButton.setBackground(Ui.bg(this, Ui.ACCENT_SOFT, 10));
+        bottom.addView(purposeButton, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 40)));
+
         // amount + note row
         LinearLayout amountRow = Ui.row(this);
         noteInput = new EditText(this);
@@ -245,6 +251,7 @@ public class AddBillActivity extends Activity {
         tab.setOnClickListener(v -> {
             type = value;
             category = defaultCategory(type);
+            purposeTag = "";
             renderMode();
         });
         return tab;
@@ -259,8 +266,12 @@ public class AddBillActivity extends Activity {
         categoryScroll.setVisibility(isTransfer ? View.GONE : View.VISIBLE);
         transferScroll.setVisibility(isTransfer ? View.VISIBLE : View.GONE);
         accountSpinner.setVisibility(isTransfer ? View.GONE : View.VISIBLE);
-        renderCategories();
-        renderTransfer();
+        if (isTransfer) {
+            purposeButton.setVisibility(View.GONE);
+            renderTransfer();
+        } else {
+            renderCategories();
+        }
         refreshAmount();
     }
 
@@ -306,7 +317,8 @@ public class AddBillActivity extends Activity {
         categoryArea.removeAllViews();
         GridLayout grid = new GridLayout(this);
         grid.setColumnCount(5);
-        List<String> categories = currentCategories();
+        PurposeCatalog catalog = store.catalog(type);
+        List<String> categories = catalog.categories;
         if (!categories.contains(category)) {
             category = categories.isEmpty() ? "其它" : categories.get(0);
         }
@@ -314,6 +326,16 @@ public class AddBillActivity extends Activity {
             grid.addView(categoryCell(item));
         }
         categoryArea.addView(grid);
+        List<String> tags = catalog.tags(category);
+        if (!tags.contains(purposeTag)) purposeTag = category;
+        purposeButton.setVisibility(tags.size() > 1 ? View.VISIBLE : View.GONE);
+        purposeButton.setText(getString(R.string.detail_choice, purposeTag));
+        purposeButton.setOnClickListener(v -> new android.app.AlertDialog.Builder(this)
+                .setTitle(category + " · 选择细用途")
+                .setItems(tags.toArray(new String[0]), (dialog, which) -> {
+                    purposeTag = tags.get(which);
+                    purposeButton.setText(getString(R.string.detail_choice, purposeTag));
+                }).setNegativeButton("取消", null).show());
     }
 
     private LinearLayout categoryCell(String name) {
@@ -445,17 +467,9 @@ public class AddBillActivity extends Activity {
         button.setBackground(Ui.bg(this, color, 10));
     }
 
-    private List<String> currentCategories() {
-        List<String> values = new ArrayList<>(store.categoryNames(type));
-        if (!values.isEmpty()) return values;
-        String[] fallback = "income".equals(type) ? incomeCategories : expenseCategories;
-        for (String item : fallback) values.add(item);
-        return values;
-    }
-
     private String defaultCategory(String mode) {
         if ("transfer".equals(mode)) return "转账";
-        List<String> values = new ArrayList<>(store.categoryNames(mode));
+        List<String> values = store.categoryNames(mode);
         if (!values.isEmpty()) return values.get(0);
         return "income".equals(mode) ? "工资" : "三餐";
     }
@@ -556,8 +570,8 @@ public class AddBillActivity extends Activity {
             tx.sourceApp = "手动";
             tx.accountName = accountSpinner.getSelectedItem() == null
                     ? "未确认账户" : String.valueOf(accountSpinner.getSelectedItem());
-            tx.category = category;
-            tx.merchant = category;
+            new Purpose(category, purposeTag).applyTo(tx, null);
+            tx.merchant = "";
             tx.note = note;
             tx.rawText = "";
             tx.notificationKey = TransactionStore.uniqueKey("manual");
@@ -616,6 +630,6 @@ public class AddBillActivity extends Activity {
     private String iconFor(String value) {
         if (value == null || value.isEmpty()) return "🗂️";
         String emoji = Ui.categoryEmoji(value);
-        return "🏷️".equals(emoji) ? value.substring(0, 1) : emoji;
+        return "🏷️".equals(emoji) ? value.substring(0, value.offsetByCodePoints(0, 1)) : emoji;
     }
 }

@@ -24,7 +24,7 @@ import java.util.concurrent.atomic.AtomicLong;
 
 final class TransactionStore extends SQLiteOpenHelper {
     private static final String DB_NAME = "personal_ledger.db";
-    private static final int DB_VERSION = 13;
+    private static final int DB_VERSION = 14;
     private static final String TOTAL_BUDGET_CATEGORY = "\u603b\u9884\u7b97";
     static final String INVESTMENT_FUND_ACCOUNT = "京东基金";
     static final String INVESTMENT_GOLD_ACCOUNT = "黄金交易池";
@@ -220,7 +220,7 @@ final class TransactionStore extends SQLiteOpenHelper {
                 safeAddColumn(db, "transactions", "confirm_tag TEXT NOT NULL DEFAULT ''");
                 safeAddColumn(db, "transactions", "confirmed_at INTEGER NOT NULL DEFAULT 0");
                 db.execSQL("CREATE INDEX IF NOT EXISTS idx_tx_confirm ON transactions(confirm_status, occurred_at DESC)");
-                createSmartHabits(db);
+                db.execSQL(HabitStore.CREATE);
                 db.setTransactionSuccessful();
             } finally {
                 db.endTransaction();
@@ -297,6 +297,10 @@ final class TransactionStore extends SQLiteOpenHelper {
                 db.endTransaction();
             }
         }
+        if (oldVersion < 14) {
+            seedDefaultCategories(db);
+            if (oldVersion >= 7) HabitStore.upgrade(db);
+        }
     }
 
     private void createAll(SQLiteDatabase db) {
@@ -306,7 +310,7 @@ final class TransactionStore extends SQLiteOpenHelper {
         createCategories(db);
         createBudgets(db);
         createAutoLogs(db);
-        createSmartHabits(db);
+        db.execSQL(HabitStore.CREATE);
         createInvestmentHoldings(db);
         createGoldTrades(db);
         createGoldLots(db);
@@ -441,20 +445,6 @@ final class TransactionStore extends SQLiteOpenHelper {
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_gold_trades_match ON gold_trades(direction, amount_cents, occurred_at DESC)");
     }
 
-    private void createSmartHabits(SQLiteDatabase db) {
-        db.execSQL("CREATE TABLE IF NOT EXISTS smart_habits (" +
-                "id INTEGER PRIMARY KEY AUTOINCREMENT," +
-                "merchant_key TEXT NOT NULL DEFAULT ''," +
-                "time_slot INTEGER NOT NULL DEFAULT -1," +
-                "amount_bucket INTEGER NOT NULL DEFAULT -1," +
-                "category TEXT NOT NULL," +
-                "purpose_tag TEXT NOT NULL," +
-                "hit_count INTEGER NOT NULL DEFAULT 1," +
-                "last_used_at INTEGER NOT NULL DEFAULT 0," +
-                "UNIQUE(merchant_key, time_slot, amount_bucket, purpose_tag)" +
-                ")");
-    }
-
     private void createInvestmentHoldings(SQLiteDatabase db) {
         db.execSQL("CREATE TABLE IF NOT EXISTS investment_holdings (" +
                 "id INTEGER PRIMARY KEY AUTOINCREMENT," +
@@ -529,17 +519,15 @@ final class TransactionStore extends SQLiteOpenHelper {
     }
 
     private void seedDefaultCategories(SQLiteDatabase db) {
-        String[] expense = new String[]{"三餐", "零食", "衣服", "交通", "旅行", "孩子", "宠物", "话费网费", "烟酒", "学习", "日用品", "住房", "美妆", "医疗", "发红包", "汽车/加油", "娱乐", "请客送礼", "电器数码", "运动", "其它", "水电煤"};
-        String[] income = new String[]{"工资", "生活费", "收红包", "外快", "股票基金", GOLD_PROFIT_CATEGORY, "其它"};
-        for (int i = 0; i < expense.length; i++) {
-            insertCategory(db, expense[i], "expense", "", String.valueOf(expense[i].charAt(0)), i + 1);
-        }
-        for (int i = 0; i < income.length; i++) {
-            insertCategory(db, income[i], "income", "", String.valueOf(income[i].charAt(0)), i + 1);
+        for (String type : new String[]{"expense", "income"}) {
+            int order = 0;
+            for (String name : PurposeCatalog.defaults(type)) {
+                insertCategory(db, name, type, "", name.substring(0, 1), ++order);
+            }
         }
     }
 
-    private void insertCategory(SQLiteDatabase db, String name, String type, String parent, String icon, int order) {
+    private boolean insertCategory(SQLiteDatabase db, String name, String type, String parent, String icon, int order) {
         ContentValues values = new ContentValues();
         values.put("name", name);
         values.put("type", type);
@@ -547,7 +535,7 @@ final class TransactionStore extends SQLiteOpenHelper {
         values.put("icon", icon);
         values.put("sort_order", order);
         values.put("is_active", 1);
-        db.insertWithOnConflict("categories", null, values, SQLiteDatabase.CONFLICT_IGNORE);
+        return db.insertWithOnConflict("categories", null, values, SQLiteDatabase.CONFLICT_IGNORE) != -1L;
     }
 
     private void seedDefaultInvestments(SQLiteDatabase db) {
@@ -667,6 +655,7 @@ final class TransactionStore extends SQLiteOpenHelper {
                 if (involvesDerivedInvestmentAccount(old) || involvesDerivedInvestmentAccount(transaction)) {
                     syncInvestmentAccountBalances(db);
                 }
+                if (HabitStore.shouldLearn(old, transaction)) HabitStore.learn(db, transaction);
             }
             db.setTransactionSuccessful();
             return rows > 0;
@@ -1647,39 +1636,30 @@ final class TransactionStore extends SQLiteOpenHelper {
         return names;
     }
 
-    List<Category> categories(String type) {
-        ArrayList<Category> results = new ArrayList<>();
-        try (Cursor cursor = getReadableDatabase().query(
-                "categories", null, "type=? AND is_active=1", new String[]{type},
+    PurposeCatalog catalog(String type) {
+        List<Category> rows = new ArrayList<>();
+        try (Cursor cursor = getReadableDatabase().query("categories", new String[]{"name", "parent_name"},
+                "type=? AND is_active=1", new String[]{PurposeCatalog.direction(type)},
                 null, null, "sort_order ASC, id ASC")) {
             while (cursor.moveToNext()) {
                 Category category = new Category();
-                category.id = cursor.getLong(cursor.getColumnIndexOrThrow("id"));
-                category.name = cursor.getString(cursor.getColumnIndexOrThrow("name"));
-                category.type = cursor.getString(cursor.getColumnIndexOrThrow("type"));
-                category.parentName = cursor.getString(cursor.getColumnIndexOrThrow("parent_name"));
-                category.icon = cursor.getString(cursor.getColumnIndexOrThrow("icon"));
-                category.sortOrder = cursor.getInt(cursor.getColumnIndexOrThrow("sort_order"));
-                category.active = cursor.getInt(cursor.getColumnIndexOrThrow("is_active")) == 1;
-                results.add(category);
+                category.name = cursor.getString(0);
+                category.parentName = cursor.getString(1);
+                rows.add(category);
             }
         }
-        return results;
+        return new PurposeCatalog(type, rows);
     }
 
     List<String> categoryNames(String type) {
-        ArrayList<String> names = new ArrayList<>();
-        for (Category category : categories(type)) {
-            names.add(category.name);
-        }
-        return names;
+        return catalog(type).categories;
     }
 
-    void addCategory(String name, String type) {
-        if (name == null || name.trim().length() == 0) {
-            return;
-        }
-        insertCategory(getWritableDatabase(), name.trim(), type, "", name.trim().substring(0, 1), 99);
+    boolean addPurpose(String type, Purpose purpose) {
+        if (!"income".equals(type) && !"expense".equals(type)) return false;
+        String name = purpose.tag;
+        return insertCategory(getWritableDatabase(), name, type, purpose.isDetail() ? purpose.category : "",
+                name.substring(0, name.offsetByCodePoints(0, 1)), 99);
     }
 
     long totalByKind(String kind) {
@@ -1697,30 +1677,29 @@ final class TransactionStore extends SQLiteOpenHelper {
         return sumBetween(type, sinceMillis, Long.MAX_VALUE);
     }
 
-    long sumBetween(String type, long startMillis, long endMillis) {
-        try (Cursor cursor = getReadableDatabase().rawQuery(
-                "SELECT COALESCE(SUM(amount_cents), 0) FROM transactions WHERE type=? AND occurred_at>=? AND occurred_at<? AND confirm_status<>2",
-                new String[]{type, String.valueOf(startMillis), String.valueOf(endMillis)})) {
-            if (cursor.moveToFirst()) {
-                return cursor.getLong(0);
-            }
+    private static final String VISIBLE_RANGE = "occurred_at>=? AND occurred_at<? AND confirm_status<>"
+            + Transaction.CONFIRM_IGNORED;
+    // 退款按退款记录自身的发生时间和分类冲减一次，包含待确认账单。
+    private static final String EXPENSE_RANGE = VISIBLE_RANGE + " AND type IN ('expense','refund')";
+    private static final String NET_CENTS = "SUM(CASE WHEN type='refund' THEN -amount_cents ELSE amount_cents END)";
+    private static final String CATEGORY_KEY = "COALESCE(NULLIF(TRIM(category), ''), '其它')";
+    private static final String CATEGORY_RANGE = EXPENSE_RANGE + " AND " + CATEGORY_KEY
+            + "=COALESCE(NULLIF(TRIM(?), ''), '其它')";
+
+    private long sumCents(String sql, String... args) {
+        try (Cursor cursor = getReadableDatabase().rawQuery(sql, args)) {
+            return cursor.moveToFirst() && !cursor.isNull(0) ? cursor.getLong(0) : 0L;
         }
-        return 0;
     }
 
-    /**
-     * 净支出统计：所有支出扣除同周期退款（按同分类冲减支出语义，保证 结余 = 收入 - 净支出 与账户实际增减一致）。
-     */
+    long sumBetween(String type, long startMillis, long endMillis) {
+        return sumCents("SELECT SUM(amount_cents) FROM transactions WHERE " + VISIBLE_RANGE + " AND type=?",
+                String.valueOf(startMillis), String.valueOf(endMillis), type);
+    }
+
     long netExpenseBetween(long startMillis, long endMillis) {
-        try (Cursor cursor = getReadableDatabase().rawQuery(
-                "SELECT COALESCE(SUM(CASE WHEN type='expense' THEN amount_cents WHEN type='refund' THEN -amount_cents ELSE 0 END), 0) "
-                        + "FROM transactions WHERE type IN ('expense','refund') AND occurred_at>=? AND occurred_at<? AND confirm_status<>2",
-                new String[]{String.valueOf(startMillis), String.valueOf(endMillis)})) {
-            if (cursor.moveToFirst()) {
-                return cursor.getLong(0);
-            }
-        }
-        return 0;
+        return sumCents("SELECT " + NET_CENTS + " FROM transactions WHERE " + EXPENSE_RANGE,
+                String.valueOf(startMillis), String.valueOf(endMillis));
     }
 
     long refundSumBetween(long startMillis, long endMillis) {
@@ -1728,29 +1707,39 @@ final class TransactionStore extends SQLiteOpenHelper {
     }
 
     long categoryExpenseBetween(String category, long startMillis, long endMillis) {
+        return sumCents("SELECT " + NET_CENTS + " FROM transactions WHERE " + CATEGORY_RANGE,
+                String.valueOf(startMillis), String.valueOf(endMillis), category == null ? "" : category);
+    }
+
+    ExpenseBreakdown expenseBreakdownBetween(long startMillis, long endMillis) {
+        List<ExpenseBreakdown.Group> groups = new ArrayList<>();
         try (Cursor cursor = getReadableDatabase().rawQuery(
-                "SELECT COALESCE(SUM(CASE WHEN type='expense' THEN amount_cents WHEN type='refund' THEN -amount_cents ELSE 0 END), 0) "
-                        + "FROM transactions WHERE type IN ('expense','refund') AND category=? AND occurred_at>=? AND occurred_at<? AND confirm_status<>2",
-                new String[]{category, String.valueOf(startMillis), String.valueOf(endMillis)})) {
-            if (cursor.moveToFirst()) {
-                return cursor.getLong(0);
+                "SELECT " + CATEGORY_KEY + " AS cat, " + NET_CENTS + " AS total, "
+                        + "SUM(CASE WHEN type='refund' THEN amount_cents ELSE 0 END), COUNT(*) "
+                        + "FROM transactions WHERE " + EXPENSE_RANGE + " GROUP BY cat ORDER BY total DESC, cat",
+                new String[]{String.valueOf(startMillis), String.valueOf(endMillis)})) {
+            while (cursor.moveToNext()) {
+                groups.add(new ExpenseBreakdown.Group(cursor.getString(0), cursor.getLong(1),
+                        cursor.getLong(2), cursor.getInt(3)));
             }
         }
-        return 0;
+        return new ExpenseBreakdown(groups);
     }
 
     Map<String, Long> expenseByCategoryBetween(long startMillis, long endMillis) {
         Map<String, Long> results = new LinkedHashMap<>();
-        try (Cursor cursor = getReadableDatabase().rawQuery(
-                "SELECT CASE WHEN category IS NULL OR TRIM(category)='' THEN '其它' ELSE TRIM(category) END AS cat, "
-                        + "COALESCE(SUM(CASE WHEN type='expense' THEN amount_cents WHEN type='refund' THEN -amount_cents ELSE 0 END), 0) AS total "
-                        + "FROM transactions "
-                        + "WHERE type IN ('expense','refund') AND occurred_at>=? AND occurred_at<? AND confirm_status<>2 "
-                        + "GROUP BY cat HAVING total <> 0 ORDER BY total DESC",
-                new String[]{String.valueOf(startMillis), String.valueOf(endMillis)})) {
-            while (cursor.moveToNext()) {
-                results.put(cursor.getString(0), cursor.getLong(1));
-            }
+        for (ExpenseBreakdown.Group group : expenseBreakdownBetween(startMillis, endMillis).groups) {
+            results.put(group.name, group.netCents);
+        }
+        return results;
+    }
+
+    List<Transaction> categoryTransactionsBetween(String category, long startMillis, long endMillis) {
+        List<Transaction> results = new ArrayList<>();
+        try (Cursor cursor = getReadableDatabase().query("transactions", null, CATEGORY_RANGE,
+                new String[]{String.valueOf(startMillis), String.valueOf(endMillis), category == null ? "" : category},
+                null, null, "occurred_at DESC, id DESC")) {
+            while (cursor.moveToNext()) results.add(fromCursor(cursor));
         }
         return results;
     }
@@ -3438,6 +3427,15 @@ final class TransactionStore extends SQLiteOpenHelper {
     }
 
     boolean confirmTransaction(long id, String category, String purposeTag, String note, boolean learnHabit) {
+        return confirm(id, new Purpose(category, purposeTag), note, learnHabit, null, false);
+    }
+
+    boolean confirmPurpose(Transaction expected, Purpose purpose, String note, boolean create) {
+        return confirm(expected.id, purpose, note, true, expected, create);
+    }
+
+    private boolean confirm(long id, Purpose purpose, String note, boolean learnHabit,
+                            Transaction expected, boolean create) {
         if (id <= 0) {
             return false;
         }
@@ -3449,10 +3447,11 @@ final class TransactionStore extends SQLiteOpenHelper {
                 return false;
             }
             long now = System.currentTimeMillis();
-            String cleanCategory = category == null || category.trim().length() == 0
-                    ? (old.category == null ? "" : old.category)
-                    : category.trim();
-            String cleanTag = purposeTag == null ? "" : purposeTag.trim();
+            if (expected != null && (!old.type.equals(expected.type)
+                    || old.confirmStatus != expected.confirmStatus)) return false;
+            if (create && !addPurpose(old.type, purpose)) return false;
+            String cleanCategory = purpose.category.isEmpty() ? old.category : purpose.category;
+            String cleanTag = "refund".equals(old.type) ? "退款" : purpose.tag;
             ContentValues values = new ContentValues();
             values.put("category", cleanCategory);
             values.put("confirm_tag", cleanTag);
@@ -3470,16 +3469,10 @@ final class TransactionStore extends SQLiteOpenHelper {
             if (rows <= 0) {
                 return false;
             }
-            if (learnHabit && old.confirmStatus == Transaction.CONFIRM_PENDING
-                    && cleanTag.length() > 0
-                    && ("expense".equals(old.type) || "income".equals(old.type) || "refund".equals(old.type))) {
-                String merchantKey = normalizeMerchantKey(old.merchant, old.sourceApp);
-                int timeSlot = computeTimeSlot(old.occurredAt > 0 ? old.occurredAt : now);
-                int amountBucket = computeAmountBucket(old.amountCents);
-                recordHabitOn(db, merchantKey, timeSlot, amountBucket, cleanCategory, cleanTag, now);
-                if (merchantKey.length() > 0) {
-                    recordHabitOn(db, "", timeSlot, amountBucket, cleanCategory, cleanTag, now);
-                }
+            if (learnHabit && old.confirmStatus == Transaction.CONFIRM_PENDING) {
+                old.category = cleanCategory;
+                old.confirmTag = cleanTag;
+                if (HabitStore.shouldLearn(null, old)) HabitStore.learn(db, old);
             }
             db.setTransactionSuccessful();
             return true;
@@ -3715,60 +3708,13 @@ final class TransactionStore extends SQLiteOpenHelper {
         return copy;
     }
 
-    List<SmartHabit> querySmartHabits(String merchantKey, int timeSlot, int amountBucket) {
-        ArrayList<SmartHabit> results = new ArrayList<>();
-        String key = merchantKey == null ? "" : merchantKey.trim();
-        String sql = "SELECT id, merchant_key, time_slot, amount_bucket, category, purpose_tag, hit_count, last_used_at, "
-                + "((CASE WHEN merchant_key=? THEN 4 ELSE 0 END)"
-                + " + (CASE WHEN time_slot=? THEN 2 ELSE 0 END)"
-                + " + (CASE WHEN amount_bucket=? THEN 2 ELSE 0 END)) AS score "
-                + "FROM smart_habits "
-                + "WHERE merchant_key=? OR merchant_key='' OR time_slot=? OR amount_bucket=? "
-                + "ORDER BY score DESC, hit_count DESC, last_used_at DESC, id DESC";
-        try (Cursor cursor = getReadableDatabase().rawQuery(sql, new String[]{
-                key, String.valueOf(timeSlot), String.valueOf(amountBucket),
-                key, String.valueOf(timeSlot), String.valueOf(amountBucket)
-        })) {
-            while (cursor.moveToNext()) {
-                SmartHabit habit = new SmartHabit();
-                habit.id = cursor.getLong(cursor.getColumnIndexOrThrow("id"));
-                habit.merchantKey = cursor.getString(cursor.getColumnIndexOrThrow("merchant_key"));
-                habit.timeSlot = cursor.getInt(cursor.getColumnIndexOrThrow("time_slot"));
-                habit.amountBucket = cursor.getInt(cursor.getColumnIndexOrThrow("amount_bucket"));
-                habit.category = cursor.getString(cursor.getColumnIndexOrThrow("category"));
-                habit.purposeTag = cursor.getString(cursor.getColumnIndexOrThrow("purpose_tag"));
-                habit.hitCount = cursor.getInt(cursor.getColumnIndexOrThrow("hit_count"));
-                habit.lastUsedAt = cursor.getLong(cursor.getColumnIndexOrThrow("last_used_at"));
-                results.add(habit);
-            }
-        }
-        return results;
-    }
-
-    List<SmartHabit> queryMerchantHabits(String merchantKey) {
-        ArrayList<SmartHabit> results = new ArrayList<>();
-        String key = merchantKey == null ? "" : merchantKey.trim();
-        if (key.isEmpty()) return results;
-        try (Cursor cursor = getReadableDatabase().query(
-                "smart_habits", null, "merchant_key=?", new String[]{key},
-                null, null, "hit_count DESC, last_used_at DESC, id DESC")) {
-            while (cursor.moveToNext()) {
-                results.add(smartHabitFromCursor(cursor));
-            }
-        }
-        return results;
+    List<SmartHabit> queryMerchantHabits(String type, String merchantKey) {
+        return HabitStore.query(getReadableDatabase(), "type=? AND merchant_key=?",
+                new String[]{type, merchantKey}, null);
     }
 
     List<SmartHabit> queryAllSmartHabits() {
-        ArrayList<SmartHabit> results = new ArrayList<>();
-        try (Cursor cursor = getReadableDatabase().query(
-                "smart_habits", null, "merchant_key<>''", null,
-                null, null, "hit_count DESC, last_used_at DESC, id DESC", "120")) {
-            while (cursor.moveToNext()) {
-                results.add(smartHabitFromCursor(cursor));
-            }
-        }
-        return results;
+        return HabitStore.query(getReadableDatabase(), "merchant_key<>''", null, "120");
     }
 
     boolean deleteSmartHabit(long id) {
@@ -3777,29 +3723,7 @@ final class TransactionStore extends SQLiteOpenHelper {
     }
 
     void learnFromEdit(Transaction tx) {
-        if (tx == null || tx.amountCents <= 0) return;
-        if (!("expense".equals(tx.type) || "income".equals(tx.type) || "refund".equals(tx.type))) return;
-        if (!SmartPurposePredictor.hasExplicitMerchant(tx.merchant, tx.sourceApp)) return;
-        String cat = tx.category == null ? "" : tx.category.trim();
-        if (cat.isEmpty() || "其它".equals(cat)) return;
-        String tag = (tx.confirmTag != null && !tx.confirmTag.trim().isEmpty()) ? tx.confirmTag.trim() : cat;
-        String merchantKey = normalizeMerchantKey(tx.merchant, tx.sourceApp);
-        if (merchantKey.isEmpty()) return;
-        long when = tx.occurredAt > 0 ? tx.occurredAt : System.currentTimeMillis();
-        recordSmartHabit(merchantKey, computeTimeSlot(when), computeAmountBucket(tx.amountCents), cat, tag);
-    }
-
-    private SmartHabit smartHabitFromCursor(Cursor cursor) {
-        SmartHabit habit = new SmartHabit();
-        habit.id = cursor.getLong(cursor.getColumnIndexOrThrow("id"));
-        habit.merchantKey = cursor.getString(cursor.getColumnIndexOrThrow("merchant_key"));
-        habit.timeSlot = cursor.getInt(cursor.getColumnIndexOrThrow("time_slot"));
-        habit.amountBucket = cursor.getInt(cursor.getColumnIndexOrThrow("amount_bucket"));
-        habit.category = cursor.getString(cursor.getColumnIndexOrThrow("category"));
-        habit.purposeTag = cursor.getString(cursor.getColumnIndexOrThrow("purpose_tag"));
-        habit.hitCount = cursor.getInt(cursor.getColumnIndexOrThrow("hit_count"));
-        habit.lastUsedAt = cursor.getLong(cursor.getColumnIndexOrThrow("last_used_at"));
-        return habit;
+        if (HabitStore.shouldLearn(null, tx)) HabitStore.learn(getWritableDatabase(), tx);
     }
 
     static final class MerchantStat {
@@ -3903,18 +3827,6 @@ final class TransactionStore extends SQLiteOpenHelper {
             insight.topMerchants.add(merchants.get(i));
         }
         return insight;
-    }
-
-    void recordSmartHabit(String merchantKey, int timeSlot, int amountBucket, String category, String purposeTag) {
-        SQLiteDatabase db = getWritableDatabase();
-        db.beginTransaction();
-        try {
-            recordHabitOn(db, merchantKey == null ? "" : merchantKey.trim(), timeSlot, amountBucket,
-                    category, purposeTag, System.currentTimeMillis());
-            db.setTransactionSuccessful();
-        } finally {
-            db.endTransaction();
-        }
     }
 
     BudgetProgress currentMonthBudgetProgress(String category, long nowMs) {
@@ -4057,27 +3969,6 @@ final class TransactionStore extends SQLiteOpenHelper {
         return cleaned;
     }
 
-    private void recordHabitOn(SQLiteDatabase db, String merchantKey, int timeSlot, int amountBucket,
-            String category, String purposeTag, long now) {
-        String key = merchantKey == null ? "" : merchantKey.trim();
-        String cat = category == null ? "" : category;
-        String tag = purposeTag == null ? "" : purposeTag;
-        ContentValues values = new ContentValues();
-        values.put("merchant_key", key);
-        values.put("time_slot", timeSlot);
-        values.put("amount_bucket", amountBucket);
-        values.put("category", cat);
-        values.put("purpose_tag", tag);
-        values.put("hit_count", 1);
-        values.put("last_used_at", now);
-        long id = db.insertWithOnConflict("smart_habits", null, values, SQLiteDatabase.CONFLICT_IGNORE);
-        if (id == -1L) {
-            db.execSQL("UPDATE smart_habits SET hit_count=hit_count+1, last_used_at=?, category=?, purpose_tag=? "
-                            + "WHERE merchant_key=? AND time_slot=? AND amount_bucket=? AND purpose_tag=?",
-                    new Object[]{now, cat, tag, key, timeSlot, amountBucket, tag});
-        }
-    }
-
     private Budget findCurrentBudget(SQLiteDatabase db, String category, long nowMillis, boolean total) {
         String catCond = total ? "(category IS NULL OR category='' OR category=?)" : "category=?";
         String whereCur = "period='month' AND start_at<=? AND end_at>? AND " + catCond;
@@ -4140,7 +4031,7 @@ final class TransactionStore extends SQLiteOpenHelper {
         return "已确认";
     }
 
-    private static long[] monthRange(long millis) {
+    static long[] monthRange(long millis) {
         Calendar start = Calendar.getInstance();
         start.setTimeInMillis(millis);
         start.set(Calendar.DAY_OF_MONTH, 1);
@@ -4159,6 +4050,7 @@ final class TransactionStore extends SQLiteOpenHelper {
 
     static final class SmartHabit {
         long id;
+        String type;
         String merchantKey;
         int timeSlot;
         int amountBucket;
@@ -4492,15 +4384,7 @@ final class TransactionStore extends SQLiteOpenHelper {
     }
 
     static long[] currentMonthRange() {
-        Calendar start = Calendar.getInstance();
-        start.set(Calendar.DAY_OF_MONTH, 1);
-        start.set(Calendar.HOUR_OF_DAY, 0);
-        start.set(Calendar.MINUTE, 0);
-        start.set(Calendar.SECOND, 0);
-        start.set(Calendar.MILLISECOND, 0);
-        Calendar end = (Calendar) start.clone();
-        end.add(Calendar.MONTH, 1);
-        return new long[]{start.getTimeInMillis(), end.getTimeInMillis()};
+        return monthRange(System.currentTimeMillis());
     }
 
     static String formatDateTime(long millis) {
