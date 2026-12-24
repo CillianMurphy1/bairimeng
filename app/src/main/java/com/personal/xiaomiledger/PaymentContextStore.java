@@ -2,6 +2,8 @@ package com.personal.xiaomiledger;
 
 import android.content.Context;
 import android.content.SharedPreferences;
+import java.util.ArrayList;
+import java.util.List;
 
 /** Independent wallet contexts, always timestamped with wall clock at observation time. */
 final class PaymentContextStore {
@@ -43,7 +45,8 @@ final class PaymentContextStore {
             return;
         }
         if (!containsAny(raw, "支付", "付款", "消费", "转账", "收款", "确认收款", "到账", "退款", "红包",
-                "付款方式", "支付方式", "卡号", "交易详情", "资金来源", "余额宝", "转入", "转出", "提现", "充值")) return;
+                "付款方式", "支付方式", "卡号", "交易详情", "资金来源", "余额宝", "转入", "转出", "提现", "充值",
+                "提交订单", "确认订单", "实付款", "实付")) return;
 
         String account;
         try (TransactionStore store = new TransactionStore(context)) {
@@ -55,6 +58,26 @@ final class PaymentContextStore {
                 ? PaymentParser.parseRawText(packageName, raw, now)
                 : PaymentParser.parsePaymentPreviewContext(packageName, raw, now);
         if (parsed == null || parsed.amountCents <= 0) {
+            // 淘宝“支付成功”页本身未展示金额时，若刚从提交订单/支付宝内嵌收银台跳转而来，继承已有金额并升级为结果态
+            if (fromResult && "淘宝".equals(platform)
+                    && parsed != null && parsed.amountCents == 0L) {
+                long prevSeen = prefs.getLong(platform + ".seen", 0L);
+                long prevAmt = prefs.getLong(platform + ".amount", 0L);
+                long cashierAt = prefs.getLong(platform + ".cashier_at", 0L);
+                if (prevAmt > 0 && now - prevSeen >= 0 && now - prevSeen <= ZERO_AMOUNT_BANK_WINDOW_MS
+                        && cashierAt > 0 && now - cashierAt >= 0 && now - cashierAt <= ZERO_AMOUNT_BANK_WINDOW_MS) {
+                    SharedPreferences.Editor editor = prefs.edit()
+                            .putLong(platform + ".seen", now)
+                            .putBoolean(platform + ".from_result", true)
+                            .putString(platform + ".raw", raw);
+                    if (!"未确认账户".equals(account)) {
+                        editor.putString(platform + ".account", account)
+                                .putBoolean(platform + ".explicit_wallet", explicitWallet);
+                    }
+                    editor.apply();
+                    return;
+                }
+            }
             // 预览页切换付款方式后若仅刷新了“付款方式：XX银行”片段（未包含金额），更新已有新鲜上下文的账户
             if (!fromResult
                     && ClassificationRules.hasExplicitPaymentMethodField(raw)
@@ -113,7 +136,7 @@ final class PaymentContextStore {
             }
         }
 
-        prefs.edit()
+        SharedPreferences.Editor editor = prefs.edit()
                 .putLong(platform + ".seen", now)
                 .putLong(platform + ".amount", parsed.amountCents)
                 .putString(platform + ".account", effectiveAccount)
@@ -122,15 +145,45 @@ final class PaymentContextStore {
                 .putString(platform + ".raw", raw)
                 .putBoolean(platform + ".from_result", effectiveFromResult)
                 .putBoolean(platform + ".explicit_wallet", effectiveExplicitWallet)
-                .putBoolean(platform + ".switched", effectiveSwitched)
-                .apply();
+                .putBoolean(platform + ".switched", effectiveSwitched);
+        // 若用户在确认订单页修改了商品/数量导致金额变化（且当前并非收银台），清空旧收银台进入标记，避免未点支付误匹配
+        boolean isCashierSheet = containsAny(raw, "确认付款", "立即付款", "立即支付", "确认支付",
+                "确认并付款", "支付宝付款", "付款方式", "支付方式", "支付密码", "指纹", "面容", "免密支付");
+        if (!fromResult && !isCashierSheet && prevAmount > 0 && prevAmount != parsed.amountCents) {
+            editor.remove(platform + ".cashier_at");
+        }
+        editor.apply();
+    }
+
+    /** 记录用户已从订单确认页真正进入支付宝/淘宝支付收银台（哪怕收银台窗口开启 FLAG_SECURE 无文本）。 */
+    static synchronized void markCashierEntered(Context context, String platform, long now) {
+        if (context == null || platform == null || platform.isEmpty()) return;
+        SharedPreferences prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        SharedPreferences.Editor editor = prefs.edit().putLong(platform + ".cashier_at", now);
+        long prevSeen = prefs.getLong(platform + ".seen", 0L);
+        long prevAmt = prefs.getLong(platform + ".amount", 0L);
+        if (prevAmt > 0 && prevSeen > 0 && now - prevSeen >= 0 && now - prevSeen <= 60_000L) {
+            editor.putLong(platform + ".seen", now);
+        }
+        editor.apply();
+    }
+
+    static synchronized boolean hasEnteredCashierRecently(Context context, String platform, long now) {
+        if (context == null || platform == null || platform.isEmpty()) return false;
+        SharedPreferences prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        long cashierAt = prefs.getLong(platform + ".cashier_at", 0L);
+        return cashierAt > 0 && now >= cashierAt && now - cashierAt <= ZERO_AMOUNT_BANK_WINDOW_MS;
     }
 
     static synchronized void clearUnconfirmedDraft(Context context, String platform) {
         if (context == null || platform == null || platform.isEmpty()) return;
         SharedPreferences prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
         if (!prefs.getBoolean(platform + ".from_result", false)) {
-            prefs.edit().remove(platform + ".seen").remove(platform + ".amount").apply();
+            prefs.edit()
+                    .remove(platform + ".seen")
+                    .remove(platform + ".amount")
+                    .remove(platform + ".cashier_at")
+                    .apply();
         }
     }
 
@@ -146,16 +199,29 @@ final class PaymentContextStore {
         }
 
         String bankAccount = resolveBankAccount(context, payment);
-        String selected = "";
-        for (String platform : new String[]{"微信", "支付宝", "云闪付"}) {
-            if (!matchesBankToWalletContext(prefs, platform, payment, bankAccount)) continue;
-            if (!selected.isEmpty()) return payment; // Ambiguous same-amount contexts: keep bank evidence intact.
-            selected = platform;
+        List<String> matched = new ArrayList<>();
+        for (String platform : new String[]{"微信", "支付宝", "淘宝", "云闪付"}) {
+            if (matchesBankToWalletContext(prefs, platform, payment, bankAccount)) {
+                matched.add(platform);
+            }
         }
-        if (!selected.isEmpty()) {
+        if (matched.size() == 1) {
+            String selected = matched.get(0);
             mergeWalletIntoBank(prefs, selected, payment);
             // A cached purchase can enrich only one bank movement, never a second equal-sized debit.
-            prefs.edit().remove(selected + ".seen").apply();
+            prefs.edit().remove(selected + ".seen").remove(selected + ".cashier_at").apply();
+        } else if (matched.size() == 2 && matched.contains("淘宝") && matched.contains("支付宝")) {
+            // 淘宝内嵌支付宝收银台下单时，淘宝与支付宝可能缓存同一笔同金额交易，并非多笔歧义
+            long tbAmt = prefs.getLong("淘宝.amount", 0L);
+            long aliAmt = prefs.getLong("支付宝.amount", 0L);
+            if (tbAmt > 0 && tbAmt == aliAmt) {
+                String selected = prefs.getBoolean("支付宝.from_result", false) ? "支付宝" : "淘宝";
+                mergeWalletIntoBank(prefs, selected, payment);
+                prefs.edit()
+                        .remove("淘宝.seen").remove("淘宝.cashier_at")
+                        .remove("支付宝.seen").remove("支付宝.cashier_at")
+                        .apply();
+            }
         }
         return payment;
     }
@@ -171,6 +237,21 @@ final class PaymentContextStore {
         long cachedAmount = prefs.getLong(platform + ".amount", 0L);
         if (cachedAmount <= 0 || (payment.amountCents > 0 && cachedAmount != payment.amountCents)) return;
         if (payment.occurredAt > 0 && Math.abs(payment.occurredAt - seen) > MAX_AGE_MS) return;
+
+        // 淘宝支付成功页本身未显示金额时，若 30 秒内刚经过支付收银台，自动继承收银台/确认订单实付金额
+        if (payment.amountCents <= 0 && "淘宝".equals(platform) && age <= PREVIEW_WALLET_MAX_AGE_MS) {
+            long cashierAt = prefs.getLong(platform + ".cashier_at", 0L);
+            if (cashierAt > 0 && now - cashierAt >= 0 && now - cashierAt <= ZERO_AMOUNT_BANK_WINDOW_MS) {
+                payment.amountCents = cachedAmount;
+                String formatted = PaymentParser.formatMoney(cachedAmount);
+                if (payment.rawText != null && !payment.rawText.contains(formatted)) {
+                    payment.rawText = payment.rawText + " 实付¥" + formatted;
+                }
+                if (payment.notificationKey != null && payment.notificationKey.contains(":0:")) {
+                    payment.notificationKey = payment.notificationKey.replace(":0:", ":" + cachedAmount + ":");
+                }
+            }
+        }
 
         String cachedAccount = prefs.getString(platform + ".account", "");
         String cachedMerchant = prefs.getString(platform + ".merchant", "");
@@ -318,13 +399,16 @@ final class PaymentContextStore {
                     || containsAny(cachedRaw, "支付成功", "付款成功", "消费成功", "交易成功", "交易完成",
                     "付款完成", "支付完成", "已支付", "银联交易详情", "退款到账", "已退款",
                     "确认收款", "待对方收款", "朋友收款", "转账成功", "已转账", "已发起转账", "转账已发起", "将退还给你");
-            // 微信转账/发红包时，支付密码与指纹确认弹窗常受系统 FLAG_SECURE 隔离，但前一步的“转账金额/塞钱进红包”页面
-            // 始终可读；当真实银行 0 金额动账提醒在 25 秒内紧随到达时，银行动账本身即可证明付款已成交。
+            // 微信转账/发红包、淘宝内嵌支付宝收银台支付时，密码/指纹弹窗可能受系统 FLAG_SECURE 隔离，但前一步的
+            // “转账金额/塞钱进红包/确认订单+进入收银台”始终可读；当真实银行 0 金额动账提醒在 25 秒内紧随到达时，银行动账本身即可证明付款已成交。
+            long cashierAt = prefs.getLong(platform + ".cashier_at", 0L);
+            boolean enteredCashier = cashierAt > 0 && now - cashierAt >= 0 && now - cashierAt <= ZERO_AMOUNT_BANK_WINDOW_MS;
             boolean freshConfirmSheet = !resultScreen && age <= 25_000L
                     && (sameBank || "未确认账户".equals(cachedAccount))
-                    && containsAny(cachedRaw, "支付密码", "请输入支付密码", "使用密码", "指纹", "面容",
-                    "确认支付", "确认付款", "立即支付", "立即付款", "塞钱进红包",
-                    "转账金额", "转账给", "添加转账说明", "微信转账");
+                    && (containsAny(cachedRaw, "支付密码", "请输入支付密码", "使用密码", "指纹", "面容",
+                    "确认支付", "确认付款", "立即支付", "立即付款", "确认并付款", "支付宝付款", "免密支付",
+                    "塞钱进红包", "转账金额", "转账给", "添加转账说明", "微信转账")
+                    || (enteredCashier && containsAny(cachedRaw, "提交订单", "确认订单", "付款方式", "支付方式", "合计", "实付")));
             if (age > ZERO_AMOUNT_BANK_WINDOW_MS || (!resultScreen && !freshConfirmSheet)) return false;
             return sameBank || "未确认账户".equals(cachedAccount)
                     || (RecentPaymentGate.isWalletAccountForPlatform(cachedAccount, platform) && !cachedFromResult);
@@ -411,6 +495,7 @@ final class PaymentContextStore {
     private static String platform(String pkg) {
         if ("com.tencent.mm".equals(pkg)) return "微信";
         if ("com.eg.android.AlipayGphone".equals(pkg)) return "支付宝";
+        if ("com.taobao.taobao".equals(pkg)) return "淘宝";
         if ("com.unionpay".equals(pkg)) return "云闪付";
         return "";
     }

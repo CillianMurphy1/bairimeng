@@ -115,6 +115,8 @@ final class PaymentParser {
             "(?:实付金额|实付款|实付|实际支付|实际付款|实扣金额|实扣|支付金额|付款金额|扣款金额|消费金额|交易金额|转账金额|支出金额|入账金额|到账金额|退款金额|退还金额|转入金额|转出金额|提现金额|充值金额|转入成功|成功转入|转出成功|转出申请已提交|提现成功|提现申请已提交)[:：\\s\\-−]*(?:人民币|RMB|CNY|￥|¥)?\\s*([0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\\.([0-9]{1,2}))?(?![0-9,.])\\s*元?");
     private static final Pattern FALLBACK_LABELED_AMOUNT_PATTERN = Pattern.compile(
             "(?:订单金额|商品金额|合计|共计|总计|应付)[:：\\s]*(?:人民币|RMB|CNY|￥|¥)?\\s*([0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\\.([0-9]{1,2}))?(?![0-9,.])\\s*元?");
+    private static final Pattern TOTAL_LABELED_AMOUNT_PATTERN = Pattern.compile(
+            "(?:合计|共计|总计|应付)[:：\\s]*(?:人民币|RMB|CNY|￥|¥)?\\s*([0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\\.([0-9]{1,2}))?(?![0-9,.])\\s*元?");
     private static final Pattern RED_PACKET_SUBMIT_AMOUNT = Pattern.compile(
             "(?:¥|￥|人民币|RMB|CNY)?\\s*([0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\\.([0-9]{1,2}))?(?![0-9,.])\\s*元?\\s*塞钱进红包");
     private static final Pattern RED_PACKET_TOTAL_AMOUNT = Pattern.compile(
@@ -129,7 +131,8 @@ final class PaymentParser {
     private static final Pattern MERCHANT_TRANSFER_WAIT = Pattern.compile("(?:待|等待)\\s*([^，,。；;\\n¥￥]{1,24}?)\\s*(?:确认收款|收款)");
     private static final Pattern MERCHANT_LABEL = Pattern.compile("(?:商户名称|商户|收款方|对方|店铺|商家)[:：\\s]+([^，,。；;\\n]{2,24})");
     private static final Pattern MERCHANT_AT_SHOP = Pattern.compile("(?:在|于)([^，,。；;\\n0-9]{2,20}?)(?:消费|支付|付款|扣款|刷卡|扫码)");
-    private static final Pattern TAOBAO_SUCCESS_TITLE = Pattern.compile("支付成功\\s+(.{2,50}?)(?:\\s+查看订单|\\s+本单奖励|\\s+该宝贝|$)");
+    private static final Pattern TRANSIT_ROUTE_PATTERN = Pattern.compile("([^\\s:：,，;；]{1,20}\\s*(?:->|→|—>|-->)\\s*[^\\s:：,，;；]{1,20})");
+    private static final Pattern TAOBAO_SUCCESS_TITLE = Pattern.compile("支付成功\\s+(.{2,50}?)(?:\\s+查看订单|\\s+返回首页|\\s+继续逛逛|\\s+本单奖励|\\s+该宝贝|$)");
     private static final Pattern OBSERVED_THIRD_PARTY_FINANCE_PATTERN = Pattern.compile(
             "(?:你|您)\\s*关注的\\s*@?[^，,。；;\\n]{0,60}(?:有\\s*(?:1|一)\\s*笔|黄金交易|买入|卖出|买金|卖金|支付|付款|收入|支出|到账)");
     private static final Pattern OBSERVED_SOCIAL_FINANCE_PATTERN = Pattern.compile(
@@ -264,7 +267,7 @@ final class PaymentParser {
         }
         boolean goldNotice = isGoldTradeNotice(raw);
         Long amountCents = "com.taobao.taobao".equals(packageName)
-                ? findLabeledAmount(raw)
+                ? findTaobaoAmount(raw, false)
                 : (goldNotice ? findGoldAmount(raw)
                 : (transitCardPackage ? findAmount(raw) : ((isBankPackage(packageName) || bankMovementPackage) ? findBankAmount(raw) : findPreferredAmount(raw))));
         if (amountCents == null && isWechatPackage(packageName)
@@ -333,8 +336,13 @@ final class PaymentParser {
         }
         boolean watchedPackage = WATCHED_PACKAGES.contains(packageName);
         boolean merchantApp = isMerchantAppPackage(packageName);
-        if (merchantApp && !isExplicitMerchantPaymentOrRefund(raw)) {
-            return null;
+        if (merchantApp) {
+            boolean taobaoAllowed = "com.taobao.taobao".equals(packageName)
+                    && (isExplicitTaobaoPaymentResultScreen(raw)
+                    || (allowPaymentPasswordSheet && isTaobaoCheckoutOrCashierPreview(raw)));
+            if (!taobaoAllowed && !isExplicitMerchantPaymentOrRefund(raw)) {
+                return null;
+            }
         }
         boolean bankMovementPackage = !watchedPackage && looksLikeBankMovement(raw);
         boolean transitCardPackage = isTransitCardNotification(packageName, raw);
@@ -355,12 +363,16 @@ final class PaymentParser {
         if (type == null && (isBankPackage(packageName) || bankMovementPackage) && looksLikeBankMovement(raw)) {
             type = "expense";
         }
+        if (type == null && allowPaymentPasswordSheet && "com.taobao.taobao".equals(packageName)
+                && isTaobaoCheckoutOrCashierPreview(raw)) {
+            type = "expense";
+        }
         if (type == null) {
             return null;
         }
         boolean goldNotice = isGoldTradeNotice(raw);
         Long amountCents = "com.taobao.taobao".equals(packageName)
-                ? findLabeledAmount(raw)
+                ? findTaobaoAmount(raw, allowPaymentPasswordSheet)
                 : (goldNotice ? findGoldAmount(raw)
                 : (transitCardPackage ? findAmount(raw) : ((isBankPackage(packageName) || bankMovementPackage) ? findBankAmount(raw) : findPreferredAmount(raw))));
         if (amountCents == null && isWechatPackage(packageName)
@@ -610,6 +622,59 @@ final class PaymentParser {
                 "支付金额", "车费已扣", "已自动扣款", "退款成功", "退款到账", "已退款", "原路退回");
     }
 
+    /** 截断淘宝“猜你喜欢/为你推荐”等底栏商品推荐，防止推荐价或营销词污染真实支付页。 */
+    static String taobaoPrimarySection(String raw) {
+        if (raw == null || raw.isEmpty()) return "";
+        String[] cutMarkers = {"猜你喜欢", "为你推荐", "看了又看", "更多好物", "相似推荐", "大家都在买", "你可能还喜欢"};
+        int cut = raw.length();
+        for (String marker : cutMarkers) {
+            int idx = raw.indexOf(marker);
+            if (idx > 0 && idx < cut) {
+                cut = idx;
+            }
+        }
+        return raw.substring(0, cut).trim();
+    }
+
+    static boolean isTaobaoOrderListOrLogisticsScreen(String raw) {
+        if (raw == null || raw.isEmpty()) return false;
+        if (containsAny(raw, "释放刷新", "松开刷新", "全部订单", "交易关闭",
+                "追加评价", "再买一单", "已签收", "已送达", "正在派送", "骑手", "查看物流")) {
+            return true;
+        }
+        int tabHits = 0;
+        if (raw.contains("待付款")) tabHits++;
+        if (raw.contains("待发货")) tabHits++;
+        if (raw.contains("待收货")) tabHits++;
+        if (raw.contains("待评价")) tabHits++;
+        if (raw.contains("退款/售后")) tabHits++;
+        return tabHits >= 2;
+    }
+
+    /** 淘宝真实支付成功/退款结果页（放行下方奖励/优惠/立减文案，但严格排除历史订单列表与待付款页）。 */
+    static boolean isExplicitTaobaoPaymentResultScreen(String raw) {
+        if (raw == null || raw.isEmpty() || isTaobaoOrderListOrLogisticsScreen(raw)) return false;
+        String primary = taobaoPrimarySection(raw);
+        if (containsAny(primary, "待付款", "未支付", "等待付款", "去付款", "立即购买", "加入购物车")) {
+            return false;
+        }
+        return containsAny(primary, "支付成功", "付款成功", "扣款成功", "支付完成", "付款完成",
+                "退款成功", "退款到账", "已退款", "原路退回");
+    }
+
+    /** 淘宝确认订单页（TBBuyActivity）与内嵌支付宝收银台（MspContainerActivity）预览上下文。 */
+    static boolean isTaobaoCheckoutOrCashierPreview(String raw) {
+        if (raw == null || raw.isEmpty() || isTaobaoOrderListOrLogisticsScreen(raw)) return false;
+        String primary = taobaoPrimarySection(raw);
+        if (containsAny(primary, "加入购物车", "立即购买", "领券购买")) {
+            return false;
+        }
+        return containsAny(primary,
+                "确认付款", "立即付款", "立即支付", "确认支付", "确认并付款", "支付宝付款",
+                "支付密码", "请输入支付密码", "付款方式", "支付方式", "免密支付", "指纹支付", "面容支付",
+                "提交订单", "确认订单", "去支付");
+    }
+
     private static boolean isWechatPackage(String packageName) {
         return "com.tencent.mm".equals(packageName);
     }
@@ -649,14 +714,23 @@ final class PaymentParser {
         boolean miWallet = "com.mipay.wallet".equals(packageName) || "com.miui.tsmclient".equals(packageName);
         boolean cardWord = containsAny(raw, "长安通", "互联互通卡")
                 || (miWallet && containsAny(raw, "交通卡", "交通联合", "地铁卡", "公交卡"));
-        return cardWord && containsAny(raw, "地铁", "公交", "充值", "扣费", "消费", "出站", "进站", "刷卡");
+        return cardWord && (containsAny(raw, "地铁", "公交", "充值", "扣费", "消费", "出站", "进站", "刷卡")
+                || isTransitRouteWithAmount(raw));
+    }
+
+    private static boolean isTransitRouteWithAmount(String raw) {
+        if (raw == null || raw.isEmpty() || containsAny(raw, "行程中")) {
+            return false;
+        }
+        return TRANSIT_ROUTE_PATTERN.matcher(raw).find() && findAmount(raw) != null;
     }
 
     private static String detectTransitType(String raw) {
         if (containsAny(raw, "充值", "充值成功", "充值到账", "已充值", "充卡")) {
             return "income";
         }
-        if (containsAny(raw, "地铁", "公交", "扣费", "消费", "出站", "进站", "刷卡")) {
+        if (containsAny(raw, "地铁", "公交", "扣费", "消费", "出站", "进站", "刷卡")
+                || isTransitRouteWithAmount(raw)) {
             return "expense";
         }
         return null;
@@ -785,7 +859,11 @@ final class PaymentParser {
         }
         // 真实已完成的消费/动账/银联详情常附带“银联优惠-¥1.00 + 点击展开更多/点击查看详情”，绝不能误当成促销广告拦截
         boolean completedTx = hasExplicitCompletedTransactionSignal(raw);
-        if (!completedTx
+        boolean activeCheckoutPreview = allowPaymentPasswordSheet && containsAny(raw,
+                "确认付款", "立即付款", "立即支付", "确认支付", "确认并付款", "支付宝付款",
+                "支付密码", "请输入支付密码", "付款方式", "支付方式", "免密支付", "指纹支付", "面容支付",
+                "提交订单", "确认订单", "转账金额", "塞钱进红包");
+        if (!completedTx && !activeCheckoutPreview
                 && containsAny(raw, "优惠", "特惠", "权益", "活动", "卡券", "充值券", "话费券", "流量", "获赠", "赠送", "礼包", "红包雨", "抽奖")
                 && containsAny(raw, "领取", "点击", "链接", "http", "回复", "退订", "用券", "可享", "参与", "规则", "到期")) {
             return true;
@@ -799,13 +877,16 @@ final class PaymentParser {
 
     private static boolean hasExplicitCompletedTransactionSignal(String raw) {
         if (raw == null || raw.isEmpty()) return false;
-        if (containsAny(raw, "邀你", "抽奖", "红包雨", "领券中心", "可享", "最高减", "满减活动", "活动规则")) {
+        if (containsAny(raw, "邀你", "活动规则", "满减活动", "领券中心")) {
             return false;
         }
-        if (containsAny(raw, "支付成功", "付款成功", "消费成功", "交易成功", "交易完成", "付款完成", "支付完成",
-                "扣款成功", "动账提醒", "动账通知", "消费提醒", "银联交易详情", "实付", "实付款",
-                "已支付", "已消费", "已扣款", "退款成功", "退款到账", "原路退回",
-                "转账成功", "已发起转账", "转账已发起", "将退还给你",
+        boolean strongHeader = containsAny(raw, "支付成功", "付款成功", "消费成功", "交易完成",
+                "付款完成", "支付完成", "扣款成功", "银联交易详情", "退款成功", "退款到账", "原路退回");
+        if (!strongHeader && containsAny(raw, "抽奖", "红包雨", "可享", "最高减")) {
+            return false;
+        }
+        if (strongHeader || containsAny(raw, "交易成功", "动账提醒", "动账通知", "消费提醒", "实付", "实付款",
+                "已支付", "已消费", "已扣款", "转账成功", "已发起转账", "转账已发起", "将退还给你",
                 "转账退还", "红包退还", "已退还", "退还通知", "已退回")) {
             return true;
         }
@@ -859,6 +940,48 @@ final class PaymentParser {
             }
             Long cents = centsFromGroups(matcher.group(1), matcher.group(2));
             if (cents != null && cents > 0) {
+                return cents;
+            }
+        }
+        return null;
+    }
+
+    private static Long findTaobaoAmount(String raw, boolean allowPreviewCashier) {
+        String primary = taobaoPrimarySection(raw);
+        if (primary.isEmpty()) return null;
+        Long actual = findActualLabeledAmount(primary);
+        if (actual != null) return actual;
+        boolean cashierOrResult = containsAny(primary,
+                "支付成功", "付款成功", "扣款成功", "支付完成", "付款完成",
+                "确认付款", "立即付款", "立即支付", "确认支付", "确认并付款",
+                "付款方式", "支付方式", "支付密码", "请输入支付密码", "支付宝付款", "免密支付", "指纹支付");
+        if (cashierOrResult) {
+            Long direct = findAmount(primary);
+            if (direct != null) return direct;
+        }
+        Long total = findTotalLabeledAmount(primary);
+        if (total != null) return total;
+        Long fallback = findFallbackLabeledAmount(primary);
+        if (fallback != null) return fallback;
+        if (cashierOrResult) {
+            return findStandaloneDecimalAmount(primary);
+        }
+        if (allowPreviewCashier && containsAny(primary, "提交订单", "确认订单")) {
+            return findAmount(primary);
+        }
+        return null;
+    }
+
+    private static Long findTotalLabeledAmount(String raw) {
+        Matcher matcher = TOTAL_LABELED_AMOUNT_PATTERN.matcher(raw);
+        while (matcher.find()) {
+            int numStart = matcher.start(1);
+            int numEnd = matcher.end(2) >= 0 ? matcher.end(2) : matcher.end(1);
+            if (isInvalidAmountContext(raw, numStart, numEnd, false)) {
+                continue;
+            }
+            Long cents = centsFromGroups(matcher.group(1), matcher.group(2));
+            if (cents != null) {
                 return cents;
             }
         }
@@ -1018,6 +1141,10 @@ final class PaymentParser {
         return false;
     }
 
+    static Long parseAmountGroups(String integerPart, String fractionPart) {
+        return centsFromGroups(integerPart, fractionPart);
+    }
+
     private static Long centsFromGroups(String integerPart, String fractionPart) {
         String integer = integerPart.replace(",", "");
         if (integer.length() > 10) {
@@ -1082,7 +1209,7 @@ final class PaymentParser {
     }
 
     private static String findTaobaoTitle(String raw) {
-        Matcher matcher = TAOBAO_SUCCESS_TITLE.matcher(raw);
+        Matcher matcher = TAOBAO_SUCCESS_TITLE.matcher(taobaoPrimarySection(raw));
         if (matcher.find()) {
             return cleanMerchant(matcher.group(1));
         }
@@ -1107,6 +1234,13 @@ final class PaymentParser {
     private static String findTransitMerchant(String raw) {
         if (raw == null) {
             return "";
+        }
+        Matcher routeMatcher = TRANSIT_ROUTE_PATTERN.matcher(raw);
+        if (routeMatcher.find()) {
+            String route = routeMatcher.group(1).trim();
+            if (!route.isEmpty()) {
+                return route;
+            }
         }
         if (raw.contains("地铁")) return "地铁";
         if (raw.contains("公交")) return "公交";
@@ -1208,9 +1342,9 @@ final class PaymentParser {
 
     static boolean looksPaymentRelated(String rawText) {
         if (rawText == null || rawText.isEmpty()) return false;
-        return containsAny(rawText, "支付", "付款", "消费", "扣款", "入账", "到账", "收款",
-                "退款", "退回", "转账", "转入", "转出", "提现", "充值", "余额宝",
-                "动账", "账户变动", "银行卡", "借记卡", "买金", "卖金", "积存金", "长安通");
+        return containsAny(rawText, "支付", "付款", "消费", "扣款", "支出", "收入", "入账", "到账", "收款",
+                "退款", "退回", "退还", "转账", "转入", "转出", "提现", "充值", "余额宝",
+                "交易", "账单", "动账", "账户变动", "银行卡", "借记卡", "买金", "卖金", "积存金", "长安通");
     }
 
     static String sourceNameForPackage(String packageName) {

@@ -1087,7 +1087,7 @@ final class TransactionStore extends SQLiteOpenHelper {
                 Transaction tx = fromCursor(cursor);
                 String text = ((tx.rawText == null ? "" : tx.rawText) + " " + (tx.note == null ? "" : tx.note));
                 if (RecentPaymentGate.bankIsOfflinePhysicalCard(text)) continue;
-                if (containsAny(text, "云闪付")) continue;
+                if (containsAny(text, "云闪付", "淘宝", "天猫")) continue;
                 if (toAlipay && containsAny(text, "微信", "财付通")) continue;
                 if (!toAlipay && containsAny(text, "支付宝", "蚂蚁", "余额宝")) continue;
                 boolean matches = looksLikeInternalTransferOut(text, toWallet, true)
@@ -1324,7 +1324,7 @@ final class TransactionStore extends SQLiteOpenHelper {
                         && containsAny(inText, "余额宝", "转入余额") && containsAny(inText, "转入", "存入", "充值")
                         && !RecentPaymentGate.hasConflictingOrder(inText, outText)
                         && !RecentPaymentGate.bankIsOfflinePhysicalCard(outText)
-                        && !containsAny(outText, "微信", "财付通", "云闪付", "消费", "美团", "星巴克", "京东", "拼多多", "抖音", "滴滴")
+                        && !containsAny(outText, "微信", "财付通", "云闪付", "淘宝", "天猫", "消费", "美团", "星巴克", "京东", "拼多多", "抖音", "滴滴")
                         && (!SmartPurposePredictor.hasExplicitMerchant(outgoingPayment.merchant, outgoingPayment.sourceApp)
                         || containsAny(outgoingPayment.merchant, "支付宝", "余额宝", "蚂蚁", "天弘", "网商", "转账"))
                         && containsAny(outText, "支付宝", "蚂蚁", "余额宝", "快捷支付", "网联", "转账", "转出", "扣款", "支出");

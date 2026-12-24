@@ -2,6 +2,7 @@ package com.personal.xiaomiledger;
 
 import org.junit.Test;
 import java.util.Calendar;
+import java.util.HashSet;
 import static org.junit.Assert.*;
 
 public class LedgerCoreLogicTest {
@@ -325,6 +326,15 @@ public class LedgerCoreLogicTest {
         assertEquals(8800L, wechatOut.amountCents);
         assertEquals("张三", wechatOut.merchant);
 
+        // 1b) 实机 16:03 截图原文：“支付成功 待谢姐确认收款 ¥ 0.01 完成”
+        String realShot = "支付成功 待谢姐确认收款 ¥ 0.01 完成";
+        assertTrue(PaymentAccessibilityService.looksLikeWechatFriendTransferResult(realShot));
+        ParsedPayment realShotOut = PaymentParser.parseRawText("com.tencent.mm", realShot, 1797149024544L);
+        assertNotNull(realShotOut);
+        assertEquals("expense", realShotOut.type);
+        assertEquals(1L, realShotOut.amountCents);
+        assertEquals("谢姐", realShotOut.merchant);
+
         // 2) 带延迟到账提示（“确认收款后预计2小时内到账”）的微信向外转账必须仍是支出，绝不能误判为收入或退款
         String wechatDelayedOut = "待 李四 确认收款 ¥200.00 朋友确认收款后预计2小时内到账 1天内朋友未确认，将退还给你 完成";
         assertTrue(PaymentAccessibilityService.looksLikeWechatFriendTransferResult(wechatDelayedOut));
@@ -476,16 +486,151 @@ public class LedgerCoreLogicTest {
         assertEquals(5000L, trEv.amountCents);
         assertEquals("张三", trEv.recipient);
 
-        // 用户在转账输入页直接返回取消 -> 返回 cancelled=true 清空草稿
+        // 用户在转账输入页直接返回取消 -> 2.5s 渲染宽限期过后才返回 cancelled=true 清空草稿
         assertNull(tr.onWechatScreen("转账给 李四 转账金额 200 添加转账说明 转账", ft + 10000));
+        assertNull(tr.onWechatScreen("按住 说话 表情 更多功能按钮 ¥50.00 你发起了一笔转账 微信转账", ft + 12000));
         PaymentAccessibilityService.FriendTransferTracker.TransferEvent cancelEv =
-                tr.onWechatScreen("按住 说话 表情 更多功能按钮 ¥50.00 你发起了一笔转账 微信转账", ft + 12000);
+                tr.onWechatScreen("按住 说话 表情 更多功能按钮 ¥50.00 你发起了一笔转账 微信转账", ft + 15000);
         assertNotNull(cancelEv);
         assertTrue(cancelEv.cancelled);
 
+        // 模拟真实小米手机 15:54:27 RemittanceUI -> 15:54:30 UIPageFragmentActivity（全 FLAG_SECURE 空文本）-> 15:54:35 LauncherUI（首帧尚未渲染，200ms 后渲染出新气泡 ¥0.01）
+        PaymentAccessibilityService.FriendTransferTracker trReal = new PaymentAccessibilityService.FriendTransferTracker();
+        long rt = 1797148463000L;
+        assertNull(trReal.onWechatScreen("按住 说话 表情 更多功能按钮 旧消息", "com.tencent.mm.ui.LauncherUI", rt));
+        assertNull(trReal.onWechatScreen("", "com.tencent.mm.plugin.remittance.ui.RemittanceUI", rt + 4000));
+        assertNull(trReal.onWechatScreen("", "com.tencent.mm.framework.app.UIPageFragmentActivity", rt + 7000));
+        // 首帧 LauncherUI 刚恢复时新气泡尚未渲染 -> 必须等待而不清零草稿
+        assertNull(trReal.onWechatScreen("按住 说话 表情 更多功能按钮 旧消息", "com.tencent.mm.ui.LauncherUI", rt + 12000));
+        // 200ms 后聊天列表渲染出新气泡“¥0.01 你发起了一笔转账 微信转账” -> 立刻直接从气泡提取 ¥0.01 并触发！
+        PaymentAccessibilityService.FriendTransferTracker.TransferEvent realEv =
+                trReal.onWechatScreen("按住 说话 表情 更多功能按钮 旧消息 ¥0.01 你发起了一笔转账 微信转账",
+                        "com.tencent.mm.ui.LauncherUI", rt + 12200);
+        assertNotNull(realEv);
+        assertFalse(realEv.cancelled);
+        assertEquals(1L, realEv.amountCents);
+
         // 若结果页已抢先落账并调用 resetDraft()，再点“完成”回到聊天绝不重复触发
-        assertNull(tr.onWechatScreen("转账给 王五 转账金额 66 添加转账说明 转账", ft + 15000));
+        assertNull(tr.onWechatScreen("转账给 王五 转账金额 66 添加转账说明 转账", ft + 18000));
         tr.resetDraft();
-        assertNull(tr.onWechatScreen("按住 说话 表情 更多功能按钮 ¥50.00 你发起了一笔转账 微信转账 ¥66.00 你发起了一笔转账 微信转账", ft + 17000));
+        assertNull(tr.onWechatScreen("按住 说话 表情 更多功能按钮 ¥50.00 你发起了一笔转账 微信转账 ¥66.00 你发起了一笔转账 微信转账", ft + 20000));
+    }
+
+    @Test
+    public void taobaoEmbeddedAlipayCashierAndSuccessScreen() {
+        long now = 1797161998000L;
+
+        // 1. 淘宝确认订单页（TBBuyActivity）：仅供预览缓存取“合计 ¥21.90”（绝不误取立减前原价 ¥29.90），且绝不直接触发入账
+        String tbBuyRaw = "确认订单 冷酸灵牙膏 ¥29.90 店铺立减 -¥8.00 共1件 合计 ¥21.90 提交订单";
+        assertNull(PaymentParser.parseRawText("com.taobao.taobao", tbBuyRaw, now));
+        ParsedPayment tbBuyPreview = PaymentParser.parsePaymentPreviewContext("com.taobao.taobao", tbBuyRaw, now);
+        assertNotNull(tbBuyPreview);
+        assertEquals("expense", tbBuyPreview.type);
+        assertEquals(2190L, tbBuyPreview.amountCents);
+        assertEquals("淘宝", tbBuyPreview.sourceApp);
+
+        // 2. 淘宝内嵌支付宝收银台（MspContainerActivity，包名仍是 com.taobao.taobao）：含“银行卡立减优惠 点击查看”也不被误杀
+        String mspRaw = "关闭 支付宝 确认付款 ¥21.90 订单信息 淘宝购物 付款方式 中国银行储蓄卡(0722) 银行卡立减优惠 点击查看 立即付款";
+        ParsedPayment mspPreview = PaymentParser.parsePaymentPreviewContext("com.taobao.taobao", mspRaw, now + 4000);
+        assertNotNull(mspPreview);
+        assertEquals("expense", mspPreview.type);
+        assertEquals(2190L, mspPreview.amountCents);
+        assertEquals("中国银行", ClassificationRules.inferAccount(mspRaw, "淘宝"));
+
+        // 3. 淘宝支付成功页（UltronTradeHybridActivity）：下方带返现/抽奖/立减及“猜你喜欢 ¥199.00”时仍准确取实付 ¥21.90
+        String tbSuccessWithAmt = "支付成功 ¥21.90 查看订单 返回首页 本单奖励返现抽奖 领券立减优惠券 猜你喜欢 电动牙刷 ¥199.00 加入购物车";
+        ParsedPayment successParsed = PaymentParser.parseRawText("com.taobao.taobao", tbSuccessWithAmt, now + 8000);
+        assertNotNull(successParsed);
+        assertEquals("expense", successParsed.type);
+        assertEquals(2190L, successParsed.amountCents);
+        assertEquals("淘宝", successParsed.sourceApp);
+
+        // 4. 淘宝支付成功页本身未展示金额、仅下方“猜你喜欢”有价格：必须返回 0L 交由缓存补全，绝不能错抓 ¥199.00
+        String tbSuccessNoAmt = "支付成功 查看订单 返回首页 猜你喜欢 电动牙刷 ¥199.00 加入购物车";
+        ParsedPayment successNoAmtParsed = PaymentParser.parseRawText("com.taobao.taobao", tbSuccessNoAmt, now + 8000);
+        assertNotNull(successNoAmtParsed);
+        assertEquals(0L, successNoAmtParsed.amountCents);
+
+        // 5. 淘宝历史订单列表（全部订单/待付款/待发货/待收货/释放刷新）与商品详情页必须严格拦截
+        String orderListRaw = "全部订单未选中 购物已选中 待付款 待发货 待收货 退款/售后 释放刷新 海澜之家 交易成功 实付款 ¥45";
+        assertNull(PaymentParser.parseRawText("com.taobao.taobao", orderListRaw, now));
+        assertNull(PaymentParser.parsePaymentPreviewContext("com.taobao.taobao", orderListRaw, now));
+        String productDetailRaw = "冷酸灵牙膏 ¥21.90 满减立减 店铺 客服 收藏 加入购物车 立即购买";
+        assertNull(PaymentParser.parseRawText("com.taobao.taobao", productDetailRaw, now));
+        assertNull(PaymentParser.parsePaymentPreviewContext("com.taobao.taobao", productDetailRaw, now));
+
+        // 6. 淘宝已按中国银行落账后，银行明文快捷支付通知或支付宝通知到达时自动融合，不双记
+        Transaction tbTx = makeTx(501L, "expense", 2190L, "淘宝", "中国银行", "", "支付成功 ¥21.90", now);
+        tbTx.notificationKey = "access:com.taobao.taobao:expense:2190:" + now + ":1";
+
+        ParsedPayment aliNotify = new ParsedPayment();
+        aliNotify.type = "expense";
+        aliNotify.amountCents = 2190L;
+        aliNotify.sourcePackage = "com.eg.android.AlipayGphone";
+        aliNotify.sourceApp = "支付宝";
+        aliNotify.rawText = "支付宝 支付成功 ¥21.90";
+        aliNotify.occurredAt = now + 2000L;
+        aliNotify.notificationKey = "notify:com.eg.android.AlipayGphone:expense:2190:" + (now + 2000L) + ":2";
+        Transaction aliTx = makeTx(0L, "expense", 2190L, "支付宝", "中国银行", "", aliNotify.rawText, now + 2000L);
+        RecentPaymentGate.FusionMatch tbAliFusion = RecentPaymentGate.evaluateFusionCandidate(
+                tbTx, aliTx, aliNotify, new HashSet<>(), false);
+        assertNotNull(tbAliFusion);
+        assertFalse(tbAliFusion.migrateAccountToIncoming);
+
+        ParsedPayment bankNotify = new ParsedPayment();
+        bankNotify.type = "expense";
+        bankNotify.amountCents = 2190L;
+        bankNotify.sourcePackage = "cmb.pb";
+        bankNotify.sourceApp = "招商银行";
+        bankNotify.rawText = "招商银行 您账户8928在【支付宝-淘宝】发生快捷支付扣款，人民币21.90";
+        bankNotify.occurredAt = now + 3000L;
+        bankNotify.notificationKey = "notify:cmb.pb:expense:2190:" + (now + 3000L) + ":3";
+        Transaction tbCmbTx = makeTx(502L, "expense", 2190L, "淘宝", "招商银行", "", "支付成功 ¥21.90", now);
+        Transaction bankTx = makeTx(0L, "expense", 2190L, "招商银行", "招商银行", "", bankNotify.rawText, now + 3000L);
+        RecentPaymentGate.FusionMatch tbBankFusion = RecentPaymentGate.evaluateFusionCandidate(
+                tbCmbTx, bankTx, bankNotify, new HashSet<>(), false);
+        assertNotNull(tbBankFusion);
+
+        // 7. 支付宝 100060 隐私交易通知（未含金额但含“交易”）可被日志记录以便排查
+        assertTrue(PaymentParser.looksPaymentRelated("交易提醒 您有一笔新的交易"));
+    }
+
+    @Test
+    public void transitCardRouteNotification_parsesSubwayExpenseAndIgnoresInProgress() {
+        long now = 1797657048738L;
+        ParsedPayment subway = PaymentParser.parseRawText(
+                "com.mipay.wallet", "长安通互联互通卡 太白南路 -> 吉祥村：1.80元", now);
+        assertNotNull(subway);
+        assertEquals("expense", subway.type);
+        assertEquals(180L, subway.amountCents);
+        assertEquals("长安通互联互通卡", subway.sourceApp);
+        assertEquals("太白南路 -> 吉祥村", subway.merchant);
+        assertEquals("长安通互联互通卡", ClassificationRules.inferAccount(subway.rawText, subway.sourceApp));
+        assertEquals("交通", ClassificationRules.inferCategory(subway.rawText, subway.sourceApp, subway.merchant, subway.type));
+
+        ParsedPayment inProgress = PaymentParser.parseRawText(
+                "com.mipay.wallet", "长安通互联互通卡 行程中", now - 200_000L);
+        assertNull(inProgress);
+
+        ParsedPayment arrowUnicode = PaymentParser.parseRawText(
+                "com.miui.tsmclient", "长安通互联互通卡 科技路 → 小寨：2.70元", now + 1000L);
+        assertNotNull(arrowUnicode);
+        assertEquals("expense", arrowUnicode.type);
+        assertEquals(270L, arrowUnicode.amountCents);
+        assertEquals("科技路 → 小寨", arrowUnicode.merchant);
+    }
+
+    private static Transaction makeTx(long id, String type, long amountCents, String sourceApp,
+                                      String accountName, String merchant, String rawText, long occurredAt) {
+        Transaction t = new Transaction();
+        t.id = id;
+        t.type = type;
+        t.amountCents = amountCents;
+        t.sourceApp = sourceApp;
+        t.accountName = accountName;
+        t.merchant = merchant;
+        t.rawText = rawText;
+        t.occurredAt = occurredAt;
+        return t;
     }
 }

@@ -7,6 +7,7 @@ import android.graphics.PixelFormat;
 import android.graphics.Typeface;
 import android.os.Handler;
 import android.os.Looper;
+import android.util.Log;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
@@ -20,6 +21,7 @@ import android.widget.TextView;
 import android.widget.Toast;
 import java.text.ParseException;
 import java.text.SimpleDateFormat;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Date;
 import java.util.HashSet;
@@ -30,6 +32,7 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 public class PaymentAccessibilityService extends AccessibilityService {
+    private static final String LOG_TAG = "LedgerA11y";
     private static final Set<String> TARGET_PACKAGES = new HashSet<>(Arrays.asList(
             "com.tencent.mm", "com.eg.android.AlipayGphone", "com.taobao.taobao", "com.unionpay"));
     private static final Pattern ORDER_REF_PATTERN = Pattern.compile("(?:交易单号|订单号|商户单号)[:：\\s]*([a-zA-Z0-9-]{4,})");
@@ -59,41 +62,86 @@ public class PaymentAccessibilityService extends AccessibilityService {
         if (event == null || event.getPackageName() == null) return;
         int eventType = event.getEventType();
         if (eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
-                && eventType != AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED) return;
+                && eventType != AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED
+                && eventType != AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED
+                && eventType != AccessibilityEvent.TYPE_VIEW_CLICKED
+                && eventType != AccessibilityEvent.TYPE_WINDOWS_CHANGED) return;
         String pkg = event.getPackageName().toString();
         if (!TARGET_PACKAGES.contains(pkg)) return;
         String pkgSourceLabel = PaymentParser.sourceNameForPackage(pkg);
         if (SmartRuleStore.isBlockedSource(this, pkg, pkgSourceLabel)) return;
-        AccessibilityNodeInfo root = findWindowRootForPackage(pkg);
-        if (root == null) return;
-        String raw;
-        try {
-            if (root.getPackageName() != null && !pkg.contentEquals(root.getPackageName())) return;
-            StringBuilder text = new StringBuilder();
-            appendNodeText(root, text, 0);
-            raw = text.toString().replaceAll("\\s+", " ").trim();
-        } finally {
-            root.recycle();
-        }
+        String className = event.getClassName() == null ? "" : event.getClassName().toString();
         long now = System.currentTimeMillis();
+        String raw = collectTextForPackage(pkg, event);
         if ("com.tencent.mm".equals(pkg)) {
-            RedPacketTracker.RedPacketEvent redPacketEvent = redPacketTracker.onWechatScreen(raw, now);
+            if (eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
+                    && (className.contains("Remittance") || className.contains("UIPageFragmentActivity")
+                    || className.contains("LuckyMoney") || className.contains("Wallet")
+                    || className.contains("LauncherUI"))) {
+                Log.d(LOG_TAG, "wx state cls=" + className + " rawLen=" + raw.length()
+                        + " payDone=" + raw.contains("支付成功")
+                        + " waitAcc=" + raw.contains("确认收款")
+                        + " hasYen=" + (raw.contains("¥") || raw.contains("￥")));
+            } else if (raw.contains("支付成功") || raw.contains("确认收款") || raw.contains("转账金额")) {
+                Log.d(LOG_TAG, "wx hit evt=" + eventType + " cls=" + className + " rawLen=" + raw.length()
+                        + " payDone=" + raw.contains("支付成功")
+                        + " waitAcc=" + raw.contains("确认收款")
+                        + " hasYen=" + (raw.contains("¥") || raw.contains("￥")));
+            }
+            RedPacketTracker.RedPacketEvent redPacketEvent = redPacketTracker.onWechatScreen(raw, className, now);
             if (redPacketEvent != null) {
+                Log.d(LOG_TAG, "wx redpacket trigger amt=" + redPacketEvent.amountCents
+                        + " acct=" + redPacketEvent.accountHint);
                 dispatchWechatTrackedExpense(redPacketEvent.amountCents, redPacketEvent.accountHint,
                         "微信红包", "微信发红包", "redpacket", now);
                 return;
             }
-            FriendTransferTracker.TransferEvent transferEvent = friendTransferTracker.onWechatScreen(raw, now);
+            FriendTransferTracker.TransferEvent transferEvent = friendTransferTracker.onWechatScreen(raw, className, now);
             if (transferEvent != null) {
                 if (transferEvent.cancelled) {
+                    Log.d(LOG_TAG, "wx transfer draft cancelled");
                     PaymentContextStore.clearUnconfirmedDraft(this, "微信");
                 } else {
+                    Log.d(LOG_TAG, "wx transfer trigger amt=" + transferEvent.amountCents
+                            + " acct=" + transferEvent.accountHint);
                     dispatchWechatTrackedExpense(transferEvent.amountCents, transferEvent.accountHint,
                             transferEvent.recipient, "微信转账", "transfer", now);
                     return;
                 }
             }
+        } else if ("com.taobao.taobao".equals(pkg)) {
+            if (eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
+                    && (className.contains("TBBuy") || className.contains("CashDesk")
+                    || className.contains("MiniLaucher") || className.contains("MspContainer")
+                    || className.contains("UltronTradeHybrid") || className.contains("PayResult")
+                    || className.contains("Alipay") || className.contains("Welcome"))) {
+                Log.d(LOG_TAG, "tb state cls=" + className + " rawLen=" + raw.length()
+                        + " payDone=" + raw.contains("支付成功")
+                        + " hasCard=" + (raw.contains("银行") || raw.contains("储蓄卡"))
+                        + " hasYen=" + (raw.contains("¥") || raw.contains("￥")));
+            }
+            if (className.contains("CashDesk") || className.contains("MiniLaucher")
+                    || className.contains("MspContainer") || className.contains("PayResult")
+                    || className.contains("Alipay")) {
+                PaymentContextStore.markCashierEntered(this, "淘宝", now);
+            } else if (eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
+                    && (className.contains("taobao.tao.welcome.Welcome")
+                    || className.contains("SearchActivity")
+                    || className.contains("TTDetailActivity"))
+                    && !PaymentContextStore.hasEnteredCashierRecently(this, "淘宝", now)) {
+                PaymentContextStore.clearUnconfirmedDraft(this, "淘宝");
+            }
+        } else if ("com.eg.android.AlipayGphone".equals(pkg)) {
+            if (eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
+                    && (className.contains("MspContainer") || className.contains("PayResult")
+                    || className.contains("Cashier") || className.contains("XRiver"))) {
+                Log.d(LOG_TAG, "ali state cls=" + className + " rawLen=" + raw.length()
+                        + " payDone=" + raw.contains("支付成功")
+                        + " hasCard=" + (raw.contains("银行") || raw.contains("储蓄卡"))
+                        + " hasYen=" + (raw.contains("¥") || raw.contains("￥")));
+            }
         }
+        if (raw.isEmpty()) return;
         if (!looksLikePaymentResult(pkg, raw)) {
             if (pkg.equals(lastResultPackage)) lastResultIdentity = "";
             if (!raw.equals(lastContextRaw)) {
@@ -311,33 +359,75 @@ public class PaymentAccessibilityService extends AccessibilityService {
     }
 
     /**
-     * 当澎湃/Android 系统指纹或面容验证弹窗浮在微信支付确认窗之上时，getRootInActiveWindow()
-     * 返回的是 com.android.systemui；回退遍历 getWindows() 可继续读取被遮挡的微信付款方式与金额。
+     * 遍历目标包名下的全部交互窗口 + 活跃窗口 + 事件源子树（含非重要节点与 event.getText()），
+     * 解决系统指纹弹窗遮挡、微信自定义键盘/Kinda 弹窗拆窗与 Android 14/15 accessibilityDataSensitive 导致的 rawLen=0。
      */
-    private AccessibilityNodeInfo findWindowRootForPackage(String pkg) {
+    private String collectTextForPackage(String pkg, AccessibilityEvent event) {
+        StringBuilder text = new StringBuilder();
+        Set<Integer> visitedWindowIds = new HashSet<>();
+        List<AccessibilityWindowInfo> windows = getWindows();
+        if (windows != null) {
+            for (AccessibilityWindowInfo win : windows) {
+                if (win == null) continue;
+                AccessibilityNodeInfo winRoot = win.getRoot();
+                if (winRoot == null) continue;
+                try {
+                    if (winRoot.getPackageName() != null && pkg.contentEquals(winRoot.getPackageName())) {
+                        visitedWindowIds.add(win.getId());
+                        appendNodeText(winRoot, text, 0);
+                    }
+                } finally {
+                    winRoot.recycle();
+                }
+            }
+        }
         AccessibilityNodeInfo active = getRootInActiveWindow();
         if (active != null) {
-            if (active.getPackageName() == null || pkg.contentEquals(active.getPackageName())) {
-                return active;
+            try {
+                if (active.getPackageName() != null
+                        && pkg.contentEquals(active.getPackageName())
+                        && !visitedWindowIds.contains(active.getWindowId())) {
+                    visitedWindowIds.add(active.getWindowId());
+                    appendNodeText(active, text, 0);
+                }
+            } finally {
+                active.recycle();
             }
-            active.recycle();
         }
-        List<AccessibilityWindowInfo> windows = getWindows();
-        if (windows == null) return null;
-        for (AccessibilityWindowInfo win : windows) {
-            if (win == null) continue;
-            AccessibilityNodeInfo winRoot = win.getRoot();
-            if (winRoot == null) continue;
-            if (winRoot.getPackageName() != null && pkg.contentEquals(winRoot.getPackageName())) {
-                return winRoot;
+        if (event != null) {
+            AccessibilityNodeInfo source = event.getSource();
+            if (source != null) {
+                AccessibilityNodeInfo top = source;
+                try {
+                    int hops = 0;
+                    while (hops++ < 24) {
+                        AccessibilityNodeInfo parent = top.getParent();
+                        if (parent == null) break;
+                        if (top != source) top.recycle();
+                        top = parent;
+                    }
+                    if ((top.getPackageName() == null || pkg.contentEquals(top.getPackageName()))
+                            && !visitedWindowIds.contains(top.getWindowId())) {
+                        appendNodeText(top, text, 0);
+                    } else if (text.length() == 0) {
+                        appendNodeText(source, text, 0);
+                    }
+                } finally {
+                    if (top != source) top.recycle();
+                    source.recycle();
+                }
             }
-            winRoot.recycle();
+            if (text.length() == 0 && event.getText() != null) {
+                for (CharSequence cs : event.getText()) {
+                    if (cs != null) text.append(' ').append(cs);
+                }
+            }
         }
-        return null;
+        return text.toString().replaceAll("\\s+", " ").trim();
     }
 
     private void appendNodeText(AccessibilityNodeInfo node, StringBuilder builder, int depth) {
-        if (node == null || depth > 18 || builder.length() > 5000) return;
+        if (node == null || depth > 32 || builder.length() > 16000) return;
         if (node.getText() != null) builder.append(' ').append(node.getText());
         if (node.getContentDescription() != null) builder.append(' ').append(node.getContentDescription());
         for (int i = 0; i < node.getChildCount(); i++) {
@@ -354,30 +444,37 @@ public class PaymentAccessibilityService extends AccessibilityService {
     }
 
     private boolean looksLikePaymentResult(String pkg, String raw) {
-        if (containsAny(raw, "松开刷新", "扫一扫", "收付款", "基金详情", "收益明细", "资金明细", "余额宝体验金")) {
+        if ("com.taobao.taobao".equals(pkg) && PaymentParser.isTaobaoOrderListOrLogisticsScreen(raw)) {
             return false;
         }
-        boolean paymentDone = containsAny(raw, "支付成功", "付款成功", "消费成功", "交易成功",
+        String checkRaw = "com.taobao.taobao".equals(pkg) ? PaymentParser.taobaoPrimarySection(raw) : raw;
+        if (checkRaw.isEmpty()) {
+            return false;
+        }
+        if (containsAny(checkRaw, "松开刷新", "扫一扫", "收付款", "基金详情", "收益明细", "资金明细", "余额宝体验金")) {
+            return false;
+        }
+        boolean paymentDone = containsAny(checkRaw, "支付成功", "付款成功", "消费成功", "交易成功",
                 "交易完成", "付款完成", "支付完成", "已支付", "扣款成功",
                 "收款到账", "到账成功", "转账成功", "你已收款", "已收款", "资金已存入零钱");
-        boolean transferDone = containsAny(raw, "转入成功", "成功转入", "已转入余额宝", "余额宝转入成功",
+        boolean transferDone = containsAny(checkRaw, "转入成功", "成功转入", "已转入余额宝", "余额宝转入成功",
                 "转出成功", "成功转出", "已转出", "转出申请已提交", "提现申请已提交", "已提交转出申请",
                 "提现成功", "充值成功", "存入成功");
         boolean freshUnionPayDetail = "com.unionpay".equals(pkg)
-                && isFreshUnionPayDetailScreen(raw, System.currentTimeMillis());
+                && isFreshUnionPayDetailScreen(checkRaw, System.currentTimeMillis());
         boolean wechatFriendTransfer = "com.tencent.mm".equals(pkg)
-                && looksLikeWechatFriendTransferResult(raw);
+                && looksLikeWechatFriendTransferResult(checkRaw);
         boolean wechatRefundDetail = "com.tencent.mm".equals(pkg)
-                && looksLikeWechatRefundResult(raw, System.currentTimeMillis());
+                && looksLikeWechatRefundResult(checkRaw, System.currentTimeMillis());
         if (!paymentDone && !transferDone && !freshUnionPayDetail && !wechatFriendTransfer && !wechatRefundDetail) {
             return false;
         }
-        boolean hasCurrencyOrAmount = containsAny(raw, "¥", "￥", "元", "人民币", "RMB", "CNY")
+        boolean hasCurrencyOrAmount = containsAny(checkRaw, "¥", "￥", "元", "人民币", "RMB", "CNY")
                 || "com.taobao.taobao".equals(pkg)
-                || ("com.unionpay".equals(pkg) && raw.matches(".*\\d+\\.\\d{2}.*"))
-                || (wechatFriendTransfer && raw.matches(".*\\d+\\.\\d{2}.*"))
-                || (transferDone && raw.matches(".*\\d+(?:\\.\\d{1,2})?.*"));
-        return hasCurrencyOrAmount && !containsAny(raw, "验证码", "登录", "密码", "银行卡号");
+                || ("com.unionpay".equals(pkg) && checkRaw.matches(".*\\d+\\.\\d{2}.*"))
+                || (wechatFriendTransfer && checkRaw.matches(".*\\d+\\.\\d{2}.*"))
+                || (transferDone && checkRaw.matches(".*\\d+(?:\\.\\d{1,2})?.*"));
+        return hasCurrencyOrAmount && !containsAny(checkRaw, "验证码", "登录", "密码", "银行卡号");
     }
 
     private void dispatchWechatTrackedExpense(long amountCents, String accountHint,
@@ -465,7 +562,8 @@ public class PaymentAccessibilityService extends AccessibilityService {
      * 若用户从确认弹窗取消返回编辑页则立刻清零 confirmSeen，避免任何误触发。
      */
     static final class RedPacketTracker {
-        static final long MAX_AGE_MS = 25_000L;
+        static final long MAX_AGE_MS = 30_000L;
+        static final long CHAT_SETTLE_MS = 2_500L;
 
         static final class RedPacketEvent {
             final long amountCents;
@@ -483,61 +581,80 @@ public class PaymentAccessibilityService extends AccessibilityService {
         private long draftAmountCents = 0L;
         private long draftAt = 0L;
         private long confirmAt = 0L;
+        private long returnedToChatAt = 0L;
         private boolean confirmSeen = false;
         private String confirmAccountHint = "";
         private String draftRaw = "";
 
         RedPacketEvent onWechatScreen(String raw, long now) {
-            if (raw == null || raw.isEmpty()) return null;
-            if (isWechatChatScreen(raw)) {
-                int bubbles = countOccurrences(raw, "微信红包");
-                RedPacketEvent event = null;
+            return onWechatScreen(raw, "", now);
+        }
+
+        RedPacketEvent onWechatScreen(String raw, String className, long now) {
+            String cls = className == null ? "" : className;
+            String text = raw == null ? "" : raw;
+            if (cls.contains("LuckyMoney")) {
+                if (draftAt <= 0L) draftAt = now;
+                returnedToChatAt = 0L;
+            }
+            if (text.isEmpty()) return null;
+            if (isWechatChatScreen(text, cls)) {
+                int bubbles = countOccurrences(text, "微信红包");
                 boolean fresh = draftAmountCents > 0L
                         && now >= Math.max(draftAt, confirmAt)
                         && (now - Math.max(draftAt, confirmAt)) <= MAX_AGE_MS;
                 if (fresh && ((confirmSeen && bubbles > 0) || bubbles > preChatBubbleCount)) {
-                    event = new RedPacketEvent(draftAmountCents, confirmAccountHint, draftRaw);
+                    RedPacketEvent event = new RedPacketEvent(draftAmountCents, confirmAccountHint, draftRaw);
+                    reset();
+                    preChatBubbleCount = bubbles;
+                    return event;
                 }
-                draftAmountCents = 0L;
-                draftAt = 0L;
-                confirmAt = 0L;
-                confirmSeen = false;
-                confirmAccountHint = "";
-                draftRaw = "";
+                // LauncherUI 刚恢复的前 2.5 秒内允许等待聊天列表插入新红包气泡，不立刻清零草稿
+                if (fresh) {
+                    if (returnedToChatAt <= 0L) {
+                        returnedToChatAt = now;
+                        return null;
+                    }
+                    if (now - returnedToChatAt <= CHAT_SETTLE_MS) {
+                        return null;
+                    }
+                }
+                reset();
                 preChatBubbleCount = bubbles;
-                return event;
+                return null;
             }
-            if (ClassificationRules.isPaymentMethodPickerScreen(raw)) {
+            returnedToChatAt = 0L;
+            if (ClassificationRules.isPaymentMethodPickerScreen(text)) {
                 if (draftAmountCents > 0L) {
                     confirmAccountHint = "";
                 }
                 return null;
             }
-            boolean isConfirmSheet = raw.contains("微信红包")
-                    && (raw.contains("支付密码") || raw.contains("请输入支付密码") || raw.contains("使用密码")
-                    || raw.contains("指纹") || raw.contains("面容") || raw.contains("付款方式")
-                    || raw.contains("支付方式") || raw.contains("确认支付"));
+            boolean isConfirmSheet = text.contains("微信红包")
+                    && (text.contains("支付密码") || text.contains("请输入支付密码") || text.contains("使用密码")
+                    || text.contains("指纹") || text.contains("面容") || text.contains("付款方式")
+                    || text.contains("支付方式") || text.contains("确认支付"));
             if (isConfirmSheet) {
-                ParsedPayment preview = PaymentParser.parsePaymentPreviewContext("com.tencent.mm", raw, now);
+                ParsedPayment preview = PaymentParser.parsePaymentPreviewContext("com.tencent.mm", text, now);
                 if (preview != null && preview.amountCents > 0) {
                     draftAmountCents = preview.amountCents;
                     confirmSeen = true;
                     confirmAt = now;
                     draftAt = now;
-                    draftRaw = raw;
-                    String acc = ClassificationRules.inferAccount(raw, "微信");
+                    draftRaw = text;
+                    String acc = ClassificationRules.inferAccount(text, "微信");
                     confirmAccountHint = "未确认账户".equals(acc) ? "" : acc;
                 }
                 return null;
             }
-            boolean isComposePage = raw.contains("塞钱进红包")
-                    || (raw.contains("发红包") && (raw.contains("单个金额") || raw.contains("总金额") || raw.contains("拼手气红包")));
+            boolean isComposePage = text.contains("塞钱进红包")
+                    || (text.contains("发红包") && (text.contains("单个金额") || text.contains("总金额") || text.contains("拼手气红包")));
             if (isComposePage) {
-                Long amt = PaymentParser.extractWechatRedPacketDraftAmount(raw);
+                Long amt = PaymentParser.extractWechatRedPacketDraftAmount(text);
                 if (amt != null && amt > 0) {
                     draftAmountCents = amt;
                     draftAt = now;
-                    draftRaw = raw;
+                    draftRaw = text;
                 }
                 // 若从支付确认页取消退回发红包编辑页，立刻清除 confirmSeen，防止按返回键回聊天时误触发
                 confirmSeen = false;
@@ -548,11 +665,32 @@ public class PaymentAccessibilityService extends AccessibilityService {
             return null;
         }
 
-        private static boolean isWechatChatScreen(String raw) {
-            return raw.contains("按住 说话") || raw.contains("切换到按住说话") || raw.contains("更多功能按钮");
+        private void reset() {
+            draftAmountCents = 0L;
+            draftAt = 0L;
+            confirmAt = 0L;
+            returnedToChatAt = 0L;
+            confirmSeen = false;
+            confirmAccountHint = "";
+            draftRaw = "";
         }
 
-        private static int countOccurrences(String text, String needle) {
+        static boolean isWechatChatScreen(String raw) {
+            return isWechatChatScreen(raw, "");
+        }
+
+        static boolean isWechatChatScreen(String raw, String className) {
+            if (raw == null) return false;
+            if (raw.contains("按住 说话") || raw.contains("切换到按住说话")
+                    || raw.contains("切换到键盘") || raw.contains("更多功能按钮")) {
+                return true;
+            }
+            return className != null && className.contains("LauncherUI")
+                    && (raw.contains("表情") || raw.contains("发送") || raw.contains("语音"))
+                    && !raw.contains("转账金额") && !raw.contains("塞钱进红包");
+        }
+
+        static int countOccurrences(String text, String needle) {
             int count = 0;
             int idx = 0;
             while ((idx = text.indexOf(needle, idx)) >= 0) {
@@ -588,11 +726,17 @@ public class PaymentAccessibilityService extends AccessibilityService {
 
     /**
      * 微信好友转账兜底状态机：
-     * 应对部分微信 8.0.x 版本转账认证后跳过“待XX确认收款”结果页直接退回聊天窗口、
-     * 或密码弹窗被 FLAG_SECURE 屏蔽的情况；并在用户取消转账退回聊天页时主动清空草稿防串账。
+     * 结合系统 Activity 跳转信号（RemittanceUI / UIPageFragmentActivity -> LauncherUI）与聊天页新增转账气泡，
+     * 即使 RemittanceUI / Kinda 密码弹窗完全受 FLAG_SECURE 隔离且跳过结果页直接回聊天，也能直接从新气泡提取实付金额，
+     * 并保留 2.5 秒聊天列表渲染宽限期，彻底消除 LauncherUI 刚恢复时新气泡尚未渲染就被误判取消的竞态。
      */
     static final class FriendTransferTracker {
-        static final long MAX_AGE_MS = 25_000L;
+        static final long MAX_AGE_MS = 30_000L;
+        static final long CHAT_SETTLE_MS = 2_500L;
+        private static final Pattern CHAT_OUTGOING_BUBBLE_BEFORE = Pattern.compile(
+                "(?:¥|￥)\\s*([0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\\.([0-9]{1,2}))?[^¥￥]{0,24}(?:你发起了一笔转账|已发起转账|等待对方收款)");
+        private static final Pattern CHAT_OUTGOING_BUBBLE_AFTER = Pattern.compile(
+                "(?:你发起了一笔转账|已发起转账|等待对方收款)[^¥￥]{0,24}(?:¥|￥)\\s*([0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\\.([0-9]{1,2}))?");
 
         static final class TransferEvent {
             final long amountCents;
@@ -608,55 +752,98 @@ public class PaymentAccessibilityService extends AccessibilityService {
             }
         }
 
+        private List<Long> preChatBubbles = new ArrayList<>();
         private int preChatTransferCount = 0;
+        private long sawTransferActivityAt = 0L;
         private long draftAmountCents = 0L;
         private long draftAt = 0L;
         private long confirmAt = 0L;
+        private long returnedToChatAt = 0L;
         private boolean confirmSeen = false;
         private String confirmAccountHint = "";
         private String draftRecipient = "";
 
         void resetDraft() {
+            sawTransferActivityAt = 0L;
             draftAmountCents = 0L;
             draftAt = 0L;
             confirmAt = 0L;
+            returnedToChatAt = 0L;
             confirmSeen = false;
             confirmAccountHint = "";
             draftRecipient = "";
         }
 
         TransferEvent onWechatScreen(String raw, long now) {
-            if (raw == null || raw.isEmpty()) return null;
-            if (RedPacketTracker.isWechatChatScreen(raw)) {
-                int bubbles = RedPacketTracker.countOccurrences(raw, "你发起了一笔转账")
-                        + RedPacketTracker.countOccurrences(raw, "微信转账");
-                TransferEvent event = null;
-                boolean hadDraft = draftAmountCents > 0L;
-                boolean fresh = hadDraft
-                        && now >= Math.max(draftAt, confirmAt)
-                        && (now - Math.max(draftAt, confirmAt)) <= MAX_AGE_MS;
-                if (fresh && ((confirmSeen && bubbles > 0) || bubbles > preChatTransferCount)) {
-                    event = new TransferEvent(draftAmountCents, confirmAccountHint, draftRecipient, false);
-                } else if (hadDraft) {
-                    event = new TransferEvent(0L, "", "", true);
-                }
-                resetDraft();
-                preChatTransferCount = bubbles;
-                return event;
+            return onWechatScreen(raw, "", now);
+        }
+
+        TransferEvent onWechatScreen(String raw, String className, long now) {
+            String cls = className == null ? "" : className;
+            String text = raw == null ? "" : raw;
+            if (cls.contains("Remittance") || cls.contains("UIPageFragmentActivity")) {
+                sawTransferActivityAt = now;
+                returnedToChatAt = 0L;
             }
-            if (ClassificationRules.isPaymentMethodPickerScreen(raw)) {
+            if (text.isEmpty()) return null;
+            if (RedPacketTracker.isWechatChatScreen(text, cls)) {
+                List<Long> curBubbles = extractOutgoingTransferBubbleAmounts(text);
+                int bubbles = RedPacketTracker.countOccurrences(text, "你发起了一笔转账")
+                        + RedPacketTracker.countOccurrences(text, "微信转账");
+                long latestActiveAt = Math.max(sawTransferActivityAt, Math.max(draftAt, confirmAt));
+                boolean hadSession = latestActiveAt > 0L;
+                boolean fresh = hadSession && now >= latestActiveAt && (now - latestActiveAt) <= MAX_AGE_MS;
+
+                boolean newBubbleDetected = curBubbles.size() > preChatBubbles.size()
+                        || (!curBubbles.isEmpty() && !curBubbles.equals(preChatBubbles));
+                long bubbleAmount = curBubbles.isEmpty() ? 0L : curBubbles.get(curBubbles.size() - 1);
+
+                if (fresh) {
+                    if (newBubbleDetected && (bubbleAmount > 0L || draftAmountCents > 0L)) {
+                        long finalAmt = bubbleAmount > 0L ? bubbleAmount : draftAmountCents;
+                        TransferEvent event = new TransferEvent(finalAmt, confirmAccountHint, draftRecipient, false);
+                        resetDraft();
+                        preChatBubbles = curBubbles;
+                        preChatTransferCount = bubbles;
+                        return event;
+                    }
+                    if (draftAmountCents > 0L && ((confirmSeen && bubbles > 0) || bubbles > preChatTransferCount)) {
+                        TransferEvent event = new TransferEvent(draftAmountCents, confirmAccountHint, draftRecipient, false);
+                        resetDraft();
+                        preChatBubbles = curBubbles;
+                        preChatTransferCount = bubbles;
+                        return event;
+                    }
+                    // LauncherUI 刚切回的前 2.5 秒内保留状态，等待新转账气泡渲染进 RecyclerView
+                    if (returnedToChatAt <= 0L) {
+                        returnedToChatAt = now;
+                        return null;
+                    }
+                    if (now - returnedToChatAt <= CHAT_SETTLE_MS) {
+                        return null;
+                    }
+                }
+                TransferEvent cancelEv = hadSession ? new TransferEvent(0L, "", "", true) : null;
+                resetDraft();
+                preChatBubbles = curBubbles;
+                preChatTransferCount = bubbles;
+                return cancelEv;
+            }
+            returnedToChatAt = 0L;
+            if (ClassificationRules.isPaymentMethodPickerScreen(text)) {
                 if (draftAmountCents > 0L) {
                     confirmAccountHint = "";
                 }
                 return null;
             }
-            boolean isConfirmSheet = (raw.contains("转账") || raw.contains("向"))
-                    && !raw.contains("红包")
-                    && (raw.contains("支付密码") || raw.contains("请输入支付密码") || raw.contains("使用密码")
-                    || raw.contains("指纹") || raw.contains("面容") || raw.contains("付款方式")
-                    || raw.contains("支付方式") || raw.contains("确认支付"));
+            boolean isConfirmSheet = (text.contains("转账") || text.contains("向"))
+                    && !text.contains("红包")
+                    && (text.contains("支付密码") || text.contains("请输入支付密码") || text.contains("使用密码")
+                    || text.contains("指纹") || text.contains("面容") || text.contains("付款方式")
+                    || text.contains("支付方式") || text.contains("确认支付"));
             if (isConfirmSheet) {
-                ParsedPayment preview = PaymentParser.parsePaymentPreviewContext("com.tencent.mm", raw, now);
+                sawTransferActivityAt = now;
+                ParsedPayment preview = PaymentParser.parsePaymentPreviewContext("com.tencent.mm", text, now);
                 if (preview != null && preview.amountCents > 0) {
                     draftAmountCents = preview.amountCents;
                     confirmSeen = true;
@@ -665,15 +852,17 @@ public class PaymentAccessibilityService extends AccessibilityService {
                     if (preview.merchant != null && !preview.merchant.isEmpty()) {
                         draftRecipient = preview.merchant;
                     }
-                    String acc = ClassificationRules.inferAccount(raw, "微信");
+                    String acc = ClassificationRules.inferAccount(text, "微信");
                     confirmAccountHint = "未确认账户".equals(acc) ? "" : acc;
                 }
                 return null;
             }
-            boolean isComposePage = (raw.contains("转账金额") || raw.contains("添加转账说明") || raw.contains("转账给"))
-                    && !raw.contains("转账时间") && !raw.contains("收款时间") && !raw.contains("退还");
+            boolean isComposePage = (text.contains("转账金额") || text.contains("添加转账说明") || text.contains("转账给")
+                    || cls.contains("Remittance"))
+                    && !text.contains("转账时间") && !text.contains("收款时间") && !text.contains("退还");
             if (isComposePage) {
-                ParsedPayment preview = PaymentParser.parsePaymentPreviewContext("com.tencent.mm", raw, now);
+                sawTransferActivityAt = now;
+                ParsedPayment preview = PaymentParser.parsePaymentPreviewContext("com.tencent.mm", text, now);
                 if (preview != null && preview.amountCents > 0) {
                     draftAmountCents = preview.amountCents;
                     draftAt = now;
@@ -687,6 +876,36 @@ public class PaymentAccessibilityService extends AccessibilityService {
                 return null;
             }
             return null;
+        }
+
+        /**
+         * 从微信聊天页提取“你发起了一笔转账”橙色气泡中的金额列表（严格排除“已被接收/已收款/已退还/已过期/请收款”）。
+         */
+        static List<Long> extractOutgoingTransferBubbleAmounts(String raw) {
+            List<Long> amounts = new ArrayList<>();
+            if (raw == null || raw.isEmpty()) return amounts;
+            collectBubbleMatches(CHAT_OUTGOING_BUBBLE_BEFORE, raw, amounts);
+            if (amounts.isEmpty()) {
+                collectBubbleMatches(CHAT_OUTGOING_BUBBLE_AFTER, raw, amounts);
+            }
+            return amounts;
+        }
+
+        private static void collectBubbleMatches(Pattern pattern, String raw, List<Long> out) {
+            Matcher m = pattern.matcher(raw);
+            while (m.find()) {
+                int start = Math.max(0, m.start() - 12);
+                int end = Math.min(raw.length(), m.end() + 12);
+                String window = raw.substring(start, end);
+                if (window.contains("已收款") || window.contains("已被接收") || window.contains("已被领取")
+                        || window.contains("已退还") || window.contains("已过期") || window.contains("请收款")) {
+                    continue;
+                }
+                Long cents = PaymentParser.parseAmountGroups(m.group(1), m.group(2));
+                if (cents != null && cents > 0) {
+                    out.add(cents);
+                }
+            }
         }
     }
 

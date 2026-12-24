@@ -216,11 +216,13 @@ final class RecentPaymentGate {
             }
 
             long gap = Math.abs(prior.occurredAt - occurredAt);
-            // 1. 同钱包相反采集源（如无障碍已建单，通知后到但无付款方式）
-            boolean samePlatform = platform.equals(prior.sourceApp) || hasPlatformSourceInSet(sources, prior.id, platform);
+            // 1. 同钱包相反采集源（如无障碍已建单，通知后到但无付款方式），或淘宝与内嵌支付宝双源同单融合
+            boolean samePlatform = isCompatibleWalletPair(prior.sourceApp, platform)
+                    || hasPlatformSourceInSet(sources, prior.id, platform);
             boolean oppositeCapture = safe(prior.notificationKey).startsWith("access:")
                     != safe(payment.notificationKey).startsWith("access:");
-            if (samePlatform && oppositeCapture && safe(prior.type).equals(safe(payment.type))
+            boolean crossAppPair = !safe(prior.sourceApp).equals(platform);
+            if (samePlatform && (oppositeCapture || crossAppPair) && safe(prior.type).equals(safe(payment.type))
                     && gap <= SAME_APP_CAPTURE_WINDOW_MS) {
                 return new FusionMatch(prior, false, false);
             }
@@ -316,24 +318,28 @@ final class RecentPaymentGate {
             return null;
         }
 
-        // 场景 B：同一钱包的双通道（无障碍页面 access: <-> 系统通知 notify:）
-        if (oldIsWallet && newIsWallet && safe(prior.sourceApp).equals(walletPlatformOf(payment))) {
+        // 场景 B：同一钱包的双通道（无障碍页面 access: <-> 系统通知 notify:），或淘宝 <-> 支付宝/微信/云闪付同笔融合
+        String incomingWalletPlatform = walletPlatformOf(payment);
+        if (oldIsWallet && newIsWallet && isCompatibleWalletPair(prior.sourceApp, incomingWalletPlatform)) {
             boolean oppositeCapture = safe(prior.notificationKey).startsWith("access:")
                     != safe(payment.notificationKey).startsWith("access:");
-            if (!oppositeCapture || gap > SAME_APP_CAPTURE_WINDOW_MS) return null;
+            boolean crossAppPair = !safe(prior.sourceApp).equals(incomingWalletPlatform);
+            if ((!oppositeCapture && !crossAppPair) || gap > SAME_APP_CAPTURE_WINDOW_MS) return null;
             if (!safe(prior.type).equals(safe(incoming.type))) return null;
             if (safe(prior.accountName).equals(incoming.accountName)) {
                 return new FusionMatch(prior, false, false);
             }
             // 同钱包无障碍/通知若一方是试探零钱、另一方是明确银行卡，优先校正为银行卡
-            String platform = walletPlatformOf(payment);
-            if (isWalletAccountForPlatform(prior.accountName, platform)
+            String priorPlatform = safe(prior.sourceApp);
+            if ((isWalletAccountForPlatform(prior.accountName, priorPlatform)
+                    || isWalletAccountForPlatform(prior.accountName, incomingWalletPlatform))
                     && ClassificationRules.isBankAccountName(incoming.accountName)
                     && (priorTentativeWallet || !ClassificationRules.hasExplicitWalletProof(prior.rawText, prior.accountName))) {
                 return new FusionMatch(prior, true, false);
             }
             if (ClassificationRules.isBankAccountName(prior.accountName)
-                    && isWalletAccountForPlatform(incoming.accountName, platform)
+                    && (isWalletAccountForPlatform(incoming.accountName, incomingWalletPlatform)
+                    || isWalletAccountForPlatform(incoming.accountName, priorPlatform))
                     && (!safe(payment.previewWalletAccount).isEmpty()
                         || !ClassificationRules.hasExplicitWalletProof(incoming.rawText, incoming.accountName))) {
                 return new FusionMatch(prior, false, false);
@@ -1048,7 +1054,8 @@ final class RecentPaymentGate {
     }
 
     static boolean isWalletPlatform(String sourceApp) {
-        return "微信".equals(sourceApp) || "支付宝".equals(sourceApp) || "云闪付".equals(sourceApp);
+        return "微信".equals(sourceApp) || "支付宝".equals(sourceApp)
+                || "淘宝".equals(sourceApp) || "云闪付".equals(sourceApp);
     }
 
     static boolean isWalletSource(ParsedPayment payment) {
@@ -1059,8 +1066,18 @@ final class RecentPaymentGate {
         if (payment == null) return "";
         if ("微信".equals(payment.sourceApp) || "com.tencent.mm".equals(payment.sourcePackage)) return "微信";
         if ("支付宝".equals(payment.sourceApp) || "com.eg.android.AlipayGphone".equals(payment.sourcePackage)) return "支付宝";
+        if ("淘宝".equals(payment.sourceApp) || "com.taobao.taobao".equals(payment.sourcePackage)) return "淘宝";
         if ("云闪付".equals(payment.sourceApp) || "com.unionpay".equals(payment.sourcePackage)) return "云闪付";
         return "";
+    }
+
+    private static boolean isCompatibleWalletPair(String platformA, String platformB) {
+        String a = safe(platformA);
+        String b = safe(platformB);
+        if (a.isEmpty() || b.isEmpty()) return false;
+        if (a.equals(b)) return true;
+        return ("淘宝".equals(a) && ("支付宝".equals(b) || "微信".equals(b) || "云闪付".equals(b)))
+                || ("淘宝".equals(b) && ("支付宝".equals(a) || "微信".equals(a) || "云闪付".equals(a)));
     }
 
     static boolean isWalletAccountForPlatform(String accountName, String platform) {
@@ -1087,6 +1104,9 @@ final class RecentPaymentGate {
         }
         if ("云闪付".equals(platform)) {
             return containsAny(lower, "云闪付", "unionpay", "银联");
+        }
+        if ("淘宝".equals(platform)) {
+            return containsAny(lower, "淘宝", "天猫", "taobao", "支付宝", "蚂蚁", "alipay");
         }
         return false;
     }
@@ -1119,7 +1139,8 @@ final class RecentPaymentGate {
      */
     static boolean bankIsOfflinePhysicalCard(String bankRaw) {
         String lower = safe(bankRaw).toLowerCase(Locale.CHINA);
-        if (containsAny(lower, "微信", "财付通", "tenpay", "支付宝", "蚂蚁", "alipay", "云闪付", "unionpay")) {
+        if (containsAny(lower, "微信", "财付通", "tenpay", "支付宝", "蚂蚁", "alipay",
+                "淘宝", "天猫", "taobao", "云闪付", "unionpay")) {
             return false;
         }
         return containsAny(lower, "刷卡", "pos", "atm", "取现", "柜面", "apple pay", "mi pay", "小米pay");
